@@ -4,10 +4,10 @@ bab (باب, "door") decides whether an AI agent may take an action on a resourc
 
 [![CI](https://github.com/tenishai/bab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tenishai/bab/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/tenishai/bab)](https://github.com/tenishai/bab/releases)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/tenishai/bab/blob/main/LICENSE)
 [![Status](https://img.shields.io/badge/status-alpha-orange.svg)](#status)
 
-![The verdicts make demo prints, shortened](docs/img/demo.svg)
+![The verdicts make demo prints, shortened](https://raw.githubusercontent.com/tenishai/bab/main/docs/img/demo.svg)
 
 ## Two ways to run it
 
@@ -32,6 +32,16 @@ it does: may this agent do this, here? bab answers it with one of three verdicts
 The rules live in [OpenFGA](https://openfga.dev). You describe your resources and actions
 in a small YAML catalogue, bab generates the OpenFGA model from it, and nobody edits the
 model by hand. If the store cannot be reached, the answer is never allow.
+
+## Install
+
+bab is on PyPI as `tenish-bab` (Python 3.11 or newer):
+
+```bash
+pip install tenish-bab
+```
+
+The quickstart below works from a clone, which also holds the demo, catalogues and `k8s/` manifests the package doesn't ship.
 
 ## Quickstart
 
@@ -110,22 +120,22 @@ projects, each usable on its own.
 
 Alpha. The decision, the generated model, the syncs, expiring grants and the HTTP service
 are built and run in our own deployment. Interfaces can still change between minor
-versions; [CHANGELOG.md](CHANGELOG.md) says what changed. Running pinned assertions
+versions; [CHANGELOG.md](https://github.com/tenishai/bab/blob/main/CHANGELOG.md) says what changed. Running pinned assertions
 against a policy change before it lands is designed, not built.
 
 ## Documentation
 
-- [docs/design.md](docs/design.md): the data model and the decision
-- [docs/design-leases.md](docs/design-leases.md): expiring grants, requests and short-lived credentials
-- [ARCHITECTURE.md](ARCHITECTURE.md): a map of the code, for people and coding agents
-- [RELEASING.md](RELEASING.md): how a release is cut and what it contains
-- [SECURITY.md](SECURITY.md): how to report a vulnerability
+- [docs/design.md](https://github.com/tenishai/bab/blob/main/docs/design.md): the data model and the decision
+- [docs/design-leases.md](https://github.com/tenishai/bab/blob/main/docs/design-leases.md): expiring grants, requests and short-lived credentials
+- [ARCHITECTURE.md](https://github.com/tenishai/bab/blob/main/ARCHITECTURE.md): a map of the code, for people and coding agents
+- [RELEASING.md](https://github.com/tenishai/bab/blob/main/RELEASING.md): how a release is cut and what it contains
+- [SECURITY.md](https://github.com/tenishai/bab/blob/main/SECURITY.md): how to report a vulnerability
 
 ## Contributing
 
-Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup,
+Issues and pull requests are welcome. [CONTRIBUTING.md](https://github.com/tenishai/bab/blob/main/CONTRIBUTING.md) has the setup,
 the checks CI runs and the sign-off every commit needs; the
-[Code of Conduct](CODE_OF_CONDUCT.md) applies to everyone taking part.
+[Code of Conduct](https://github.com/tenishai/bab/blob/main/CODE_OF_CONDUCT.md) applies to everyone taking part.
 
 ## How this was built
 
@@ -142,6 +152,6 @@ with. Its commits name the Claude model in the trailer, not Ember.
 
 ## License
 
-MIT (see [LICENSE](LICENSE)).
+MIT (see [LICENSE](https://github.com/tenishai/bab/blob/main/LICENSE)).
 
 Copyright (C) 2026 tenish and the bab contributors
