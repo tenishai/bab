@@ -1,7 +1,7 @@
 # bab's image. Every input is pinned: the base image by digest, Python packages by
 # the lock (uv export --frozen writes requirements with hashes, pip verifies them),
 # the fga CLI by version. A bump is a line in a PR with the reason next to it.
-# Multi-arch: TARGETARCH is set by buildx (amd64 | arm64); a plain docker build gets amd64.
+# Multi-arch: the builder sets TARGETARCH (amd64 | arm64) to the platform it builds for.
 FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159 AS deps
 ARG UV_VERSION=0.11.21
 WORKDIR /lock
@@ -11,7 +11,9 @@ RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
 
 FROM python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
 ARG FGA_VERSION=0.7.20
-ARG TARGETARCH=amd64
+# No default here: a default overrides the value the builder sets, and the arm64 image
+# then carries amd64 binaries (it did, up to 0.4.29).
+ARG TARGETARCH
 # The release passes the day as APT_REFRESH, so the upgrade below runs again on every
 # release instead of coming out of the build cache with last month's packages.
 ARG APT_REFRESH=
