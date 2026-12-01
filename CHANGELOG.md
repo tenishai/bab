@@ -6,6 +6,10 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **A release builds faster.** The arm64 half of the image is built on an arm64 machine, where it was built under emulation.
+
 ## [0.4.29] - 2026-11-24
 
 ### Fixed
