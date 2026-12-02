@@ -9,7 +9,7 @@ from sqlalchemy import select
 from bab import catalogue
 from bab.service.app import Settings, create_app
 from bab.service.identity import Caller, ConsoleAuth, IdentityError, StaticVerifier
-from bab.service.ledger import Event, Ledger
+from bab.service.ledger import Event, Integration, Ledger
 from bab.service.minters import StaticMinter
 from bab.store import Tuple
 from tests.conftest import FakeStore
@@ -171,6 +171,22 @@ class PodVerifier:
         except KeyError as exc:
             raise IdentityError("unknown token") from exc
         return Caller("agent", sa, namespace=ns)
+
+
+def test_a_new_team_gets_the_ceiling_less_a_permission_the_catalogue_dropped(world):
+    c, store, _, _ = world
+    connect(c, ["aws_inventory_read"])
+    # The row was connected under an older catalogue: it still names a permission the model no longer has.
+    ledger = c.app.state.ledger
+    with ledger.session() as s:
+        row = s.get(Integration, "aws-prod")
+        row.ceiling = ["aws_inventory_read", "aws_retired_read"]
+        s.commit()
+    body = {"agents": [{"name": "sherlock", "team": "payments", "namespace": "sherlock", "service_account": "agent-sherlock"}]}
+    r = c.put("/topology", json=body, headers=ADMIN)
+    assert r.status_code == 200, r.text
+    assert Tuple("team:payments", "ceiling_aws_inventory_read", "integration:aws-prod") in store.tuples
+    assert not [t for t in store.tuples if t.relation == "ceiling_aws_retired_read"]
 
 
 @pytest.fixture

@@ -6,8 +6,11 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.30] - 2026-12-02
+
 ### Fixed
 
+- **A topology push no longer fails on a connection made under an older catalogue.** When a team first appears, the push gives it the ceiling every connected integration already has. A connection made before a permission was dropped from the catalogue still named it, the store refused that one tuple, and the whole push failed with a 500, after the agents had already been moved to their new teams. Those teams were left with no ceiling, so new access for their agents was refused. It never showed while every agent was filed under one team. The push now skips a permission the catalogue no longer has, and a write the store refuses answers 503 like every other store failure.
 - **The arm64 image carries arm64 tools.** `fga` in the arm64 image were the amd64 builds, up to 0.4.29: the Dockerfile gave the target architecture a default, and that default replaced the value the builder sets. They ran only where the machine could emulate amd64.
 
 ### Changed

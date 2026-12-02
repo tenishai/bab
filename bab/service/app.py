@@ -722,7 +722,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 s.add(row)
             else:
                 if picked is not None:
-                    spec, names = with_set(row.spec, picked), list(row.ceiling)
+                    # The ceiling it had, less any permission the catalogue has since dropped.
+                    spec, names = with_set(row.spec, picked), [n for n in row.ceiling if cat.action(n) is not None]
                 # The set stated whole, changed or not: a pick still waiting on it is taken back.
                 withdraw_repositories(s, integration, caller.actor, now)
                 if ((row.spec or {}).get("repositories"), every_repository(row.spec)) != (
@@ -766,9 +767,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # give it the same one now (the same tuples connect writes).
                 have = set(store.read_all())
                 teams = sorted({f"team:{a['team']}" for a in topology.agents(topo)})
+                # A row connected under an older catalogue can still name a permission the
+                # catalogue has since dropped: the model has no relation for it, the store
+                # refuses the tuple, and the whole push would fail on it.
                 extend = [Tuple(team, f"ceiling_{p}", obj(i.id)) for i in s.scalars(select(Integration))
                           for team in teams for p in i.ceiling
-                          if Tuple(team, f"ceiling_{p}", obj(i.id)) not in have]
+                          if cat.action(p) is not None and Tuple(team, f"ceiling_{p}", obj(i.id)) not in have]
                 if extend:
                     store.write(extend)
             except StoreError as exc:
