@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.31] - 2026-12-02
+
 ### Added
 
 - **A room can connect any MCP server.** A new vendor, `mcp`, is one connection per server: the row's id is the room's name for it, its `spec` carries what the room and the tool gateway need (the server's URL, which tools change things), and bab reads none of it. Two permissions cover every server, `mcp_tools_read` ("Use its read tools", read tier) and `mcp_tools_write` ("Use every tool", mutate tier), and a grant is on one connection: an agent that holds a level on one server holds nothing on another. A lease carries `{"token": <the connection's bearer token>}` for an hour. The server sees the connection, not the agent; the gateway is what holds the agent to the tools its level allows, and the lease's note says so.
