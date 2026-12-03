@@ -6,6 +6,10 @@ bab is the only principal the vendor trusts; agents never hold anything standing
 Where a vendor's own key does not expire (Datadog), bab may keep one per agent and
 hand it out lease after lease: the lease is still the hour, and the key goes when
 what the agent may do changes (see DatadogMinter.mint_standing).
+
+Two vendors have no identity of bab's to trust and are connected with a credential the
+room hands over: any MCP server (a bearer token) and Amplitude (a service account). bab
+keeps that credential in the secret store, never in its ledger (see KeptCredential).
 """
 
 from __future__ import annotations
@@ -27,7 +31,19 @@ import httpx
 
 from bab.catalogue import Action
 from bab.service import models as discovery
-from bab.service.keys import NAME_OK, KeyStore, KeyStoreError, sero_keys_from_env
+from bab.service.keys import (
+    NAME_OK,
+    SERO_ACTING_EMAIL_ENV,
+    SERO_AUDIENCE_ENV,
+    SERO_NAMESPACE_ENV,
+    SERO_URL_ENV,
+    Connections,
+    Kept,
+    KeyStore,
+    KeyStoreError,
+    connections_from_env,
+    sero_keys_from_env,
+)
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +58,11 @@ class NotConfigured(MintError):
 
 class NameTaken(MintError):
     """The vendor already has a credential under the name asked for."""
+
+
+class BadCredential(MintError):
+    """What a room handed over to connect with is not what the vendor's connection takes.
+    The sentence names fields, never a value."""
 
 
 class Unreachable(MintError):
@@ -61,7 +82,13 @@ class Minter(Protocol):
     """A minter may also offer `mint_standing` (the same arguments as `mint`: a lease on
     everything the agent holds, which may hand out a key kept across leases) and
     `drop(agent, integration_id)` (what the agent may do there changed or ended: a kept
-    key goes). The service calls them when they are there."""
+    key goes). The service calls them when they are there.
+
+    A vendor connected with a credential of its own offers `keep(integration_id, credential)`
+    (validate it and keep it), `forget(integration_id)` (the connection is gone) and
+    `catalog_token(integration_id, spec)` (a token and when it ends, for the gateway to list
+    the vendor's tools with; no agent is behind that call). `check_spec(spec)` refuses a
+    connection's settings before anything is saved."""
 
     name: str
 
@@ -1568,6 +1595,209 @@ def _iso_epoch(iso: str) -> float:
         return 0.0
 
 
+# ---- connections made with a credential of their own: an MCP server, Amplitude ---------
+
+CONNECTIONS_NOT_CONFIGURED = (
+    "the permission service has no secret store to keep a connection's credential in "
+    f"({SERO_URL_ENV}, {SERO_AUDIENCE_ENV}, {SERO_NAMESPACE_ENV} and {SERO_ACTING_EMAIL_ENV}): nothing was saved")
+# How long the gateway may hold a token it asked for to list a connection's tools. Short: a
+# connection saved again with a new credential is then picked up within minutes.
+CATALOG_TOKEN_SECONDS = 600
+MCP_NOTE = ("the connection's one shared token: the server sees the connection, not the agent, "
+            "and the gateway is what holds the agent to its tools")
+AMPLITUDE_TOKEN_URLS = {"us": "https://mcp.amplitude.com/token", "eu": "https://mcp.eu.amplitude.com/token"}
+# The read scope, and the name older accounts know it by: tried in turn when the first is refused as invalid.
+AMPLITUDE_SCOPES = ("all:read", "mcp:read")
+AMPLITUDE_MARGIN_S = 60  # a token is handed out as ending this long before Amplitude ends it
+AMPLITUDE_NOTE = ("a read-only token for the room's one Amplitude service account: Amplitude sees that "
+                  "account, not the agent, and the gateway is what holds the agent to its grant")
+
+
+class KeptCredential:
+    """What the minters of such vendors share. The room hands the credential over once, in
+    the body of the connect (`keep`); bab validates its shape, keeps it in the secret store
+    under the integration's id and reads it back on every lease. It is never in the ledger,
+    a log line or an answer. `fields` are the names a credential must carry, all of them."""
+
+    name = ""
+    label = ""
+    fields: tuple[str, ...] = ()
+
+    def __init__(self, connections: Connections | None = None, now=time.time):
+        self.connections = connections if connections is not None else Connections(None)
+        self.now = now
+
+    def keep(self, integration_id: str, credential: dict) -> None:
+        given = credential if isinstance(credential, dict) else {}
+        values = {f: str(given.get(f) or "").strip() for f in self.fields}
+        missing = [f for f, v in values.items() if not v]
+        if missing or set(given) - set(self.fields):
+            takes = " and ".join(self.fields)
+            raise BadCredential(f"{self.label} is connected with {takes}" + (
+                f": {' and '.join(missing)} missing" if missing else " and nothing else"))
+        if not NAME_OK.match(integration_id):
+            raise BadCredential(f"{integration_id!r} cannot name a kept credential")
+        if not self.connections.configured:
+            raise NotConfigured(CONNECTIONS_NOT_CONFIGURED)
+        try:
+            self.connections.put(integration_id, values)
+        except KeyStoreError as exc:
+            raise MintError(f"the credential for {integration_id} was not kept: {exc}") from exc
+
+    def forget(self, integration_id: str) -> None:
+        """The connection is gone. Never raises: a store that refuses leaves a record no row
+        names, which the next connection under that id replaces."""
+        try:
+            self.connections.remove(integration_id)
+        except KeyStoreError as exc:
+            log.warning("the credential kept for %s was not removed from the store: %s", integration_id, exc)
+
+    def _credential(self, integration_id: str) -> Kept:
+        kept = self.connections.get(integration_id)
+        if kept is None or any(not kept.values.get(f) for f in self.fields):
+            raise NotConfigured(f"no credential is kept for {integration_id}: connect it again under Admin > Integrations")
+        return kept
+
+
+class McpMinter(KeptCredential):
+    """Any MCP server a room connects with a bearer token. The server knows one caller, the
+    connection, so there is nothing to narrow at the vendor: a lease hands the connection's
+    token to the gateway for the hour, and the gateway reads what the agent was granted
+    (`mcp_tools_read`, `mcp_tools_write`) to decide which of the server's tools it may call.
+    The grant is on one connection, so holding it on one server opens no other. Nothing is
+    made at the vendor, so there is nothing to end."""
+
+    name = "mcp"
+    label = "an MCP server"
+    fields = ("token",)
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        token = self._credential(integration_id).values["token"]
+        return Minted(credential={"token": token}, expires_at=self.now() + max(1, int(seconds)), handle={}, note=MCP_NOTE)
+
+    def end(self, handle):
+        return
+
+    def catalog_token(self, integration_id: str, spec: dict) -> tuple[str, float]:
+        return self._credential(integration_id).values["token"], self.now() + CATALOG_TOKEN_SECONDS
+
+
+class AmplitudeMinter(KeptCredential):
+    """Amplitude's MCP server takes a token it issues to a service account (OAuth client
+    credentials). The room keeps one service account, a client id and secret, with bab; a
+    lease is one exchange, a token of Amplitude's own that ends on Amplitude's clock and
+    reads only (the `all:read` scope; `mcp:read` where an account still names it so). The
+    integration's `region` (us, the default, or eu) picks the host. Amplitude attributes
+    every call to the service account, so the agent is told apart by the gateway alone.
+    A token cannot be ended early: it runs out, within the lease."""
+
+    name = "amplitude"
+    label = "Amplitude"
+    fields = ("client_id", "client_secret")
+
+    def __init__(self, connections: Connections | None = None, http=None, now=time.time):
+        super().__init__(connections, now)
+        self.http = http or self._http
+        self._listing: dict[str, tuple[float, str, str, float]] = {}  # id -> kept_at, region, token, ends
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _http(method: str, url: str, headers: dict, form: dict | None) -> tuple[int, dict]:
+        try:
+            resp = httpx.request(method, url, headers=headers, data=form, timeout=10.0)
+        except httpx.HTTPError as exc:
+            raise MintError(f"Amplitude did not answer: {exc.__class__.__name__}") from exc
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {}
+        return resp.status_code, data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def region(spec: dict | None) -> str:
+        region = str((spec or {}).get("region") or "us").strip().lower()
+        if region not in AMPLITUDE_TOKEN_URLS:
+            raise BadCredential(f"an Amplitude region is us or eu, not {region[:16]!r}")
+        return region
+
+    def check_spec(self, spec: dict | None) -> None:
+        self.region(spec)
+
+    @staticmethod
+    def _error(status: int, data: dict, secret: str) -> str:
+        """Amplitude's own words (`error`, `error_description`), never the secret."""
+        parts = [str(data.get(k)) for k in ("error", "error_description") if data.get(k)]
+        said = f"HTTP {status}" + (f" {': '.join(parts)}" if parts else "")
+        return said.replace(secret, "[the secret]") if secret else said
+
+    def _exchange(self, client_id: str, client_secret: str, region: str) -> tuple[str, float, str]:
+        """One client credentials exchange: the token, how many seconds it lives, the scope it carries."""
+        said = ""
+        for scope in AMPLITUDE_SCOPES:
+            status, data = self.http("POST", AMPLITUDE_TOKEN_URLS[region],
+                                     {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                                     {"grant_type": "client_credentials", "client_id": client_id,
+                                      "client_secret": client_secret, "scope": scope})
+            token = str(data.get("access_token") or "")
+            if status == 200 and token:
+                try:
+                    lives = float(data.get("expires_in") or 0)
+                except (TypeError, ValueError):
+                    lives = 0.0
+                return token, lives, scope
+            said = self._error(status, data, client_secret)
+            if str(data.get("error") or "") != "invalid_scope":
+                break
+        raise MintError(f"Amplitude refused the service account: {said}")
+
+    def _ends(self, now: float, seconds: float, lives: float) -> float:
+        ends = now + max(1, int(seconds))
+        return min(ends, now + max(1.0, lives - AMPLITUDE_MARGIN_S)) if lives > 0 else ends
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        kept = self._credential(integration_id)
+        token, lives, _ = self._exchange(kept.values["client_id"], kept.values["client_secret"], self.region(spec))
+        return Minted(credential={"token": token}, expires_at=self._ends(self.now(), seconds, lives), handle={},
+                      note=AMPLITUDE_NOTE)
+
+    def end(self, handle):
+        return
+
+    def keep(self, integration_id: str, credential: dict) -> None:
+        super().keep(integration_id, credential)
+        with self._lock:
+            self._listing.pop(integration_id, None)
+
+    def forget(self, integration_id: str) -> None:
+        super().forget(integration_id)
+        with self._lock:
+            self._listing.pop(integration_id, None)
+
+    def catalog_token(self, integration_id: str, spec: dict) -> tuple[str, float]:
+        """The same exchange, kept until it is near its end (or the service account or region
+        changed): the gateway asks every few minutes, and Amplitude need not hear each one."""
+        kept, region, now = self._credential(integration_id), self.region(spec), self.now()
+        with self._lock:
+            held = self._listing.get(integration_id)
+            if held and held[:2] == (kept.kept_at, region) and held[3] - now > AMPLITUDE_MARGIN_S:
+                return held[2], held[3]
+        token, lives, _ = self._exchange(kept.values["client_id"], kept.values["client_secret"], region)
+        ends = self._ends(now, CATALOG_TOKEN_SECONDS, lives)
+        with self._lock:
+            self._listing[integration_id] = (kept.kept_at, region, token, ends)
+        return token, ends
+
+    def probe(self, client_id: str, client_secret: str, region: str | None = None) -> dict:
+        """Does Amplitude take this service account? One exchange with what the room was
+        handed, before anything is kept."""
+        client_id, client_secret = client_id.strip(), client_secret.strip()
+        if not client_id or not client_secret:
+            raise BadCredential("Amplitude is connected with client_id and client_secret")
+        where = self.region({"region": region})
+        _, _, scope = self._exchange(client_id, client_secret, where)
+        return {"ok": True, "subject": client_id, "region": where, "scope": scope}
+
+
 def default_minters() -> dict[str, Minter]:
     """Datadog and GitHub are always registered; whether each can mint is decided per call
     from its mounted Secret (`BAB_DATADOG_DIR` /etc/bab/datadog, `BAB_GITHUB_DIR`
@@ -1575,10 +1805,16 @@ def default_minters() -> dict[str, Minter]:
     own identity from the metadata server and need nothing mounted; `BAB_GCP_AGENT_ACCOUNT`
     names each agent's own service account for the Google Cloud chain. Datadog keeps one key
     per agent when the secret store is named (`BAB_SERO_*`, see bab/service/keys.py), read
-    back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart."""
+    back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart. An MCP server and
+    Amplitude are connected with a credential the room hands over: kept in the same store at
+    a path of its own, read back from `BAB_CONNECTIONS_DIR` /etc/bab/connections; without a
+    store such a connection is refused."""
     dd_keys = sero_keys_from_env(os.environ, os.environ.get(DD_KEYS_DIR_ENV, "").strip() or DD_DEFAULT_KEYS_DIR,
                                  web_identity_token)
+    connections = connections_from_env(os.environ, web_identity_token)
     return {"aws": AwsMinter(),
             "gcp": GcpMinter(agent_account=os.environ.get(GCP_AGENT_ACCOUNT_ENV, "")),
             "datadog": DatadogMinter.from_dir(os.environ.get(DD_DIR_ENV, "").strip() or DD_DEFAULT_DIR, keys=dd_keys),
-            "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR)}
+            "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
+            "mcp": McpMinter(connections),
+            "amplitude": AmplitudeMinter(connections)}

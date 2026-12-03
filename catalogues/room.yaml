@@ -2,9 +2,10 @@
 #
 # Two kinds of vendor. A CLOUD (aws, gcp, azure) is connected one account, project or
 # subscription at a time; a permission is read access to one service there, and the
-# minter narrows the leased session to it. A SERVICE (datadog, atlassian, github, okta) is one
-# connection; a permission is one read capability the vendor's own API or MCP server
-# exposes, and the gateway in front of it is what honours the grant.
+# minter narrows the leased session to it. A SERVICE (datadog, atlassian, github, okta,
+# amplitude) is one connection; a permission is one read capability the vendor's own API or
+# MCP server exposes, and the gateway in front of it is what honours the grant. `mcp` is a
+# service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
 # `vendor` names the family; `group` is the vendor's own section; `extra` carries what a
 # minter needs (aws: IAM actions; gcp: roles; azure: role definitions). Read permissions
@@ -27,6 +28,8 @@ vendors:
   atlassian: {kind: service, label: Atlassian}
   github:    {kind: service, label: GitHub}
   okta:      {kind: service, label: Okta}
+  amplitude: {kind: service, label: Amplitude}
+  mcp:       {kind: service, label: MCP server}
   # Another agent in the room, one integration per agent (id = the agent's name). Talking
   # is a grant the switchboard reads, never a lease: nothing is minted for this vendor.
   agents:    {kind: service, label: Other agents}
@@ -234,6 +237,22 @@ actions:
      description: "Find people and groups, list a person's groups and a group's members, and check app assignments"}
   - {name: okta_access_write, tier: mutate, vendor: okta, group: Access, label: "Change group membership and assignments",
      description: "Add a person to a group, assign a person to an app, and set the profile attributes the room allows"}
+
+  # ---- amplitude: one level. The room holds one service account (a client id and secret) and
+  # each lease is a token Amplitude issues for it, read-only by Amplitude's own scope: Amplitude
+  # sees the room's service account, not the agent, and the gateway is what holds an agent to
+  # its grant. ----
+  - {name: amplitude_read, tier: read, vendor: amplitude, group: Analytics, label: "Read and query analytics",
+     description: "Query charts, dashboards, events, cohorts and experiments"}
+
+  # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
+  # every server, granted per connection: holding one on a server says nothing about the
+  # next. The server sees the connection's one token; the gateway reads the grant and decides
+  # which of the server's tools the agent may call. ----
+  - {name: mcp_tools_read, tier: read, vendor: mcp, group: Tools, label: "Use its read tools",
+     description: "Call the tools the server marks as read-only"}
+  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool",
+     description: "Call every tool the server offers, including the ones that change things"}
 
   # ---- agents: talking to another team's agent is a permission its owner requests ----
   - {name: a2a_ask, tier: read, vendor: agents, group: Colleagues, description: "Ask this agent for help; it answers from what it knows and never borrows a credential for the asker"}

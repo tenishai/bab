@@ -621,6 +621,117 @@ def test_the_key_store_is_the_secret_stores_machine_lane_and_a_mounted_secret(tm
     assert sero_keys_from_env({}, str(tmp_path), lambda audience: "t") is None
 
 
+def test_a_connections_credential_is_kept_in_the_store_and_read_back_whichever_was_kept_last():
+    """An MCP server is connected with a bearer token the room hands over. It is in memory at
+    once and on the mount later; a restart reads the mount; another replica's newer write
+    wins once the mount shows it; and forgetting holds even while the mount still shows it."""
+    from bab.service.keys import Connections
+    from bab.service.minters import BadCredential, McpMinter, MintError, NotConfigured
+    from tests.conftest import FakeKeys
+
+    clock = {"now": 1000.0}
+    keys = FakeKeys()
+    minter = McpMinter(Connections(keys, now=lambda: clock["now"]), now=lambda: clock["now"])
+    read, write = (catalogue.load("catalogues/room.yaml").action(n) for n in ("mcp_tools_read", "mcp_tools_write"))
+    with pytest.raises(NotConfigured, match="no credential is kept for acme-tools"):
+        minter.mint("ledger", "acme-tools", {}, [read], 3600)
+    # Its shape is checked before anything is kept, in a sentence that names fields and no value.
+    for bad in ({}, {"token": "  "}, {"token": "tok-1", "password": "hunter2"}):
+        with pytest.raises(BadCredential, match="an MCP server is connected with token") as refused:
+            minter.keep("acme-tools", bad)
+        assert "hunter2" not in str(refused.value) and "tok-1" not in str(refused.value)
+    assert keys.stored == {}
+    minter.keep("acme-tools", {"token": " tok-1\n"})
+    assert keys.stored == {"acme-tools": {"kept_at": 1000.0, "values": {"token": "tok-1"}}} and keys.mounted == {}
+    minted = minter.mint("ledger", "acme-tools", {"url": "https://tools.example.com/mcp"}, [read, write], 3600)
+    assert (minted.credential, minted.expires_at, minted.handle) == ({"token": "tok-1"}, 4600.0, {})
+    assert "gateway" in minted.note and "tok-1" not in minted.note
+    assert minter.catalog_token("acme-tools", {}) == ("tok-1", 1600.0)
+    minter.end(minted.handle)  # nothing was made at the server: nothing to end
+    # A restart: memory is empty, the mount has it.
+    keys.deliver()
+    again = McpMinter(Connections(keys, now=lambda: clock["now"]), now=lambda: clock["now"])
+    assert again.mint("ledger", "acme-tools", {}, [read], 60).credential == {"token": "tok-1"}
+    # Another replica connects it again: this one's memory is older than what the mount now shows.
+    clock["now"] = 2000.0
+    again.keep("acme-tools", {"token": "tok-2"})
+    assert minter.catalog_token("acme-tools", {})[0] == "tok-1"
+    keys.deliver()
+    assert minter.catalog_token("acme-tools", {})[0] == "tok-2"
+    # Forgotten: gone from the store, and not read back from a mount that still shows it.
+    clock["now"] = 3000.0
+    minter.forget("acme-tools")
+    assert keys.stored == {} and "acme-tools" in keys.mounted
+    with pytest.raises(NotConfigured):
+        minter.mint("ledger", "acme-tools", {}, [read], 3600)
+    keys.broken = True
+    minter.forget("acme-tools")  # a store that refuses is logged, never raised
+    with pytest.raises(MintError, match="was not kept: the secret store answered HTTP 503"):
+        minter.keep("acme-tools", {"token": "tok-3"})
+    # No store named: nothing can be kept, and the sentence says what is missing.
+    with pytest.raises(NotConfigured, match="no secret store to keep a connection's credential in .BAB_SERO_URL"):
+        McpMinter().keep("acme-tools", {"token": "tok-1"})
+
+
+def test_the_connections_store_is_a_path_and_a_secret_of_its_own(tmp_path):
+    from bab.service.keys import connections_from_env
+
+    env = {"BAB_SERO_URL": "http://secrets:8000", "BAB_SERO_AUDIENCE": "secrets-bab", "BAB_SERO_NAMESPACE": "room",
+           "BAB_SERO_ACTING_EMAIL": "bab@example.com", "BAB_CONNECTIONS_DIR": str(tmp_path)}
+    made = connections_from_env(env, lambda audience: "t")
+    assert (made.keys.path, made.keys.secret, made.keys.directory) == ("apps/bab/connections", "bab-connections", str(tmp_path))
+    (tmp_path / "acme-tools").write_text('{"kept_at": 5, "values": {"token": "tok-1"}}')
+    assert made.get("acme-tools").values == {"token": "tok-1"} and made.get("nope") is None
+    off = connections_from_env({}, lambda audience: "t")
+    assert off.configured is False and off.get("acme-tools") is None
+
+
+def test_amplitude_exchanges_the_service_account_for_a_read_token_in_its_region():
+    from bab.service.keys import Connections
+    from bab.service.minters import AmplitudeMinter, BadCredential, MintError
+    from tests.conftest import FakeAmplitude, FakeKeys
+
+    clock = {"now": 1000.0}
+    amp = FakeAmplitude(expires_in=1800)
+    minter = AmplitudeMinter(Connections(FakeKeys(), now=lambda: clock["now"]), http=amp, now=lambda: clock["now"])
+    read = catalogue.load("catalogues/room.yaml").action("amplitude_read")
+    with pytest.raises(BadCredential, match="Amplitude is connected with client_id and client_secret: client_secret missing"):
+        minter.keep("amplitude", {"client_id": "svc-1"})
+    minter.keep("amplitude", {"client_id": "svc-1", "client_secret": "amp-s3cret"})
+    minted = minter.mint("ledger", "amplitude", {}, [read], 3600)
+    method, url, headers, form = amp.calls[-1]
+    assert (method, url) == ("POST", "https://mcp.amplitude.com/token")
+    assert headers["Content-Type"] == "application/x-www-form-urlencoded"
+    assert form == {"grant_type": "client_credentials", "client_id": "svc-1", "client_secret": "amp-s3cret", "scope": "all:read"}
+    # Amplitude's token ends before the lease would: the credential says so, a minute early.
+    assert (minted.credential, minted.expires_at, minted.handle) == ({"token": "amp-1"}, 1000.0 + 1800 - 60, {})
+    assert "not the agent" in minted.note and "amp-1" not in minted.note
+    assert minter.mint("ledger", "amplitude", {}, [read], 600).expires_at == 1600.0
+    # The region is the connection's: eu has a host of its own, and anything else is refused.
+    minter.mint("ledger", "amplitude", {"region": "eu"}, [read], 3600)
+    assert amp.calls[-1][1] == "https://mcp.eu.amplitude.com/token"
+    with pytest.raises(BadCredential, match="us or eu"):
+        minter.check_spec({"region": "mars"})
+    # The gateway's listing token is one exchange kept until it nears its end, and made again
+    # when the service account is.
+    before = len(amp.calls)
+    first = minter.catalog_token("amplitude", {})
+    assert minter.catalog_token("amplitude", {}) == first == ("amp-4", 1600.0) and len(amp.calls) == before + 1
+    clock["now"] = 1560.0
+    assert minter.catalog_token("amplitude", {})[0] == "amp-5"
+    minter.keep("amplitude", {"client_id": "svc-1", "client_secret": "amp-s3cret"})
+    assert minter.catalog_token("amplitude", {})[0] == "amp-6"
+    # An account that knows the scope by its older name: asked again once, with that name.
+    old = FakeAmplitude(old_scope=True)
+    older = AmplitudeMinter(Connections(FakeKeys()), http=old, now=lambda: clock["now"])
+    assert older.probe("svc-1", "amp-s3cret", "eu") == {"ok": True, "subject": "svc-1", "region": "eu", "scope": "mcp:read"}
+    assert [c[3]["scope"] for c in old.calls] == ["all:read", "mcp:read"]
+    # A refusal is Amplitude's sentence, and the secret is never in it though Amplitude repeated it.
+    with pytest.raises(MintError, match="Amplitude refused the service account: HTTP 401 invalid_client") as refused:
+        older.probe("svc-1", "wrong-s3cret")
+    assert "wrong-s3cret" not in str(refused.value) and len(old.calls) == 3
+
+
 def test_every_datadog_permission_names_its_scopes():
     cat = catalogue.load("catalogues/room.yaml")
     scopes = {a.name: a.extra.get("scopes") for a in cat.for_vendor("datadog")}
