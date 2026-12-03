@@ -50,3 +50,27 @@ def test_port_from_env_ignores_kubernetes_service_links(monkeypatch):
     # A Service named bab on port 80 injects this; bab still listens on 8080.
     monkeypatch.setenv("BAB_PORT", "tcp://192.0.2.10:80")
     assert _port_from_env() == 8080
+
+
+def test_pypi_publishes_only_a_tag_and_runs_nothing_beside_the_token():
+    """The package goes to PyPI from a tag only, by Trusted Publishing, from a job that
+    holds the upload token and runs no script: build and check dependencies come from
+    PyPI unpinned, so they run in the release job, which can't mint that token."""
+    doc = _workflows()["release.yml"]
+    assert set(doc[True]) == {"push", "workflow_dispatch"}, "a merge to main publishes nothing"
+    assert set(doc[True]["push"]) == {"tags"}
+    jobs = doc["jobs"]
+    oidc = [name for name, job in jobs.items() if (job.get("permissions") or {}).get("id-token")]
+    assert oidc == ["pypi"], f"only the pypi job may mint an OIDC token, not {oidc}"
+    pypi = jobs["pypi"]
+    assert "release" in pypi["needs"], "PyPI gets the release job's files, after the release"
+    assert pypi["permissions"] == {"id-token": "write"}, "the token, and nothing beside it"
+    assert pypi.get("if") == "github.ref_type == 'tag'"
+    assert pypi["environment"]["name"] == "pypi", "the trusted publisher names this environment"
+    assert [s for s in pypi["steps"] if "run" in s] == [], "no script beside the token"
+    publish = pypi["steps"][-1]
+    assert publish["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert publish.get("if") == "github.ref_type == 'tag'", "a dry run never uploads"
+    assert not {"password", "user"} & set(publish.get("with", {})), "no token is passed"
+    release = [s.get("name", "") for s in jobs["release"]["steps"]]
+    assert any(n.startswith("The wheel and sdist carry the tag's version") for n in release)

@@ -101,6 +101,21 @@ jobs:
       - name: Wheel and sdist
         run: uv build --directory "$PACKAGE_DIR" --out-dir "$GITHUB_WORKSPACE/dist"
 
+      # Checked here, not in the pypi job: twine comes from PyPI unpinned, and nothing
+      # fetched that way runs in the job that can mint the upload token.
+      - name: The wheel and sdist carry the tag's version and pass twine's checks
+        working-directory: dist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls
+          [ "$(ls | wc -l)" -eq 2 ] || { echo "::error::dist must hold exactly one wheel and one sdist"; exit 1; }
+          for f in "tenish_bab-$VERSION-py3-none-any.whl" "tenish_bab-$VERSION.tar.gz"; do
+            [ -f "$f" ] || { echo "::error::expected $f"; exit 1; }
+          done
+          uvx twine check --strict ./*
+
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
@@ -154,7 +169,6 @@ jobs:
           path: |
             dist/*.whl
             dist/*.tar.gz
-            dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
 
@@ -200,41 +214,30 @@ jobs:
           grep -qF "$DIGEST" body.md || { printf '\n\n%s\n' "$line" >> body.md; gh release edit "$TAG" --notes-file body.md; }
 
   # The package goes to PyPI last: the same wheel and sdist the GitHub release carries,
-  # handed over by the release job and checked against its SHA256SUMS, so PyPI and the
-  # release hold identical files. A PyPI failure leaves the image and the release in place;
-  # re-run the workflow from the tag once it is fixed (skip-existing lets a re-run pass).
-  # PyPI takes the upload by Trusted Publishing: this job alone has `id-token: write` and
-  # runs in the `pypi` environment, and pypi.org trusts this repository, release.yml and
-  # that environment for tenish-bab. No PyPI token is stored here.
+  # built and checked by the release job and handed over as an artifact. A PyPI failure
+  # leaves the image and the release in place; re-run the workflow from the tag once it is
+  # fixed (skip-existing lets a re-run pass). This job holds `id-token: write`, runs in the
+  # `pypi` environment, and only downloads the files and publishes them: it runs no script,
+  # so no build or check dependency fetched from PyPI runs where the upload token can be
+  # minted (pypa/gh-action-pypi-publish's README asks for that split). The upload needs a
+  # trusted publisher on pypi.org for tenish-bab naming this repository, release.yml and
+  # the `pypi` environment (RELEASING.md). No PyPI token is stored here.
   pypi:
     name: PyPI
     needs: [checks, release]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:
       name: pypi
       url: https://pypi.org/p/tenish-bab
     permissions:
-      contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: python-dist
-          path: dist
-
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
-
-      - name: The files the release carries, and only those
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          ls
-          sha256sum --check --ignore-missing --strict SHA256SUMS
-          rm SHA256SUMS
-          [ "$(ls *.whl | wc -l)" -eq 1 ] && [ "$(ls *.tar.gz | wc -l)" -eq 1 ] && [ "$(ls | wc -l)" -eq 2 ] \
-            || { echo "::error::expected exactly one wheel and one sdist"; exit 1; }
-          uvx twine check --strict ./*
+          path: dist/
 
       - name: Publish to PyPI (a tag only)
         if: github.ref_type == 'tag'
