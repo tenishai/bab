@@ -34,6 +34,7 @@ a bad release is followed by a new one.
 | Wheel and sdist | files on the release |
 | `SHA256SUMS` | checksums of every file on the release |
 | Notes | this version's section of `CHANGELOG.md` |
+| Package on PyPI | `tenish-bab` on pypi.org: the same wheel and sdist as the release |
 
 Pull by digest when you deploy: a tag names a release, a digest names the bytes.
 
@@ -52,6 +53,12 @@ Each of these fails the workflow before anything is published:
 When the scan stops a release, fix it in a pull request (bump the package in `uv.lock`, the
 base image digest or the tool version in the `Dockerfile`), release that as the next patch
 version, and leave the failed tag as it is.
+
+The PyPI upload comes last, after the image and the GitHub release, so a failure there
+leaves both in place. It needs a trusted publisher on pypi.org, set up once by a PyPI owner of
+`tenish-bab`: owner `tenishai`, repository `bab`, workflow `release.yml`, environment `pypi`.
+No token is stored in the repository. Once it is fixed, build the tag again (below); the
+re-run skips files PyPI already has.
 
 ## Build a tag again
 
