@@ -1,7 +1,8 @@
 # Releasing
 
 A release is a tag. Pushing `vX.Y.Z` runs `.github/workflows/release.yml`, which tests the
-tagged commit, builds and checks the image, publishes it, and writes the GitHub release.
+tagged commit, builds and checks the image, publishes it, writes the GitHub release, and
+publishes the package to PyPI as `tenish-bab` by Trusted Publishing (its `pypi` job).
 Nothing else builds a release image, and nobody uploads anything by hand.
 
 ## Cut a release
