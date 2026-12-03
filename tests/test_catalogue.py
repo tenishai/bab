@@ -39,6 +39,20 @@ def test_okta_is_a_service_with_a_standing_read_and_a_thirty_day_write():
     assert not any(a.room_default or a.extra for a in cat.for_vendor("okta"))
 
 
+def test_an_mcp_server_and_amplitude_are_services_whose_levels_are_granted_per_connection():
+    """Any MCP server shares two names, read tools and every tool, whatever the server: the
+    model is written once, so a server a room connects later needs no new relation."""
+    cat = load("catalogues/room.yaml")
+    assert (cat.vendor("mcp").kind, cat.vendor("mcp").label) == ("service", "MCP server")
+    assert (cat.vendor("amplitude").kind, cat.vendor("amplitude").label) == ("service", "Amplitude")
+    assert {a.name: (a.tier, a.group, a.label) for a in cat.for_vendor("mcp")} == {
+        "mcp_tools_read": ("read", "Tools", "Use its read tools"),
+        "mcp_tools_write": ("mutate", "Tools", "Use every tool")}
+    assert {a.name: (a.tier, a.group, a.label) for a in cat.for_vendor("amplitude")} == {
+        "amplitude_read": ("read", "Analytics", "Read and query analytics")}
+    assert not any(a.room_default or a.extra for v in ("mcp", "amplitude") for a in cat.for_vendor(v))
+
+
 @pytest.mark.parametrize("raw,msg", [
     ({"resources": []}, "at least one level"),
     ({"resources": ["project"], "actions": [{"name": "Pod-Delete", "tier": "mutate"}]}, "bad action name"),

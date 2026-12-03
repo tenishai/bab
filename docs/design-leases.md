@@ -173,6 +173,8 @@ principal the vendor trusts.
 | Azure | workload identity federation client assertion | bab's check only | about 1 h |
 | GitHub | App installation token | `permissions` and `repositories` narrowing on the token request | 1 h |
 | Datadog | a **scoped application key**: one per agent, kept across leases, where bab has a key store; else one per lease, deleted at expiry | the key's own `scopes` | the lease is an hour; bab deletes the key when the agent's access changes |
+| Amplitude (built) | client-credentials exchange of the connection's service account at Amplitude's token endpoint for its region (`us`, `eu`), scope read only | the token's scope; the gateway holds the agent to its grant | the token's own life less a minute, an hour at most |
+| Any MCP server (built) | nothing is made: the lease carries the bearer token the room kept for that connection | the gateway only: it offers the agent the read tools or every tool, by the level it holds | the lease is an hour; the token is the connection's until a reviewer replaces it |
 | Fastly | create a token with `scope` and `expires_at` | the token's scope | expires itself |
 | OAuth vendors (Atlassian, Okta, Wiz) | client-credentials access token with scopes | the scopes | vendor default, about 1 h |
 

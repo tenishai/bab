@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
@@ -26,7 +27,14 @@ from bab.catalogue import Catalogue
 from bab.door import Door, Verdict, rfc3339
 from bab.service.identity import Caller, ConsoleAuth, IdentityError
 from bab.service.ledger import AgentRow, Event, GrantRow, Integration, Lease, Ledger, Request
-from bab.service.minters import DEFAULT_AUDIENCE, Minter, MintError, NotConfigured, Unreachable
+from bab.service.minters import (
+    DEFAULT_AUDIENCE,
+    BadCredential,
+    Minter,
+    MintError,
+    NotConfigured,
+    Unreachable,
+)
 from bab.service.models import PROVIDER_FOR
 from bab.store import Store, StoreError, Tuple
 from bab.sync import reconcile, topology
@@ -127,6 +135,12 @@ class ForAgentLeaseBody(LeaseBody):
     agent: str = Field(min_length=1, max_length=100)
 
 
+class CatalogLeaseBody(BaseModel):
+    """The gateway's ask for a token to list one connection's tools with: no agent is behind it."""
+
+    integration: str = Field(min_length=1, max_length=64)
+
+
 class CheckBody(BaseModel):
     agent: str
     action: str
@@ -139,6 +153,11 @@ class IntegrationBody(BaseModel):
     ceiling: list[str] = Field(default_factory=list)
     # A cloud account under its organization's row: the parent holds the hub role.
     parent: str | None = Field(default=None, max_length=64)
+    # What the vendor is connected with, for a vendor that has no identity of bab's to trust
+    # (an MCP server's bearer token, Amplitude's service account). Handed to the vendor's
+    # minter to keep in the secret store and nowhere else: never in the ledger, a log line or
+    # an answer. Omitted, whatever is kept stays (a ceiling edit carries none).
+    credential: dict[str, str] | None = Field(default=None, repr=False)
 
 
 class ProbeBody(BaseModel):
@@ -163,6 +182,10 @@ class ProbeBody(BaseModel):
     # identity, so the URL is built by bab from the location and the project, not taken from a caller.
     vertex_location: str | None = Field(default=None, min_length=1, max_length=32)
     vertex_url: str | None = Field(default=None, max_length=512)
+    # Amplitude: the service account to try, before it is kept, and the region it lives in (us or eu).
+    client_id: str | None = Field(default=None, min_length=1, max_length=256)
+    client_secret: str | None = Field(default=None, min_length=1, max_length=2048, repr=False)
+    region: str | None = Field(default=None, min_length=1, max_length=16)
 
 
 class DiscoverBody(BaseModel):
@@ -200,6 +223,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
 
     app = FastAPI(title="bab", version=_v("tenish-bab"))
     door = Door(store, cat)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_body(_, exc: RequestValidationError):
+        """What was wrong with a request and where, never what was sent: a body that is refused
+        may carry a credential, and the stock answer hands the whole body back."""
+        return JSONResponse(status_code=422, content={"detail": [
+            {"type": e.get("type"), "loc": list(e.get("loc") or ()), "msg": e.get("msg")} for e in exc.errors()]})
 
     # ---- callers -----------------------------------------------------------
 
@@ -409,6 +439,22 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         withdrawn = withdraw_all(s, row.id, actor, now)
         s.delete(row)
         return revoked, withdrawn
+
+    def keep_credential(integration: str, body: IntegrationBody) -> bool:
+        """Hand a connect's credential to its vendor's minter to keep. Refused whole when it is
+        not what the vendor takes (422), when bab has no store to keep it in (409: the
+        sentence says what is missing, and nothing is saved), or when the store refuses (502)."""
+        if body.credential is None:
+            return False
+        try:
+            minters[body.vendor].keep(integration, body.credential)
+        except BadCredential as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except NotConfigured as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except MintError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return True
 
     def room_default_or_403(s, body: DecideBody, caller: Caller) -> None:
         """The one decision a caller who is no reviewer may make: the room allowing its own
@@ -667,11 +713,25 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         are about to be, `agents` rows: it does not re-describe another vendor's.
         A set that changes under grants drops the credential cached for it, so the next lease carries
         the new set.
+        A `credential` is what a vendor with no identity of bab's to trust is connected with (an MCP
+        server, Amplitude): a reviewer's to hand over, kept by the vendor's minter in the secret store
+        and never in the ledger or an answer. Without one, what is kept stays; with one, every lease
+        made from the old one is ended. A vendor that keeps none refuses it (422).
         A `parent` hangs this row under an organization (a cloud account under its hub) or under a
         service connection (a repository set under the GitHub connection), one level deep: the parent
         must be the same vendor and must not have a parent of its own."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
+        minter = minters.get(body.vendor)
+        if body.credential is not None:
+            reviewer(caller)
+            if not hasattr(minter, "keep"):
+                raise HTTPException(422, f"{body.vendor!r} is not connected with a credential of its own")
+        if hasattr(minter, "check_spec"):
+            try:
+                minter.check_spec(body.spec)
+            except MintError as exc:
+                raise HTTPException(422, str(exc)) from exc
         now = settings.now()
         stale: set[tuple[str, str]] = set()
         with ledger.session() as s:
@@ -715,6 +775,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     raise HTTPException(422, f"{body.parent!r} is itself under {parent.parent!r}; an integration hangs one level deep")
                 if parent is None or parent.vendor != body.vendor or parent.kind not in ("org", "connection"):
                     raise HTTPException(422, f"{body.parent!r} is not a connected {body.vendor} organization or service connection")
+            # Kept before the row is written: a connection is never saved beside a credential that was not.
+            kept = keep_credential(integration, body)
             row = s.get(Integration, integration)
             spec = body.spec if picked is None else picked
             if row is None:
@@ -726,9 +788,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     spec, names = with_set(row.spec, picked), [n for n in row.ceiling if cat.action(n) is not None]
                 # The set stated whole, changed or not: a pick still waiting on it is taken back.
                 withdraw_repositories(s, integration, caller.actor, now)
-                if ((row.spec or {}).get("repositories"), every_repository(row.spec)) != (
+                if kept or ((row.spec or {}).get("repositories"), every_repository(row.spec)) != (
                         spec.get("repositories"), every_repository(spec)):
-                    # The set an agent's credential is narrowed to changed: the one in hand is for the old set.
+                    # The set an agent's credential is narrowed to changed, or what the connection is
+                    # made with did: the one in hand is for the old set, or made from the old one.
                     stale = {(g.agent, integration) for g in ledger.active_grants_on(s, integration)}
                     for agent, _ in sorted(stale):
                         end_live(s, agent, integration, now)
@@ -742,11 +805,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             except StoreError as exc:
                 raise HTTPException(503, f"the store cannot answer: {exc}") from exc
             ledger.event(s, now, "integration.put", caller.actor, integration=integration, vendor=body.vendor,
-                         ceiling=len(names), teams=len(teams))
+                         ceiling=len(names), teams=len(teams), **({"credential": "kept"} if kept else {}))
             s.commit()
         forget_live(stale)
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
-                "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec)}
+                "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec),
+                "credential_kept": kept}
 
     @app.put("/topology")
     def put_topology(body: TopologyBody, caller: Console):
@@ -965,9 +1029,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def delete_integration(integration: str, caller: Console):
         """Disconnect: the row, every active grant on it (revoked), every request still waiting
         on it (withdrawn), and every tuple naming it (room link, ceilings, grants). Leases already
-        minted run out on their own; a key kept across leases is deleted. A row that is not
-        there is 404 whoever asks: that it is absent is no secret from a caller holding the
-        console token."""
+        minted run out on their own; a key kept across leases is deleted, and so is the credential
+        the connection was made with, where its vendor keeps one. A row that is not there is 404
+        whoever asks: that it is absent is no secret from a caller holding the console token."""
         with ledger.session() as s0:
             row0 = integration_or_404(s0, integration)
         if row0.vendor != AGENTS_VENDOR:
@@ -988,6 +1052,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             ledger.event(s, now, "integration.removed", caller.actor, integration=integration,
                          grants_revoked=revoked, tuples_deleted=len(gone))
             s.commit()
+        forget = getattr(minters.get(row0.vendor), "forget", None)
+        if forget is not None:
+            forget(integration)
         return {"removed": integration, "grants_revoked": revoked, "tuples_deleted": len(gone)}
 
     @app.get("/integrations")
@@ -1438,6 +1505,29 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(403, f"{body.agent} does not hold {refused} on {body.integration}" if refused
                                     else f"{body.agent} holds nothing on {body.integration}") from exc
             raise
+
+    @app.post("/leases/catalog")
+    def post_catalog_lease(body: CatalogLeaseBody, caller: Gateway):
+        """The tool gateway asks for a token to list one connection's tools with. No agent is
+        behind the call and nothing an agent may do follows from it: what an agent may call is
+        still its own lease. Only a vendor connected with a credential of its own answers (the
+        others are 501); a connection with nothing kept is 409 with the sentence. The gateway
+        asks every few minutes for every connection, so this writes a log line, not the ledger."""
+        with ledger.session() as s:
+            integ = integration_or_404(s, body.integration)
+            iid, vendor, spec = integ.id, integ.vendor, dict(integ.spec or {})
+        catalog_token = getattr(minters.get(vendor), "catalog_token", None)
+        if catalog_token is None:
+            raise HTTPException(501, f"bab hands out no token to list {vendor!r} tools with")
+        try:
+            token, expires_at = catalog_token(iid, spec)
+        except NotConfigured as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except MintError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        expires = rfc3339(datetime.fromtimestamp(expires_at, tz=UTC))
+        log.info("catalog token for %s (%s) -> %s/%s, until %s", iid, vendor, caller.namespace, caller.name, expires)
+        return {"integration": iid, "vendor": vendor, "token": token, "expires_at": expires}
 
     @app.get("/leases")
     def list_leases(_: Console, agent: str | None = None, integration: str | None = None,

@@ -209,6 +209,33 @@ class FakeGitHub:
         return 405, {"message": "method"}
 
 
+class FakeAmplitude:
+    """Amplitude's token endpoint as the AmplitudeMinter's `http` function: one service
+    account, a token per exchange that lives `expires_in` seconds. `old_scope` makes it an
+    account that refuses `all:read` as invalid and knows the scope as `mcp:read`. A wrong
+    secret is refused in a sentence that repeats it, which a vendor may do and bab must not."""
+
+    def __init__(self, client_id: str = "svc-1", client_secret: str = "amp-s3cret", expires_in: int = 3600,
+                 old_scope: bool = False):
+        self.client_id, self.client_secret, self.expires_in, self.old_scope = client_id, client_secret, expires_in, old_scope
+        self.calls: list[tuple[str, str, dict, dict]] = []
+        self.n = 0
+
+    def __call__(self, method, url, headers, form):
+        form = dict(form or {})
+        self.calls.append((method, url, dict(headers), form))
+        if method != "POST" or not url.endswith("/token") or form.get("grant_type") != "client_credentials":
+            return 400, {"error": "unsupported_grant_type"}
+        if (form.get("client_id"), form.get("client_secret")) != (self.client_id, self.client_secret):
+            return 401, {"error": "invalid_client",
+                         "error_description": f"client authentication failed for secret {form.get('client_secret')}"}
+        if form.get("scope") != ("mcp:read" if self.old_scope else "all:read"):
+            return 400, {"error": "invalid_scope", "error_description": "the requested scope is unknown"}
+        self.n += 1
+        return 200, {"access_token": f"amp-{self.n}", "token_type": "Bearer", "expires_in": self.expires_in,
+                     "scope": form["scope"]}
+
+
 def fake_jwt(claims: dict) -> str:
     """An unsigned JWT with these claims: what the metadata server's identity endpoint answers."""
     import base64

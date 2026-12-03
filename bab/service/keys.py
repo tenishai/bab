@@ -10,6 +10,10 @@ The store is written through sero's machine lane and read from a mounted Secret:
 never returns a value, it delivers one to the cluster, so what bab wrote comes back as
 a file a minute or so later. bab only needs the file after a restart; while it runs,
 the key it made is in memory.
+
+The same lane keeps a second kind of record at a path of its own: the credential a room
+handed bab when it connected a vendor that has no identity of bab's to trust (a bearer
+token for an MCP server, a service account's client id and secret). See `Connections`.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
@@ -33,6 +38,11 @@ SERO_DEFAULT_APP = "bab"
 # bab has just made (it then makes another, and the first is deleted with its lease).
 SERO_REFRESH = "1m"
 SERO_REDELIVER_S = 60  # how often a mount that does not show the store asks for delivery again
+# The credentials connections were made with: their own path, Secret and mount.
+CONNECTIONS_DIR_ENV = "BAB_CONNECTIONS_DIR"
+CONNECTIONS_DEFAULT_DIR = "/etc/bab/connections"
+CONNECTIONS_SECRET = "bab-connections"
+CONNECTIONS_RECORDS = "connections"
 # A record's name is a key in a Kubernetes Secret and a file name in its mount.
 NAME_OK = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
 
@@ -198,16 +208,86 @@ def _own_namespace(path: str = "/var/run/secrets/kubernetes.io/serviceaccount/na
         return None
 
 
-def sero_keys_from_env(env, directory: str, token: Callable[[str], str]) -> SeroKeys | None:
+def sero_keys_from_env(env, directory: str, token: Callable[[str], str], *, secret: str = "bab-datadog-keys",
+                       records: str = "datadog-keys", warn: bool = True) -> SeroKeys | None:
     """The secret store when a deployment names all of it, else None: bab then keeps no key
-    past its lease, which is how it ran before there was a store to keep one in."""
+    past its lease, which is how it ran before there was a store to keep one in. `records`
+    names the path under the application (`apps/<app>/<records>`) and `secret` the Secret
+    it is delivered as, so two kinds of record never share a path or a mount."""
     url, audience, namespace, email = (env.get(k, "").strip() for k in (
         SERO_URL_ENV, SERO_AUDIENCE_ENV, SERO_NAMESPACE_ENV, SERO_ACTING_EMAIL_ENV))
     named = [v for v in (url, audience, namespace, email) if v]
     if len(named) < 4:
-        if named:
+        if named and warn:
             log.warning("the secret store is half configured (%s, %s, %s and %s go together): no key is kept past its lease",
                         SERO_URL_ENV, SERO_AUDIENCE_ENV, SERO_NAMESPACE_ENV, SERO_ACTING_EMAIL_ENV)
         return None
-    return SeroKeys(url, audience, namespace, email, directory, token=token,
-                    app=env.get(SERO_APP_ENV, "").strip() or SERO_DEFAULT_APP, k8s_namespace=_own_namespace())
+    app = env.get(SERO_APP_ENV, "").strip() or SERO_DEFAULT_APP
+    return SeroKeys(url, audience, namespace, email, directory, token=token, app=app, secret=secret,
+                    path=f"apps/{app}/{records}", k8s_namespace=_own_namespace())
+
+
+@dataclass(frozen=True)
+class Kept:
+    """One connection's credential and when it was kept."""
+
+    values: dict[str, str] = field(repr=False)
+    kept_at: float = 0.0
+
+
+class Connections:
+    """The credential each connection was made with, one record per integration id.
+
+    A room connects some vendors by handing bab a credential (there is no identity of bab's
+    for the vendor to trust). bab's ledger never holds it: it goes to the secret store and
+    comes back as a mounted file. A write is in memory at once and on the mount a minute or
+    so later, so a read takes whichever of the two was kept last: this process's own write
+    before the mount shows it, another replica's write once the mount does. Forgetting is
+    remembered the same way, so a record the mount still shows for a minute is not read
+    back. With no store named, nothing can be kept and `put` says so; it never pretends."""
+
+    def __init__(self, keys: KeyStore | None, now: Callable[[], float] = time.time):
+        self.keys = keys
+        self.now = now
+        self._held: dict[str, Kept] = {}
+        self._gone: dict[str, float] = {}
+
+    @property
+    def configured(self) -> bool:
+        return self.keys is not None
+
+    def put(self, name: str, values: dict[str, str]) -> Kept:
+        if self.keys is None:
+            raise KeyStoreError("no secret store is named to keep a credential in")
+        kept = Kept(dict(values), float(self.now()))
+        self.keys.put(name, {"kept_at": kept.kept_at, "values": kept.values})
+        self._held[name] = kept
+        self._gone.pop(name, None)
+        return kept
+
+    def get(self, name: str) -> Kept | None:
+        held = self._held.get(name)
+        record = self.keys.get(name) if self.keys is not None else None
+        values = (record or {}).get("values")
+        if isinstance(values, dict) and all(isinstance(v, str) for v in values.values()):
+            try:
+                mounted = Kept(dict(values), float(record.get("kept_at") or 0.0))
+            except (TypeError, ValueError):
+                mounted = Kept(dict(values), 0.0)
+            if mounted.kept_at > self._gone.get(name, float("-inf")) and (held is None or mounted.kept_at > held.kept_at):
+                return mounted
+        return held
+
+    def remove(self, name: str) -> None:
+        """Forget one record: gone from this process at once, from the store when it answers."""
+        self._held.pop(name, None)
+        self._gone[name] = float(self.now())
+        if self.keys is not None:
+            self.keys.remove(name)
+
+
+def connections_from_env(env, token: Callable[[str], str]) -> Connections:
+    """Where connections' credentials are kept: the secret store when one is named
+    (`BAB_SERO_*`), read back from `BAB_CONNECTIONS_DIR` after a restart; else nowhere."""
+    return Connections(sero_keys_from_env(env, env.get(CONNECTIONS_DIR_ENV, "").strip() or CONNECTIONS_DEFAULT_DIR, token,
+                                          secret=CONNECTIONS_SECRET, records=CONNECTIONS_RECORDS, warn=False))

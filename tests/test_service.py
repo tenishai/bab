@@ -1556,3 +1556,161 @@ def test_a_missing_integration_is_404_whoever_asks(world):
     assert c.delete("/integrations/aws-prod", headers=OWNER).status_code == 403
     assert c.delete("/integrations/aws-prod", headers=ADMIN).status_code == 200
     assert c.delete("/integrations/aws-prod", headers=OWNER).status_code == 404
+
+
+def connections_room(keys="fake"):
+    """A room with a tool gateway whose connections keep a credential of their own: any MCP
+    server and Amplitude. `keys=None` is a bab with no secret store named."""
+    from bab.service.keys import Connections
+    from bab.service.minters import AmplitudeMinter, McpMinter
+    from tests.conftest import FakeAmplitude, FakeKeys
+
+    clock = {"now": T0}
+    now = lambda: clock["now"].timestamp()
+    keys = FakeKeys() if keys == "fake" else keys
+    kept = Connections(keys, now=now)
+    amp = FakeAmplitude()
+    minters = {"aws": StaticMinter(now=now), "mcp": McpMinter(kept, now=now), "amplitude": AmplitudeMinter(kept, http=amp, now=now)}
+    verifier = PodVerifier({"ledger-pod": ("agent-ledger", "ledger"), "gateway-pod": ("tool-gateway", "gateway"),
+                            "stray-pod": ("default", "kube-system")})
+    ledger = Ledger()
+    app = create_app(FakeStore({Tuple("user:kyle@example.com", "member", "team:admins")}), catalogue.load("catalogues/room.yaml"),
+                     ledger, verifier, ConsoleAuth("console-secret"), minters,
+                     Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"],
+                              gateway_service_account="gateway/tool-gateway"))
+    c = TestClient(app)
+    c.put("/topology", json={"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"},
+                                        {"name": "watson", "team": "sre", "namespace": "watson", "service_account": "agent-watson"}]},
+          headers=ADMIN)
+    return c, clock, keys, amp, ledger
+
+
+def everything_written_down(c, ledger) -> str:
+    """Every ledger row and every listing a person can read, as one string to look for a secret in."""
+    from bab.service.ledger import Base
+
+    with ledger.session() as s:
+        rows = [repr(tuple(r)) for t in Base.metadata.sorted_tables for r in s.execute(select(t))]
+    return "\n".join(rows + [c.get(path, headers=ADMIN).text for path in ("/integrations", "/events", "/leases", "/requests")])
+
+
+def test_an_mcp_server_is_connected_with_its_token_and_leased_to_the_agent_that_holds_it():
+    c, _, keys, _, ledger = connections_room()
+    tools = {"vendor": "mcp", "ceiling": ["mcp_tools_read", "mcp_tools_write"]}
+    spec = {"url": "https://tools.example.com/mcp", "label": "Acme tools", "write_tools": ["create_thing"]}
+    # A credential is a reviewer's to hand over, only to a vendor that keeps one, and only in its shape.
+    put = {**tools, "spec": spec, "credential": {"token": "tok-acme-1"}}
+    assert c.put("/integrations/acme-tools", json=put, headers=OWNER).status_code == 403
+    r = c.put("/integrations/aws-prod", json={"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::123456789012:role/R"},
+                                              "ceiling": ["aws_inventory_read"], "credential": {"token": "tok-acme-1"}}, headers=ADMIN)
+    assert r.status_code == 422 and r.json()["detail"] == "'aws' is not connected with a credential of its own"
+    r = c.put("/integrations/acme-tools", json={**put, "credential": {"token": " "}}, headers=ADMIN)
+    assert r.status_code == 422 and "connected with token" in r.json()["detail"]
+    # A body that is the wrong shape is refused without being repeated back.
+    r = c.put("/integrations/acme-tools", json={**put, "credential": {"token": {"nested": "tok-acme-1"}}}, headers=ADMIN)
+    assert r.status_code == 422 and "tok-acme-1" not in r.text
+    assert c.get("/integrations", headers=ADMIN).json()["integrations"] == [] and keys.stored == {}
+    # Two servers side by side, each a connection of its own with a token of its own.
+    r = c.put("/integrations/acme-tools", json=put, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["credential_kept"] is True and "credential" not in r.json(), r.text
+    assert c.put("/integrations/other-tools", json={**tools, "spec": {"url": "https://other.example.com/mcp"},
+                                                    "credential": {"token": "tok-other-1"}}, headers=ADMIN).status_code == 200
+    assert keys.stored["acme-tools"]["values"] == {"token": "tok-acme-1"}
+    grant(c, "ledger", "acme-tools", ["mcp_tools_read"])
+    # The gateway leases it for the agent that holds the grant, on that connection and no other.
+    ask = {"agent": "ledger", "integration": "acme-tools"}
+    first = c.post("/leases/for-agent", json=ask, headers=GATEWAY)
+    assert first.status_code == 200, first.text
+    assert (first.json()["credential"], first.json()["granted"]) == ({"token": "tok-acme-1"}, ["mcp_tools_read"])
+    assert first.json()["expires_at"] == "2026-10-27T13:00:00Z"
+    assert c.post("/leases/for-agent", json={"agent": "ledger", "integration": "other-tools"}, headers=GATEWAY).status_code == 403
+    assert c.post("/leases/for-agent", json={"agent": "watson", "integration": "acme-tools"}, headers=GATEWAY).status_code == 403
+    # Saving the connection again without a credential keeps the one it has, and the lease in hand.
+    r = c.put("/integrations/acme-tools", json={**tools, "spec": {**spec, "label": "Acme"}}, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["credential_kept"] is False
+    assert c.post("/leases/for-agent", json=ask, headers=GATEWAY).json()["reused"] is True
+    # A new token ends the lease that carried the old one: the next lease carries the new.
+    assert c.put("/integrations/acme-tools", json={**put, "credential": {"token": "tok-acme-2"}}, headers=ADMIN).status_code == 200
+    second = c.post("/leases/for-agent", json=ask, headers=GATEWAY).json()
+    assert (second["credential"], second["reused"]) == ({"token": "tok-acme-2"}, False)
+    # Neither token is anywhere a person can read or the ledger keeps: only that one was kept.
+    written = everything_written_down(c, ledger)
+    assert not any(t in written for t in ("tok-acme-1", "tok-acme-2", "tok-other-1"))
+    kept = [e for e in c.get("/events", headers=ADMIN).json()["events"] if e["kind"] == "integration.put" and "credential" in e["detail"]]
+    assert {e["detail"]["credential"] for e in kept} == {"kept"} and len(kept) == 3
+    # Disconnecting forgets the token; the other connection keeps its own.
+    assert c.delete("/integrations/acme-tools", headers=ADMIN).status_code == 200
+    assert list(keys.stored) == ["other-tools"]
+
+
+def test_the_gateway_fetches_a_token_to_list_a_connections_tools_with():
+    c, _, _, _, ledger = connections_room()
+    c.put("/integrations/acme-tools", json={"vendor": "mcp", "spec": {"url": "https://tools.example.com/mcp"},
+                                            "ceiling": ["mcp_tools_read"], "credential": {"token": "tok-acme-1"}}, headers=ADMIN)
+    c.put("/integrations/bare-tools", json={"vendor": "mcp", "spec": {"url": "https://bare.example.com/mcp"},
+                                            "ceiling": ["mcp_tools_read"]}, headers=ADMIN)
+    c.put("/integrations/aws-prod", json={"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::123456789012:role/R"},
+                                          "ceiling": ["aws_inventory_read"]}, headers=ADMIN)
+    body = {"integration": "acme-tools"}
+    # The gateway's pod and nobody else: no agent, no person, no stranger.
+    assert c.post("/leases/catalog", json=body, headers={"Authorization": "Bearer ledger-pod"}).status_code == 403
+    assert c.post("/leases/catalog", json=body, headers={"Authorization": "Bearer stray-pod"}).status_code == 403
+    assert c.post("/leases/catalog", json=body, headers=ADMIN).status_code == 401
+    # No agent holds anything here: listing what a server offers is not using it.
+    with ledger.session() as s:
+        before = len(s.scalars(select(Event)).all())
+    r = c.post("/leases/catalog", json=body, headers=GATEWAY)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"integration": "acme-tools", "vendor": "mcp", "token": "tok-acme-1", "expires_at": "2026-10-27T12:10:00Z"}
+    assert c.post("/leases/catalog", json={"integration": "nope"}, headers=GATEWAY).status_code == 404
+    r = c.post("/leases/catalog", json={"integration": "aws-prod"}, headers=GATEWAY)
+    assert r.status_code == 501 and r.json()["detail"] == "bab hands out no token to list 'aws' tools with"
+    r = c.post("/leases/catalog", json={"integration": "bare-tools"}, headers=GATEWAY)
+    assert r.status_code == 409 and r.json()["detail"].startswith("no credential is kept for bare-tools")
+    # The listing token is no lease and no ledger line.
+    with ledger.session() as s:
+        assert len(s.scalars(select(Event)).all()) == before
+    assert c.get("/leases", headers=ADMIN).json()["leases"] == [] and "tok-acme-1" not in everything_written_down(c, ledger)
+    # An agent granted on a connection with nothing kept is told the same, as a lease that was not made.
+    grant(c, "ledger", "bare-tools", ["mcp_tools_read"])
+    r = c.post("/leases/for-agent", json={"agent": "ledger", "integration": "bare-tools"}, headers=GATEWAY)
+    assert r.status_code == 502 and "no credential is kept for bare-tools" in r.json()["detail"]
+
+
+def test_amplitude_is_probed_connected_and_leased_as_a_read_token():
+    c, _, keys, amp, ledger = connections_room()
+    # The form tries the service account before anything is saved; a refusal never repeats the secret.
+    r = c.post("/probe/amplitude", json={"client_id": "svc-1", "client_secret": "amp-s3cret", "region": "eu"}, headers=ADMIN)
+    assert r.status_code == 200 and r.json() == {"ok": True, "subject": "svc-1", "region": "eu", "scope": "all:read"}, r.text
+    r = c.post("/probe/amplitude", json={"client_id": "svc-1", "client_secret": "wrong-s3cret"}, headers=ADMIN)
+    assert r.status_code == 409 and "Amplitude refused the service account" in r.json()["detail"] and "wrong-s3cret" not in r.text
+    assert c.post("/probe/amplitude", json={"client_id": "svc-1"}, headers=ADMIN).status_code == 422
+    assert c.post("/probe/amplitude", json={"client_id": "svc-1", "client_secret": "amp-s3cret"}, headers=OWNER).status_code == 403
+    assert c.post("/probe/mcp", json={}, headers=ADMIN).status_code == 501
+    put = {"vendor": "amplitude", "spec": {"region": "eu"}, "ceiling": ["amplitude_read"],
+           "credential": {"client_id": "svc-1", "client_secret": "amp-s3cret"}}
+    r = c.put("/integrations/amplitude", json={**put, "spec": {"region": "mars"}}, headers=ADMIN)
+    assert r.status_code == 422 and "us or eu" in r.json()["detail"] and keys.stored == {}
+    assert c.put("/integrations/amplitude", json=put, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "amplitude", ["amplitude_read"])
+    r = c.post("/leases/for-agent", json={"agent": "ledger", "integration": "amplitude"}, headers=GATEWAY)
+    assert r.status_code == 200, r.text
+    assert amp.calls[-1][1] == "https://mcp.eu.amplitude.com/token"
+    token = r.json()["credential"]["token"]
+    # Amplitude's hour, less a minute: the lease says when the token it carries stops working.
+    assert token.startswith("amp-") and r.json()["expires_at"] == "2026-10-27T12:59:00Z"
+    listing = c.post("/leases/catalog", json={"integration": "amplitude"}, headers=GATEWAY).json()
+    assert (listing["vendor"], listing["expires_at"]) == ("amplitude", "2026-10-27T12:10:00Z") and listing["token"] != token
+    written = everything_written_down(c, ledger)
+    assert not any(secret in written for secret in ("amp-s3cret", token, listing["token"]))
+
+
+def test_a_room_with_no_secret_store_refuses_a_credential_in_a_sentence_and_saves_nothing():
+    c, _, _, _, _ = connections_room(keys=None)
+    put = {"vendor": "mcp", "spec": {"url": "https://tools.example.com/mcp"}, "ceiling": ["mcp_tools_read"]}
+    r = c.put("/integrations/acme-tools", json={**put, "credential": {"token": "tok-acme-1"}}, headers=ADMIN)
+    assert r.status_code == 409 and "tok-acme-1" not in r.text
+    assert r.json()["detail"].startswith("the permission service has no secret store to keep a connection's credential in")
+    assert c.get("/integrations", headers=ADMIN).json()["integrations"] == []
+    # Without a credential the connection still saves: there is just nothing to lease from it yet.
+    assert c.put("/integrations/acme-tools", json=put, headers=ADMIN).status_code == 200
