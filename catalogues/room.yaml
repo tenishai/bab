@@ -176,7 +176,7 @@ actions:
   - {name: datadog_dashboards_read, tier: read,   vendor: datadog, group: Dashboards,   description: "Read dashboards and notebooks",
      extra: {scopes: [dashboards_read]}}
   - {name: datadog_logs_read,       tier: read,   vendor: datadog, group: Logs,         description: "Search and read log events",
-     extra: {scopes: [logs_read_data]}}
+     extra: {scopes: [logs_read_data, logs_read_index_data]}}
   - {name: datadog_metrics_read,    tier: read,   vendor: datadog, group: Metrics,      description: "Query metrics and read metric metadata",
      extra: {scopes: [metrics_read, timeseries_query]}}
   - {name: datadog_events_read,     tier: read,   vendor: datadog, group: Events,       description: "Search the event stream",
