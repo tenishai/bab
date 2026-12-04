@@ -1,5 +1,6 @@
 """The CI workflows: hosted runners only, and one `ci` check that needs every job."""
 
+import re
 from pathlib import Path
 
 import yaml
@@ -72,8 +73,11 @@ def test_pypi_publishes_only_a_tag_and_runs_nothing_beside_the_token():
     assert used == ["actions/download-artifact", "pypa/gh-action-pypi-publish"], (
         f"the token job fetches the built files and publishes them, nothing else: {used}"
     )
+    pins = [s["uses"].split("@")[1] for s in pypi["steps"]]
+    assert all(re.fullmatch(r"[0-9a-f]{40}", p) for p in pins), f"pin to a commit SHA: {pins}"
     publish = pypi["steps"][-1]
     assert publish["uses"].startswith("pypa/gh-action-pypi-publish@")
+    assert publish["with"].get("skip-existing") is True, "a re-run from the tag is safe"
     assert publish.get("if") == "github.ref_type == 'tag'", "a dry run never uploads"
     assert not {"password", "user"} & set(publish.get("with", {})), "no token is passed"
     release = [s.get("name", "") for s in jobs["release"]["steps"]]
