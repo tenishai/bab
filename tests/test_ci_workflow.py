@@ -68,6 +68,10 @@ def test_pypi_publishes_only_a_tag_and_runs_nothing_beside_the_token():
     assert pypi.get("if") == "github.ref_type == 'tag'"
     assert pypi["environment"]["name"] == "pypi", "the trusted publisher names this environment"
     assert [s for s in pypi["steps"] if "run" in s] == [], "no script beside the token"
+    used = [s.get("uses", "").split("@")[0] for s in pypi["steps"]]
+    assert used == ["actions/download-artifact", "pypa/gh-action-pypi-publish"], (
+        f"the token job fetches the built files and publishes them, nothing else: {used}"
+    )
     publish = pypi["steps"][-1]
     assert publish["uses"].startswith("pypa/gh-action-pypi-publish@")
     assert publish.get("if") == "github.ref_type == 'tag'", "a dry run never uploads"
