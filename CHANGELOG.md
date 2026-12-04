@@ -10,6 +10,10 @@ All notable changes to bab are documented here. The format follows
 
 - **A release tag publishes the package to PyPI.** `release.yml` has a `pypi` job that uploads the same wheel and sdist the GitHub release carries, built and checked (`twine check --strict`, the tag's version in the file names) by the release job, to `tenish-bab` by Trusted Publishing, after the image and the GitHub release. Before this, a version reached PyPI only when someone uploaded it by hand.
 
+### Fixed
+
+- **A `datadog_logs_read` lease can search logs through Datadog's hosted MCP server.** The key carried `logs_read_data` only. Datadog's REST logs API accepts that, but the MCP server's log tools (`search_datadog_logs`, `analyze_datadog_logs`) refuse it with 403 `Missing required permissions: logs_read_index_data.` The permission now grants `logs_read_data` and `logs_read_index_data`. It stays read-only, but it now reads every log index the service account can see (Datadog: "Read logs from any index"), not only those a restriction query allows. Nothing to do on upgrade: no permission name changed, so the authorization model is the same.
+
 ## [0.4.31] - 2026-12-02
 
 ### Added

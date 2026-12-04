@@ -738,7 +738,7 @@ def test_every_datadog_permission_names_its_scopes():
     assert all(scopes.values()), scopes
     assert scopes["datadog_monitors_write"] == ["monitors_write"]
     assert scopes["datadog_metrics_read"] == ["metrics_read", "timeseries_query"]
-    assert scopes["datadog_logs_read"] == ["logs_read_data"]
+    assert scopes["datadog_logs_read"] == ["logs_read_data", "logs_read_index_data"]
     assert scopes["datadog_incidents_read"] == ["incident_read"]
     assert scopes["datadog_rum_read"] == ["rum_apps_read"]
     assert not any("write" in s for a, ss in scopes.items() if a != "datadog_monitors_write" for s in ss)
