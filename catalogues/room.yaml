@@ -149,6 +149,7 @@ actions:
   - {name: gcp_asset_read, tier: read, vendor: gcp, group: Security, description: "Cloud Asset Inventory", extra: {roles: ["roles/cloudasset.viewer"]}}
   - {name: gcp_logging_read, tier: read, vendor: gcp, group: Observability, description: "Cloud Logging entries, sinks and buckets", extra: {roles: ["roles/logging.viewer"]}}
   - {name: gcp_monitoring_read, tier: read, vendor: gcp, group: Observability, description: "Cloud Monitoring metrics, alerts and dashboards", extra: {roles: ["roles/monitoring.viewer"]}}
+  - {name: gcp_errorreporting_read, tier: read, vendor: gcp, group: Observability, description: "Cloud Error Reporting: error groups and their events", extra: {roles: ["roles/errorreporting.viewer"]}}
   - {name: gcp_pubsub_read, tier: read, vendor: gcp, group: Messaging, description: "Pub/Sub topics and subscriptions (not messages)", extra: {roles: ["roles/pubsub.viewer"]}}
   - {name: gcp_dataflow_read, tier: read, vendor: gcp, group: Analytics, description: "Dataflow jobs", extra: {roles: ["roles/dataflow.viewer"]}}
   - {name: gcp_resourcemanager_read, tier: read, vendor: gcp, group: Management, description: "Projects, folders and enabled services", extra: {roles: ["roles/browser", "roles/serviceusage.serviceUsageViewer"]}}

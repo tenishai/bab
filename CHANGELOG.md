@@ -6,6 +6,11 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Cloud Error Reporting.** A new `gcp` permission, `gcp_errorreporting_read` ("Cloud Error Reporting: error groups and their events", read tier, Observability), with the role `roles/errorreporting.viewer`. A GCP lease is a token for bab's service account and carries its whole role pack, so this adds no reach to the token; it gives a tool gateway a permission to check before it offers Error Reporting reads, and puts them in the room's picker.
+- **Upgrading.** One new permission name, so the authorization model is written again at start (a deployment that pins `BAB_FGA_STORE_ID` writes the new model itself, before the upgrade). Grant `roles/errorreporting.viewer` to bab's service account, and to the `service_account` of any GCP connection that names one, on the projects the room lends. Without it, an agent holding the permission gets a valid lease and Google answers 403. The Error Reporting API must also be enabled in the project Google checks for the call.
+
 ## [0.4.32] - 2026-12-04
 
 ### Added
