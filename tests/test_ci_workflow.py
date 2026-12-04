@@ -80,5 +80,11 @@ def test_pypi_publishes_only_a_tag_and_runs_nothing_beside_the_token():
     assert publish["with"].get("skip-existing") is True, "a re-run from the tag is safe"
     assert publish.get("if") == "github.ref_type == 'tag'", "a dry run never uploads"
     assert not {"password", "user"} & set(publish.get("with", {})), "no token is passed"
+    for name in ("arm64", "release"):
+        checkout = jobs[name]["steps"][0]
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert checkout["with"]["persist-credentials"] is False, (
+            f"{name} runs code from PyPI; no write token left in .git/config"
+        )
     release = [s.get("name", "") for s in jobs["release"]["steps"]]
     assert any(n.startswith("The wheel and sdist carry the tag's version") for n in release)
