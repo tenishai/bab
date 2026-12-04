@@ -1442,7 +1442,7 @@ wheels = [
 
 [[package]]
 name = "tenish-bab"
-version = "0.4.31"
+version = "0.4.32"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -1464,6 +1464,7 @@ postgres = [
 ]
 service = [
     { name = "fastapi" },
+    { name = "opentelemetry-api" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "sqlalchemy" },
     { name = "uvicorn" },
@@ -1476,6 +1477,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "openfga-sdk", specifier = ">=0.9" },
+    { name = "opentelemetry-api", marker = "extra == 'service'", specifier = "<1.46" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.1" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'service'", specifier = ">=2.9" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
