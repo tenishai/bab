@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.32] - 2026-12-04
+
 ### Added
 
 - **A release tag publishes the package to PyPI.** `release.yml` has a `pypi` job that uploads the same wheel and sdist the GitHub release carries, built and checked (`twine check --strict`, the tag's version in the file names) by the release job, to `tenish-bab` by Trusted Publishing, after the image and the GitHub release. Before this, a version reached PyPI only when someone uploaded it by hand.
