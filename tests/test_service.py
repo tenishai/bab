@@ -1698,7 +1698,7 @@ def test_amplitude_is_probed_connected_and_leased_as_a_read_token():
     assert r.status_code == 409 and "Amplitude refused the service account" in r.json()["detail"] and "wrong-s3cret" not in r.text
     assert c.post("/probe/amplitude", json={"client_id": "svc-1"}, headers=ADMIN).status_code == 422
     assert c.post("/probe/amplitude", json={"client_id": "svc-1", "client_secret": "amp-s3cret"}, headers=OWNER).status_code == 403
-    assert c.post("/probe/mcp", json={}, headers=ADMIN).status_code == 501
+    assert c.post("/probe/mcp", json={}, headers=ADMIN).status_code == 422  # it has a probe of its own now
     put = {"vendor": "amplitude", "spec": {"region": "eu"}, "ceiling": ["amplitude_read"],
            "credential": {"client_id": "svc-1", "client_secret": "amp-s3cret"}}
     r = c.put("/integrations/amplitude", json={**put, "spec": {"region": "mars"}}, headers=ADMIN)
