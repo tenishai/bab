@@ -1119,6 +1119,18 @@ def test_a_google_cloud_project_is_probed_connected_discovered_and_leased(google
     assert fake.calls[-1][2] == {"scope": ["https://www.googleapis.com/auth/cloud-platform"], "lifetime": "3600s"}
 
 
+def test_an_agent_granted_error_reporting_on_a_project_is_leased_it(google):
+    c, _, _ = google
+    c.put("/integrations/example-project", json={"vendor": "gcp", "ceiling": ["gcp_errorreporting_read"],
+                                                 "spec": {"project": "example-project", "name": "example-project"}}, headers=ADMIN)
+    rid = c.post("/requests", json={"agent": "sherlock", "integration": "example-project",
+                                    "permissions": ["gcp_errorreporting_read"]}, headers=OWNER).json()["id"]
+    c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN)
+    r = c.post("/leases", json={"integration": "example-project"}, headers=AGENT)
+    assert r.status_code == 200, r.text
+    assert r.json()["granted"] == ["gcp_errorreporting_read"]
+
+
 def test_a_google_cloud_row_lists_vertex_ai_chat_models_for_its_vertex_project(google):
     from tests.conftest import BAB_EMAIL
 

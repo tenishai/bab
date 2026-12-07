@@ -1115,7 +1115,8 @@ def test_every_gcp_permission_names_its_roles_and_vertex_ai_is_the_one_user_role
     rows = {a.name: a for a in cat.for_vendor("gcp")}
     roles = {n: a.extra.get("roles") for n, a in rows.items()}
     assert all(roles.values()), roles
-    assert len(rows) == 24
+    assert len(rows) == 25
+    assert roles["gcp_errorreporting_read"] == ["roles/errorreporting.viewer"]
     vertex = rows["gcp_vertex_ai_user"]
     assert (vertex.tier, vertex.group, vertex.label) == ("read", "AI", "Use Vertex AI models")
     assert roles["gcp_vertex_ai_user"] == ["roles/aiplatform.user"]
