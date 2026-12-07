@@ -10,6 +10,10 @@ what the agent may do changes (see DatadogMinter.mint_standing).
 Two vendors have no identity of bab's to trust and are connected with a credential the
 room hands over: any MCP server (a bearer token) and Amplitude (a service account). bab
 keeps that credential in the secret store, never in its ledger (see KeptCredential).
+
+An MCP server whose app issues its own tokens is the third way: bab signs in with its own
+signed identity, names the agent, and the app answers with a token for that agent that
+ends by itself within 15 minutes. Nothing is kept (see McpMinter).
 """
 
 from __future__ import annotations
@@ -1605,6 +1609,23 @@ CONNECTIONS_NOT_CONFIGURED = (
 CATALOG_TOKEN_SECONDS = 600
 MCP_NOTE = ("the connection's one shared token: the server sees the connection, not the agent, "
             "and the gateway is what holds the agent to its tools")
+# An MCP server whose app issues its own tokens (tenishai/bab#119): how a connection signs in.
+# `token` is the fixed bearer above; the other two are one exchange per lease at the app's
+# token address, with bab's own signed identity or, where a room has none, a client id and secret.
+MCP_SIGN_INS = ("token", "identity", "client_secret")
+MCP_APP_FIELDS = ("client_id", "client_secret")
+MCP_APP_MAX_SECONDS = 900  # the longest a token the app issues may live, and so the longest such lease
+MCP_APP_MARGIN_S = 30  # a token is handed out as ending this long before the app ends it
+MCP_APP_NOTE = ("a token the app issued for this agent and this server alone: the app sees the agent by "
+                "name, and the token ends by itself within 15 minutes")
+MCP_NO_IDENTITY = ("the permission service has no signed identity here: connect the app with client_id "
+                   "and client_secret instead (sign_in client_secret)")
+CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+# A deployment may mount bab's signed identity as a file (a projected Kubernetes service account
+# token). Its audience is the projection's, so it serves the one app whose token address that is.
+IDENTITY_TOKEN_FILE_ENV = "BAB_IDENTITY_TOKEN_FILE"
+MCP_IDENTITY_AUDIENCE = "bab"  # asked for only to read bab's own issuer and subject, never presented
+_LOCAL_HOST = re.compile(r"^(localhost|127\.0\.0\.1|[a-z0-9.-]+\.svc(\.cluster\.local)?)$")
 AMPLITUDE_TOKEN_URLS = {"us": "https://mcp.amplitude.com/token", "eu": "https://mcp.eu.amplitude.com/token"}
 # The read scope, and the name older accounts know it by: tried in turn when the first is refused as invalid.
 AMPLITUDE_SCOPES = ("all:read", "mcp:read")
@@ -1628,12 +1649,15 @@ class KeptCredential:
         self.now = now
 
     def keep(self, integration_id: str, credential: dict) -> None:
+        self._keep(integration_id, credential, self.fields, self.label)
+
+    def _keep(self, integration_id: str, credential: dict, fields: tuple[str, ...], label: str) -> None:
         given = credential if isinstance(credential, dict) else {}
-        values = {f: str(given.get(f) or "").strip() for f in self.fields}
+        values = {f: str(given.get(f) or "").strip() for f in fields}
         missing = [f for f, v in values.items() if not v]
-        if missing or set(given) - set(self.fields):
-            takes = " and ".join(self.fields)
-            raise BadCredential(f"{self.label} is connected with {takes}" + (
+        if missing or set(given) - set(fields):
+            takes = " and ".join(fields)
+            raise BadCredential(f"{label} is connected with {takes}" + (
                 f": {' and '.join(missing)} missing" if missing else " and nothing else"))
         if not NAME_OK.match(integration_id):
             raise BadCredential(f"{integration_id!r} cannot name a kept credential")
@@ -1652,34 +1676,269 @@ class KeptCredential:
         except KeyStoreError as exc:
             log.warning("the credential kept for %s was not removed from the store: %s", integration_id, exc)
 
-    def _credential(self, integration_id: str) -> Kept:
+    def _credential(self, integration_id: str, fields: tuple[str, ...] | None = None) -> Kept:
         kept = self.connections.get(integration_id)
-        if kept is None or any(not kept.values.get(f) for f in self.fields):
+        if kept is None or any(not kept.values.get(f) for f in (self.fields if fields is None else fields)):
             raise NotConfigured(f"no credential is kept for {integration_id}: connect it again under Admin > Integrations")
         return kept
 
 
+def own_identity_token(audience: str) -> str:
+    """bab's own signed identity for `audience`: the token a deployment mounted
+    (`BAB_IDENTITY_TOKEN_FILE`, whose audience is the mount's own), else a cloud identity
+    token from the metadata server, made for the audience asked."""
+    path = os.environ.get(IDENTITY_TOKEN_FILE_ENV, "").strip()
+    if not path:
+        return web_identity_token(audience)
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError as exc:
+        raise MintError(f"no identity token: {IDENTITY_TOKEN_FILE_ENV} names a file that cannot be read") from exc
+
+
+def app_scope(permissions: list[Action]) -> str:
+    """What an app that issues its own tokens is asked for: `read`, and `read write` once
+    anything the agent holds on the connection changes things."""
+    return "read write" if any(a.tier != "read" for a in permissions) else "read"
+
+
+def app_address(value: object, field_name: str) -> str:
+    """One address of such an app, as the connection's settings give it: https, or http to
+    this machine or a name inside the cluster. No user, no fragment."""
+    text = str(value or "").strip()
+    try:
+        url = httpx.URL(text)
+        host = url.host
+    except (httpx.InvalidURL, ValueError):
+        host, url = "", None
+    plain = url is not None and url.scheme == "http" and _LOCAL_HOST.match(host or "")
+    if not host or url.userinfo or url.fragment or not (url.scheme == "https" or plain):
+        raise BadCredential(f"{field_name} is an https address" + (f", not {text[:64]!r}" if text else ": it is missing"))
+    return text
+
+
+def _audiences(claims: dict) -> list[str]:
+    aud = claims.get("aud")
+    return [aud] if isinstance(aud, str) else [str(a) for a in aud or []]
+
+
 class McpMinter(KeptCredential):
-    """Any MCP server a room connects with a bearer token. The server knows one caller, the
-    connection, so there is nothing to narrow at the vendor: a lease hands the connection's
+    """Any MCP server a room connects. `spec.sign_in` says how bab comes by the token a call carries.
+
+    `token` (the default): a bearer token the room hands over. The server knows one caller,
+    the connection, so there is nothing to narrow at the vendor: a lease hands the connection's
     token to the gateway for the hour, and the gateway reads what the agent was granted
     (`mcp_tools_read`, `mcp_tools_write`) to decide which of the server's tools it may call.
     The grant is on one connection, so holding it on one server opens no other. Nothing is
-    made at the vendor, so there is nothing to end."""
+    made at the vendor, so there is nothing to end.
+
+    `identity` and `client_secret`: the app behind the server issues its own tokens. A lease
+    is one client credentials exchange at `spec.token_url` that names the agent, the scopes it
+    holds (`read`, or `read write`) and the server the token is for (`spec.resource`, else
+    `spec.url`), so the app sees the agent by name and the token is good at that server alone.
+    With `identity` bab signs in with its own signed identity token, made for that token
+    address, and nothing is kept: the app holds a rule naming bab's issuer and subject
+    (`identity`). With `client_secret`, for a room that has no signed identity, the room hands
+    over a client id and secret, kept like the bearer. The app's token must end within 15
+    minutes and the lease ends when it does; it cannot be ended early, it runs out."""
 
     name = "mcp"
     label = "an MCP server"
     fields = ("token",)
 
+    def __init__(self, connections: Connections | None = None, now=time.time, http=None,
+                 token_source=own_identity_token):
+        super().__init__(connections, now)
+        self.http = http or self._http
+        self.token_source = token_source
+        self._listing: dict[str, tuple[tuple, str, float]] = {}  # id -> the settings it was made for, token, ends
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _http(method: str, url: str, headers: dict, form: dict | None) -> tuple[int, dict]:
+        try:
+            resp = httpx.request(method, url, headers=headers, data=form, timeout=10.0)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            raise MintError(f"the app's token address did not answer: {exc.__class__.__name__}") from exc
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {}
+        return resp.status_code, data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def sign_in(spec: dict | None) -> str:
+        kind = str((spec or {}).get("sign_in") or "token").strip().lower()
+        if kind not in MCP_SIGN_INS:
+            raise BadCredential(f"an MCP server signs in with token, identity or client_secret, not {kind[:24]!r}")
+        return kind
+
+    @staticmethod
+    def _target(spec: dict | None) -> tuple[str, str]:
+        """Where the app issues tokens, and the server a token is for."""
+        spec = spec or {}
+        return app_address(spec.get("token_url"), "token_url"), app_address(spec.get("resource") or spec.get("url"), "resource")
+
+    def check_spec(self, spec: dict | None) -> None:
+        if self.sign_in(spec) != "token":
+            self._target(spec)
+
+    def keep(self, integration_id: str, credential: dict, spec: dict | None = None) -> None:
+        kind = self.sign_in(spec)
+        if kind == "identity":
+            raise BadCredential("an MCP server that takes the permission service's own identity is connected with no credential")
+        if kind == "client_secret":
+            self._keep(integration_id, credential, MCP_APP_FIELDS, "an MCP server that issues its own tokens")
+        else:
+            super().keep(integration_id, credential)
+        with self._lock:
+            self._listing.pop(integration_id, None)
+
+    def forget(self, integration_id: str) -> None:
+        super().forget(integration_id)
+        with self._lock:
+            self._listing.pop(integration_id, None)
+
+    @staticmethod
+    def _shape(spec: dict | None) -> tuple:
+        spec = spec or {}
+        kind = str(spec.get("sign_in") or "token").strip().lower()
+        return (kind,) if kind == "token" else (kind, spec.get("token_url"), spec.get("resource") or spec.get("url"))
+
+    def remade(self, old: dict | None, new: dict | None) -> bool:
+        """Did a save change how a token is come by, or the server it is for? Then the
+        tokens in hand were made for the old settings."""
+        return self._shape(old) != self._shape(new)
+
+    def settled(self, integration_id: str, spec: dict | None) -> None:
+        """Such a save is on the books: a credential the new settings do not use is forgotten."""
+        with self._lock:
+            self._listing.pop(integration_id, None)
+        if self.sign_in(spec) == "identity":
+            self.forget(integration_id)
+
+    def _assertion(self, token_url: str) -> tuple[str, dict]:
+        """bab's own signed identity for one app's token address, and its claims."""
+        try:
+            token = self.token_source(token_url)
+        except (MintError, OSError) as exc:
+            raise NotConfigured(MCP_NO_IDENTITY) from exc
+        claims = jwt_claims(token)
+        if token_url not in _audiences(claims):
+            # A mounted token carries one audience: it is shown to that app and to no other.
+            raise MintError("the permission service's identity token is not made for this token_url "
+                            f"(its audience is {', '.join(_audiences(claims))[:200] or 'missing'})")
+        return token, claims
+
+    def _proof(self, kind: str, token_url: str, client: tuple[str, str]) -> tuple[dict, str, tuple[str, ...]]:
+        """What bab signs in with: the form fields, who that is in words, and what no sentence may repeat."""
+        if kind == "identity":
+            assertion, claims = self._assertion(token_url)
+            who = f"issuer {claims.get('iss')}, subject {claims.get('sub')}, audience {token_url}"
+            return {"client_assertion_type": CLIENT_ASSERTION_TYPE, "client_assertion": assertion}, who, (assertion,)
+        client_id, client_secret = client
+        return {"client_id": client_id, "client_secret": client_secret}, f"client_id {client_id}", (client_secret,)
+
+    @staticmethod
+    def _said(status: int, data: dict, hidden: tuple[str, ...]) -> str:
+        """The app's own words (`error`, `error_description`), never what bab signed in with."""
+        parts = [str(data.get(k)) for k in ("error", "error_description") if data.get(k)]
+        said = f"HTTP {status}" + (f" {': '.join(parts)}" if parts else "")
+        for value in hidden:
+            said = said.replace(value, "[hidden]") if value else said
+        return said[:400]
+
+    def _exchange(self, kind: str, spec: dict | None, client: tuple[str, str], agent: str | None,
+                  scope: str) -> tuple[str, float, str]:
+        """One exchange: the token, how many seconds it lives, and who bab signed in as."""
+        token_url, resource = self._target(spec)
+        proof, who, hidden = self._proof(kind, token_url, client)
+        form = {"grant_type": "client_credentials", **proof, **({"agent": agent} if agent else {}),
+                "scope": scope, "resource": resource}
+        status, data = self.http("POST", token_url,
+                                 {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, form)
+        token = str(data.get("access_token") or "")
+        if status != 200 or not token:
+            raise MintError(f"the app refused the permission service ({who}): {self._said(status, data, hidden)}")
+        try:
+            lives = float(data.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            lives = 0.0
+        if not 0 < lives <= MCP_APP_MAX_SECONDS:
+            what = f"lives {int(lives)} seconds" if lives > 0 else "does not say when it ends (expires_in)"
+            raise MintError(f"the app answered with a token that {what}: this kind of connection takes "
+                            f"one that ends within {MCP_APP_MAX_SECONDS} seconds")
+        return token, lives, who
+
+    def _client(self, kind: str, integration_id: str) -> tuple[tuple[str, str], float]:
+        """The client id and secret a `client_secret` connection keeps, and when they were kept."""
+        if kind != "client_secret":
+            return ("", ""), 0.0
+        kept = self._credential(integration_id, MCP_APP_FIELDS)
+        return (kept.values["client_id"], kept.values["client_secret"]), kept.kept_at
+
+    def _ends(self, now: float, seconds: float, lives: float) -> float:
+        return min(now + max(1, int(seconds)), now + max(1.0, lives - MCP_APP_MARGIN_S))
+
     def mint(self, agent, integration_id, spec, permissions, seconds):
-        token = self._credential(integration_id).values["token"]
-        return Minted(credential={"token": token}, expires_at=self.now() + max(1, int(seconds)), handle={}, note=MCP_NOTE)
+        kind = self.sign_in(spec)
+        if kind == "token":
+            token = self._credential(integration_id).values["token"]
+            return Minted(credential={"token": token}, expires_at=self.now() + max(1, int(seconds)), handle={}, note=MCP_NOTE)
+        client, _ = self._client(kind, integration_id)
+        token, lives, _ = self._exchange(kind, spec, client, agent, app_scope(permissions))
+        return Minted(credential={"token": token}, expires_at=self._ends(self.now(), seconds, lives), handle={},
+                      note=MCP_APP_NOTE)
 
     def end(self, handle):
         return
 
     def catalog_token(self, integration_id: str, spec: dict) -> tuple[str, float]:
-        return self._credential(integration_id).values["token"], self.now() + CATALOG_TOKEN_SECONDS
+        """The connection's bearer, or for an app that issues its own tokens the same exchange
+        with `scope=read` and no agent, kept until it is near its end or the settings change."""
+        kind = self.sign_in(spec)
+        if kind == "token":
+            return self._credential(integration_id).values["token"], self.now() + CATALOG_TOKEN_SECONDS
+        client, kept_at = self._client(kind, integration_id)
+        made_for, now = (*self._shape(spec), kept_at), self.now()
+        with self._lock:
+            held = self._listing.get(integration_id)
+            if held and held[0] == made_for and held[2] - now > MCP_APP_MARGIN_S:
+                return held[1], held[2]
+        token, lives, _ = self._exchange(kind, spec, client, None, "read")
+        ends = self._ends(now, CATALOG_TOKEN_SECONDS, lives)
+        with self._lock:
+            self._listing[integration_id] = (made_for, token, ends)
+        return token, ends
+
+    def identity(self) -> dict:
+        """Who bab is to an app that issues its own tokens: the issuer and subject of its signed
+        identity, which the app's owner writes into the rule that trusts this room. `audience`
+        is None where bab asks for a token per app (each connection's `token_url` is then the
+        audience), or the one audience a mounted token carries."""
+        try:
+            claims = jwt_claims(self.token_source(MCP_IDENTITY_AUDIENCE))
+        except (MintError, OSError) as exc:
+            raise NotConfigured(MCP_NO_IDENTITY) from exc
+        made_for = _audiences(claims)
+        return {"issuer": str(claims.get("iss") or ""), "subject": str(claims.get("sub") or ""),
+                "email": claims.get("email"),
+                "audience": None if MCP_IDENTITY_AUDIENCE in made_for or not made_for else made_for[0]}
+
+    def probe(self, token_url: str, resource: str, sign_in: str | None = None, client_id: str | None = None,
+              client_secret: str | None = None) -> dict:
+        """Does the app take this room? One exchange with `scope=read` and no agent, before
+        anything is saved. A refusal carries what bab signed in as and the app's own words."""
+        spec = {"sign_in": sign_in or "identity", "token_url": token_url, "resource": resource}
+        kind = self.sign_in(spec)
+        if kind == "token":
+            raise BadCredential("a fixed token has no token address to try: sign_in is identity or client_secret")
+        client = ((client_id or "").strip(), (client_secret or "").strip())
+        if kind == "client_secret" and not all(client):
+            raise BadCredential("an MCP server that issues its own tokens is connected with client_id and client_secret")
+        _, lives, who = self._exchange(kind, spec, client, None, "read")
+        return {"ok": True, "sign_in": kind, "signed_in_as": who, "scope": "read", "expires_in": int(lives)}
 
 
 class AmplitudeMinter(KeptCredential):
@@ -1808,7 +2067,9 @@ def default_minters() -> dict[str, Minter]:
     back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart. An MCP server and
     Amplitude are connected with a credential the room hands over: kept in the same store at
     a path of its own, read back from `BAB_CONNECTIONS_DIR` /etc/bab/connections; without a
-    store such a connection is refused."""
+    store such a connection is refused. An MCP server whose app issues its own tokens is
+    signed in to with bab's own identity: the metadata server's, or the token mounted at
+    `BAB_IDENTITY_TOKEN_FILE`."""
     dd_keys = sero_keys_from_env(os.environ, os.environ.get(DD_KEYS_DIR_ENV, "").strip() or DD_DEFAULT_KEYS_DIR,
                                  web_identity_token)
     connections = connections_from_env(os.environ, web_identity_token)

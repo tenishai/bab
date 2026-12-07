@@ -186,6 +186,12 @@ class ProbeBody(BaseModel):
     client_id: str | None = Field(default=None, min_length=1, max_length=256)
     client_secret: str | None = Field(default=None, min_length=1, max_length=2048, repr=False)
     region: str | None = Field(default=None, min_length=1, max_length=16)
+    # An MCP server whose app issues its own tokens: where it issues them (`token_url`), the
+    # server a token is for (`resource`), and how bab signs in (`sign_in`: identity, its own
+    # signed identity, or client_secret with the `client_id` and `client_secret` above).
+    token_url: str | None = Field(default=None, min_length=1, max_length=2048)
+    resource: str | None = Field(default=None, min_length=1, max_length=2048)
+    sign_in: str | None = Field(default=None, min_length=1, max_length=32)
 
 
 class DiscoverBody(BaseModel):
@@ -446,8 +452,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         sentence says what is missing, and nothing is saved), or when the store refuses (502)."""
         if body.credential is None:
             return False
+        keep = minters[body.vendor].keep
+        # A minter whose credential depends on the connection's settings is handed them too.
+        settings_too = {"spec": body.spec} if "spec" in inspect.signature(keep).parameters else {}
         try:
-            minters[body.vendor].keep(integration, body.credential)
+            keep(integration, body.credential, **settings_too)
         except BadCredential as exc:
             raise HTTPException(422, str(exc)) from exc
         except NotConfigured as exc:
@@ -717,6 +726,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         server, Amplitude): a reviewer's to hand over, kept by the vendor's minter in the secret store
         and never in the ledger or an answer. Without one, what is kept stays; with one, every lease
         made from the old one is ended. A vendor that keeps none refuses it (422).
+        A minter may say a save changed how its credentials are made (`remade`: an MCP server's
+        sign-in, token address or the server a token is for): the leases in hand end the same way,
+        and the minter is told once the save is on the books (`settled`).
         A `parent` hangs this row under an organization (a cloud account under its hub) or under a
         service connection (a repository set under the GitHub connection), one level deep: the parent
         must be the same vendor and must not have a parent of its own."""
@@ -734,6 +746,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(422, str(exc)) from exc
         now = settings.now()
         stale: set[tuple[str, str]] = set()
+        remade = False
         with ledger.session() as s:
             there = s.get(Integration, integration)
             room_fact = body.vendor == AGENTS_VENDOR and (there is None or there.vendor == AGENTS_VENDOR)
@@ -788,7 +801,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     spec, names = with_set(row.spec, picked), [n for n in row.ceiling if cat.action(n) is not None]
                 # The set stated whole, changed or not: a pick still waiting on it is taken back.
                 withdraw_repositories(s, integration, caller.actor, now)
-                if kept or ((row.spec or {}).get("repositories"), every_repository(row.spec)) != (
+                remade = picked is None and hasattr(minter, "remade") and minter.remade(row.spec, spec)
+                if kept or remade or ((row.spec or {}).get("repositories"), every_repository(row.spec)) != (
                         spec.get("repositories"), every_repository(spec)):
                     # The set an agent's credential is narrowed to changed, or what the connection is
                     # made with did: the one in hand is for the old set, or made from the old one.
@@ -808,6 +822,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                          ceiling=len(names), teams=len(teams), **({"credential": "kept"} if kept else {}))
             s.commit()
         forget_live(stale)
+        if remade:
+            minter.settled(integration, spec)
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
                 "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec),
                 "credential_kept": kept}
@@ -861,7 +877,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
 
     @app.get("/identity/{vendor}")
     def identity(vendor: str, _: Console):
-        """Who bab is to a vendor: what an account owner writes into a trust policy."""
+        """Who bab is to a vendor: what an account owner writes into a trust policy. For `mcp` it
+        is the issuer and subject an app that issues its own tokens is told to trust; a bab with
+        no signed identity answers 409, and such an app is connected with a client id and secret."""
         minter = minters.get(vendor)
         if minter is None or not hasattr(minter, "identity"):
             raise HTTPException(501, f"bab cannot mint for {vendor!r} yet")
@@ -876,8 +894,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def probe(vendor: str, body: ProbeBody, caller: Console):
         """Try a connection before saving it, the vendor's way: AWS assumes the role (does its
         trust admit bab?), Google Cloud reads the project with bab's identity (is it granted
-        there?), a service vendor confirms its own configuration. The body carries every vendor's
-        fields; the minter is handed the ones its probe accepts."""
+        there?), a service vendor confirms its own configuration, an MCP server whose app issues
+        its own tokens is asked for one (`token_url`, `resource`, `sign_in`; `scope=read`, no agent).
+        The body carries every vendor's fields; the minter is handed the ones its probe accepts."""
         reviewer(caller)
         minter = minters.get(vendor)
         if minter is None or not hasattr(minter, "probe"):
