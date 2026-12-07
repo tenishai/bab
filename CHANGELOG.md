@@ -6,10 +6,15 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.33] - 2026-12-07
+
 ### Added
 
 - **Cloud Error Reporting.** A new `gcp` permission, `gcp_errorreporting_read` ("Cloud Error Reporting: error groups and their events", read tier, Observability), with the role `roles/errorreporting.viewer`. A GCP lease is a token for bab's service account and carries its whole role pack, so this adds no reach to the token; it gives a tool gateway a permission to check before it offers Error Reporting reads, and puts them in the room's picker.
+- **An MCP server whose app issues its own tokens gives each agent a token of its own** (#119). A `mcp` connection now says how bab signs in to it: `spec.sign_in` is `token` (the fixed bearer, and the default, exactly as before), `identity` (bab's own signed identity, nothing kept) or `client_secret` (`credential` is `{"client_id", "client_secret"}`). For the last two, each lease is one exchange at the app's `spec.token_url`: a form with `grant_type=client_credentials`, the agent's name in `agent`, `scope` of `read` or `read write`, and the server's address in `resource`. The app answers `{"access_token", "expires_in"}`; the lease ends half a minute before the token does. A token that lives longer than 900 seconds, or does not say when it ends, is refused in a sentence. `GET /identity/mcp` answers `{"issuer", "subject", "email", "audience"}`, what an app's owner writes into the rule that trusts the room (409 when bab has no signed identity). `POST /probe/mcp` tries the exchange with `scope=read` and no agent before anything is saved. `POST /leases/catalog` on such a connection is that same read exchange, kept until it nears its end. A save that changes the sign-in, the token address or the server ends the leases in hand.
+- **A room can ask that a reviewer never approves their own access request** (#121). Optional and off by default: with `BAB_REVIEWER_NOT_REQUESTER=1`, an approval by the person who raised the request is skipped with a sentence and the request stays pending for another reviewer. A denial of one's own request still lands.
 - **Upgrading.** One new permission name, so the authorization model is written again at start (a deployment that pins `BAB_FGA_STORE_ID` writes the new model itself, before the upgrade). Grant `roles/errorreporting.viewer` to bab's service account, and to the `service_account` of any GCP connection that names one, on the projects the room lends. Without it, an agent holding the permission gets a valid lease and Google answers 403. The Error Reporting API must also be enabled in the project Google checks for the call.
+- **Upgrading, app tokens.** Nothing to set for a room that does not use them. `token_url` and `resource` must be https (plain http only for this machine or a name inside the cluster). `BAB_IDENTITY_TOKEN_FILE` is optional and unset by default: a deployment that mounts bab's signed identity as a file names it there; unset, bab asks its metadata server for an identity token per app.
 
 ## [0.4.32] - 2026-12-04
 
