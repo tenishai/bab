@@ -36,3 +36,6 @@ env:
   # The tool gateway's service account (namespace/name): the one caller the
   # gateway lane (POST /leases/for-agent) accepts.
   BAB_GATEWAY_SERVICE_ACCOUNT: liminal/liminal
+  # Optional, off by default: a reviewer may not approve a request they
+  # raised themselves. For a room with more than one reviewer.
+  # BAB_REVIEWER_NOT_REQUESTER: "1"

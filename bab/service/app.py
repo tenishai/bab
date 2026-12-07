@@ -42,6 +42,8 @@ from bab.sync import reconcile, topology
 log = logging.getLogger(__name__)
 
 LEASE_REQUEST_HOURS = 1  # an approved gated lease request becomes a grant this long
+# What a reviewer is told about their own request in a room that sets `reviewer_not_requester`.
+OWN_REQUEST = "you asked for this yourself: another reviewer decides it"
 # The vendor whose integrations are other agents (one per agent, id = its name) and the one
 # permission on them. Talking is a grant the switchboard reads; nothing is ever minted for it.
 AGENTS_VENDOR = "agents"
@@ -96,6 +98,9 @@ class Settings:
     # The tool gateway's pod identity, `<namespace>/<service account>` (e.g. `liminal/liminal`): the one caller that
     # may lease for a named agent (POST /leases/for-agent). None: that lane is closed.
     gateway_service_account: str | None = None
+    # A reviewer may not approve a request they raised themselves (tenishai/bab#121). Off unless a
+    # room asks for it: a room with one reviewer has nobody else to ask.
+    reviewer_not_requester: bool = False
 
     def team(self, name: str) -> str:
         return name if ":" in name else f"team:{name}"
@@ -1209,7 +1214,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         """A reviewer's verdict on a batch of requests. One caller on no team may approve: the
         room, deciding the default it asked for itself (`room_default_or_403`). It holds neither
         flag below, so nothing a reviewer's team opens (the destroy tier, a pick of
-        repositories) is open to it even if the gate were wrong."""
+        repositories) is open to it even if the gate were wrong.
+
+        Where a room sets `reviewer_not_requester`, a reviewer's approval of a request they
+        raised themselves is skipped with a sentence and the request stays pending."""
         who = {"admin": is_member(caller.actor, settings.admin_team),
                "security": is_member(caller.actor, settings.security_team)}
         by_room = not (who["admin"] or who["security"])
@@ -1217,6 +1225,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             raise HTTPException(422, "a denial needs a reason")
         now = settings.now()
         results = []
+        own: list[str] = []  # the caller's own requests, when a room holds those back (`reviewer_not_requester`)
         changed: set[tuple[str, str]] = set()
         with ledger.session() as s:
             if by_room:
@@ -1225,6 +1234,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 req = s.get(Request, rid)
                 if req is None or req.status != "pending":
                     results.append({"id": rid, "status": "skipped", "reason": "not a pending request"})
+                    continue
+                if (settings.reviewer_not_requester and body.verdict == "approve" and not by_room
+                        and (req.requested_by or "").strip().lower() == caller.actor):
+                    # Left pending for another reviewer. A denial is theirs to give: it grants nothing.
+                    results.append({"id": rid, "status": "skipped", "reason": OWN_REQUEST})
+                    own.append(rid)
                     continue
                 if body.verdict == "deny":
                     req.status, req.decided_at, req.decided_by, req.reason = "denied", now, caller.actor, body.reason
@@ -1267,7 +1282,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     result["leases_ended"] = end_live(s, req.agent, req.integration, now)
                 results.append(result)
             ledger.event(s, now, "request.decided", caller.actor, verdict=body.verdict, ids=body.ids,
-                         **({"room_default": True} if by_room else {}))
+                         **({"room_default": True} if by_room else {}), **({"own_request": own} if own else {}))
             s.commit()
         forget_live(changed)
         return {"results": results}

@@ -22,6 +22,11 @@ def _required(name: str) -> str:
     return v
 
 
+def _on(name: str) -> bool:
+    """An optional switch: off unless the variable says 1, true, yes or on."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def agent_verifier():
     mode = os.environ.get("BAB_IDENTITY", "tokenreview").strip()
     audience = os.environ.get("BAB_TOKEN_AUDIENCE", "bab")
@@ -55,6 +60,7 @@ def build_app():
     ledger = Ledger(db)
     settings = Settings(room=_required("BAB_ROOM"), admin_team=_required("BAB_ADMIN_TEAM"),
                         security_team=_required("BAB_SECURITY_TEAM"),
-                        gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None)
+                        gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None,
+                        reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"))
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
                       default_minters(), settings)
