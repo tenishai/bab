@@ -1358,15 +1358,16 @@ class GcpMinter:
         return self._own_email_seen
 
     def _impersonate(self, bearer: str, service_account: str, seconds: int,
-                     through: str | None = None) -> tuple[str, float] | None:
+                     through: str | None = None, scopes: tuple[str, ...] = (GCP_SCOPE,)) -> tuple[str, float] | None:
         """`generateAccessToken` on the connection's service account, with bab's own token.
         With `through`, the token is asked for by way of that account (`delegates`), and None is
         the answer when Google refuses the chain (403, or 404 for a link that is not there): the
-        caller asks directly instead. Any other refusal raises."""
+        caller asks directly instead. Any other refusal raises. `scopes` is what the token may
+        reach: Google Cloud unless the caller names something narrower."""
         if not _GCP_SA.match(service_account):
             raise MintError(f"{service_account!r} is not a service account email")
         url = f"{GCP_CREDENTIALS_URL}/projects/-/serviceAccounts/{service_account}:generateAccessToken"
-        body: dict = {"scope": [GCP_SCOPE], "lifetime": f"{seconds}s"}
+        body: dict = {"scope": list(scopes), "lifetime": f"{seconds}s"}
         if through:
             body["delegates"] = [f"projects/-/serviceAccounts/{through}"]
         status, data = self.http("POST", url, self._bearer(bearer), body)
@@ -1598,6 +1599,86 @@ def _iso_epoch(iso: str) -> float:
     except ValueError:
         return 0.0
 
+
+
+# ---- Google Workspace: a token for the agent's own account, for Workspace and nothing else ----
+
+GWORKSPACE_SCOPE_BASE = "https://www.googleapis.com/auth/"
+# Everything a Workspace lease may ever carry, by the short name the catalogue uses. None of
+# them reaches Google Cloud: a token for the agent's own account that could call the
+# credentials API could ask for whatever that account may ask for, the chain above included.
+GWORKSPACE_SCOPES = frozenset({
+    "drive.readonly", "drive.file",
+    "documents.readonly", "documents",
+    "spreadsheets.readonly", "spreadsheets",
+    "presentations.readonly", "presentations",
+})
+GWORKSPACE_NOTE = "it reaches the files shared with that address, and nothing in Google Cloud"
+GWORKSPACE_NO_ADDRESS = ("agents have no Google address of their own here: "
+                         f"{GCP_AGENT_ACCOUNT_ENV} names the pattern and it is not set")
+
+
+def gworkspace_scopes(permissions: list[Action]) -> tuple[str, ...]:
+    """The union of the granted permissions' `extra.scopes`, as full scope addresses. A name
+    outside `GWORKSPACE_SCOPES` is refused, whatever a catalogue says."""
+    names = sorted({str(s) for p in permissions for s in (p.extra.get("scopes") or [])})
+    wrong = [n for n in names if n not in GWORKSPACE_SCOPES]
+    if wrong:
+        raise MintError(f"not a Google Workspace scope a lease may carry: {', '.join(wrong)}")
+    return tuple(f"{GWORKSPACE_SCOPE_BASE}{n}" for n in names)
+
+
+class WorkspaceMinter:
+    """Drive, Docs, Sheets and Slides. Google decides what an account may open by who a file,
+    a folder or a shared drive is shared with, so the lease is a token for the agent's own
+    account (`BAB_GCP_AGENT_ACCOUNT`, the same pattern the Google Cloud chain uses): a person
+    shares with that address as with a colleague, and Drive's own history names the agent.
+    bab asks for the token with its own identity (Token Creator on the agent's account, which
+    the chain already needs) and only ever with Workspace scopes. There is no connection
+    credential and nothing is stored."""
+
+    name = "gworkspace"
+
+    def __init__(self, gcp: GcpMinter):
+        self.gcp = gcp
+
+    def address(self, agent: str) -> str:
+        """The agent's own Google address: what a person shares a file with."""
+        account = self.gcp._agent_account(agent)
+        if not account:
+            raise NotConfigured(GWORKSPACE_NO_ADDRESS)
+        return account
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        account = self.address(agent)
+        scopes = gworkspace_scopes(permissions)
+        if not scopes:
+            raise MintError(f"nothing the agent holds on {integration_id!r} names a Google Workspace scope")
+        seconds = max(1, min(int(seconds), GCP_MAX_SECONDS))
+        own, _ = self.gcp._own_token()
+        token, ends = self.gcp._impersonate(own, account, seconds, scopes=scopes)
+        return Minted(credential={"token": token, "google_address": account},
+                      expires_at=min(ends, self.gcp.now() + seconds), handle={},
+                      note=f"access token for {account}, the agent's own Google address; {GWORKSPACE_NOTE}")
+
+    def end(self, handle):
+        """Nothing to end: Google cannot recall an access token before it expires. Taking a
+        share away in Drive, or the grant here, is what stops the agent."""
+        return
+
+    def identity(self) -> dict:
+        """The pattern of the agents' Google addresses, `{agent}` standing for a name: a
+        console shows each agent's own."""
+        if not self.gcp.agent_account:
+            raise NotConfigured(GWORKSPACE_NO_ADDRESS)
+        return {"subject": self.gcp.agent_account, "kind": "google_account_per_agent"}
+
+    def probe(self) -> dict:
+        """Is there anything to mint with? The pattern is set and the metadata server hands
+        bab a token. No agent is behind a probe, so no agent's token is asked for."""
+        pattern = self.identity()["subject"]
+        self.gcp._own_token()
+        return {"ok": True, "subject": pattern}
 
 # ---- connections made with a credential of their own: an MCP server, Amplitude ---------
 
@@ -2062,7 +2143,8 @@ def default_minters() -> dict[str, Minter]:
     from its mounted Secret (`BAB_DATADOG_DIR` /etc/bab/datadog, `BAB_GITHUB_DIR`
     /etc/bab/github) or, failing that, the environment. AWS and Google Cloud mint with bab's
     own identity from the metadata server and need nothing mounted; `BAB_GCP_AGENT_ACCOUNT`
-    names each agent's own service account for the Google Cloud chain. Datadog keeps one key
+    names each agent's own service account for the Google Cloud chain, and a Google Workspace
+    lease is a token for that account. Datadog keeps one key
     per agent when the secret store is named (`BAB_SERO_*`, see bab/service/keys.py), read
     back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart. An MCP server and
     Amplitude are connected with a credential the room hands over: kept in the same store at
@@ -2073,8 +2155,10 @@ def default_minters() -> dict[str, Minter]:
     dd_keys = sero_keys_from_env(os.environ, os.environ.get(DD_KEYS_DIR_ENV, "").strip() or DD_DEFAULT_KEYS_DIR,
                                  web_identity_token)
     connections = connections_from_env(os.environ, web_identity_token)
+    gcp = GcpMinter(agent_account=os.environ.get(GCP_AGENT_ACCOUNT_ENV, ""))
     return {"aws": AwsMinter(),
-            "gcp": GcpMinter(agent_account=os.environ.get(GCP_AGENT_ACCOUNT_ENV, "")),
+            "gcp": gcp,
+            "gworkspace": WorkspaceMinter(gcp),
             "datadog": DatadogMinter.from_dir(os.environ.get(DD_DIR_ENV, "").strip() or DD_DEFAULT_DIR, keys=dd_keys),
             "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
             "mcp": McpMinter(connections),
