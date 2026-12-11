@@ -1110,6 +1110,71 @@ def test_gcp_minter_keeps_a_tree_for_two_minutes_and_reads_it_once_per_parent():
     assert len([u for _, u, _ in g.calls if "/v3/" in u]) == 2 * n
 
 
+def test_workspace_minter_mints_for_the_agents_own_address_with_workspace_scopes_alone():
+    """A Google Workspace lease is a token for the agent's own account, asked for with bab's
+    identity and carrying the granted permissions' scopes and no other. A scope that reaches
+    Google Cloud is refused whatever a catalogue says, and a room with no pattern for its
+    agents' accounts says so in a sentence."""
+    from bab import catalogue
+    from bab.service.minters import GcpMinter, MintError, NotConfigured, WorkspaceMinter
+    from tests.conftest import FakeGoogle
+
+    cat = catalogue.load("catalogues/room.yaml")
+    read, write = (next(a for a in cat.actions if a.name == n) for n in ("gworkspace_files_read", "gworkspace_files_write"))
+    pattern = "agent-{agent}@room-project.iam.gserviceaccount.com"
+    own = "agent-sherlock@room-project.iam.gserviceaccount.com"
+    g = FakeGoogle()
+    m = WorkspaceMinter(GcpMinter(http=g, now=lambda: 1_800_000_000.0, agent_account=pattern))
+    out = m.mint("sherlock", "workspace", {}, [read], 3600)
+    _, url, body = g.calls[-1]
+    assert url.endswith(f"/serviceAccounts/{own}:generateAccessToken") and "delegates" not in body
+    base = "https://www.googleapis.com/auth/"
+    assert body["scope"] == [base + n for n in ("documents.readonly", "drive.readonly", "presentations.readonly", "spreadsheets.readonly")]
+    assert out.credential == {"token": f"imp-2-{own}", "google_address": own}
+    assert out.expires_at <= 1_800_000_000.0 + 3600 and out.handle == {}
+    assert out.note.startswith(f"access token for {own}, the agent's own Google address; ")
+    # Both levels held: the union, and still nothing that reaches Google Cloud.
+    m.mint("sherlock", "workspace", {}, [read, write], 3600)
+    both = g.calls[-1][2]["scope"]
+    assert base + "spreadsheets" in both and base + "drive.file" in both
+    assert not any("cloud-platform" in s or s.endswith("/drive") for s in both)
+    assert m.address("watson") == "agent-watson@room-project.iam.gserviceaccount.com"
+    assert m.identity() == {"subject": pattern, "kind": "google_account_per_agent"}
+    assert m.probe() == {"ok": True, "subject": pattern}
+    # A catalogue that names a cloud scope is refused before Google is asked.
+    asked = len(g.calls)
+    cloud = type(read)("gworkspace_everything", "read", vendor="gworkspace", extra={"scopes": ["cloud-platform"]})
+    with pytest.raises(MintError, match="not a Google Workspace scope a lease may carry: cloud-platform"):
+        m.mint("sherlock", "workspace", {}, [cloud], 3600)
+    with pytest.raises(MintError, match="names a Google Workspace scope"):
+        m.mint("sherlock", "workspace", {}, [], 3600)
+    assert len(g.calls) == asked
+    # Google's refusal is the sentence, never a token.
+    refused = WorkspaceMinter(GcpMinter(http=FakeGoogle(refuse_impersonation="Permission 'iam.serviceAccounts.getAccessToken' denied"),
+                                        agent_account=pattern))
+    with pytest.raises(MintError, match=f"Google refused a token for {own}"):
+        refused.mint("sherlock", "workspace", {}, [read], 600)
+    # No pattern: there is no address to share with, and the minter says what is missing.
+    bare = WorkspaceMinter(GcpMinter(http=FakeGoogle()))
+    for call in (lambda: bare.mint("sherlock", "workspace", {}, [read], 600), bare.identity, bare.probe):
+        with pytest.raises(NotConfigured, match="BAB_GCP_AGENT_ACCOUNT"):
+            call()
+
+
+def test_every_gworkspace_permission_names_scopes_the_minter_takes():
+    from bab import catalogue
+    from bab.service.minters import GWORKSPACE_SCOPES, default_minters
+
+    acts = catalogue.load("catalogues/room.yaml").for_vendor("gworkspace")
+    assert [(a.name, a.tier) for a in acts] == [("gworkspace_files_read", "read"), ("gworkspace_files_write", "mutate")]
+    for a in acts:
+        assert a.extra["scopes"] and set(a.extra["scopes"]) <= GWORKSPACE_SCOPES, a.name
+    assert all(s.endswith(".readonly") for s in acts[0].extra["scopes"])
+    # One Google identity behind both: the Workspace minter asks through the Google Cloud one.
+    registered = default_minters()
+    assert registered["gworkspace"].gcp is registered["gcp"]
+
+
 def test_every_gcp_permission_names_its_roles_and_vertex_ai_is_the_one_user_role():
     cat = catalogue.load("catalogues/room.yaml")
     rows = {a.name: a for a in cat.for_vendor("gcp")}

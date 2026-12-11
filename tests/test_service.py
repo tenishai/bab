@@ -455,6 +455,43 @@ def grant(c, agent, integration, permissions):
     assert out["status"] == "approved", out
 
 
+def test_a_google_workspace_lease_is_the_agents_own_address_through_the_whole_service():
+    """Connect with no credential, grant the read level, and the gateway's lease for the agent
+    is a token for that agent's own Google address with the read scopes; a console reads the
+    address pattern and the probe says there is something to mint with."""
+    from bab.service.minters import GcpMinter, WorkspaceMinter
+    from tests.conftest import FakeGoogle
+
+    clock = {"now": T0}
+    store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins")})
+    google = FakeGoogle()
+    pattern = "agent-{agent}@room-project.iam.gserviceaccount.com"
+    workspace = WorkspaceMinter(GcpMinter(http=google, now=lambda: clock["now"].timestamp(), agent_account=pattern))
+    verifier = PodVerifier({"gateway-pod": ("tool-gateway", "gateway")})
+    app = create_app(store, catalogue.load("catalogues/room.yaml"), Ledger(), verifier, ConsoleAuth("console-secret"),
+                     {"gworkspace": workspace},
+                     Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"],
+                              gateway_service_account="gateway/tool-gateway"))
+    c = TestClient(app)
+    c.put("/topology", json={"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"}]},
+          headers=ADMIN)
+    assert c.get("/identity/gworkspace", headers=ADMIN).json() == {"subject": pattern, "kind": "google_account_per_agent"}
+    assert c.post("/probe/gworkspace", json={}, headers=ADMIN).json() == {"ok": True, "subject": pattern}
+    r = c.put("/integrations/workspace", json={"vendor": "gworkspace", "spec": {},
+                                               "ceiling": ["gworkspace_files_read", "gworkspace_files_write"]}, headers=ADMIN)
+    assert r.status_code == 200, r.text
+    tree = c.get("/catalogue/gworkspace", headers=OWNER).json()
+    assert (tree["kind"], tree["label"]) == ("service", "Google Workspace")
+    grant(c, "ledger", "workspace", ["gworkspace_files_read"])
+    r = c.post("/leases/for-agent", json={"agent": "ledger", "integration": "workspace"}, headers=GATEWAY)
+    assert r.status_code == 200, r.text
+    own = "agent-ledger@room-project.iam.gserviceaccount.com"
+    assert r.json()["granted"] == ["gworkspace_files_read"]
+    assert r.json()["credential"]["google_address"] == own and r.json()["credential"]["token"].endswith(own)
+    asked = google.calls[-1][2]["scope"]
+    assert asked and all(s.endswith(".readonly") for s in asked)
+
+
 def test_the_gateway_leases_for_a_granted_agent_and_nobody_else_may(gateway):
     c, _, aws, _ = gateway
     connect(c, ["aws_inventory_read"])

@@ -3,7 +3,7 @@
 # Two kinds of vendor. A CLOUD (aws, gcp, azure) is connected one account, project or
 # subscription at a time; a permission is read access to one service there, and the
 # minter narrows the leased session to it. A SERVICE (datadog, atlassian, github, okta,
-# amplitude) is one connection; a permission is one read capability the vendor's own API or
+# amplitude, gworkspace) is one connection; a permission is one read capability the vendor's own API or
 # MCP server exposes, and the gateway in front of it is what honours the grant. `mcp` is a
 # service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
@@ -28,6 +28,7 @@ vendors:
   atlassian: {kind: service, label: Atlassian}
   github:    {kind: service, label: GitHub}
   okta:      {kind: service, label: Okta}
+  gworkspace: {kind: service, label: Google Workspace}
   amplitude: {kind: service, label: Amplitude}
   mcp:       {kind: service, label: MCP server}
   # Another agent in the room, one integration per agent (id = the agent's name). Talking
@@ -245,6 +246,16 @@ actions:
   # its grant. ----
   - {name: amplitude_read, tier: read, vendor: amplitude, group: Analytics, label: "Read and query analytics",
      description: "Query charts, dashboards, events, cohorts and experiments"}
+
+  # ---- gworkspace: Drive, Docs, Sheets and Slides, two levels. A lease is a token for the
+  # agent's own Google address, so what it opens is what people share with that address.
+  # `extra.scopes` are Google's scope names, short form; the minter takes no other. ----
+  - {name: gworkspace_files_read, tier: read, vendor: gworkspace, group: Files, label: "Read shared files",
+     description: "Read the Drive files, Docs, Sheets and Slides shared with the agent",
+     extra: {scopes: ["drive.readonly", "documents.readonly", "spreadsheets.readonly", "presentations.readonly"]}}
+  - {name: gworkspace_files_write, tier: mutate, vendor: gworkspace, group: Files, label: "Change shared files",
+     description: "Edit the Docs, Sheets and Slides shared with the agent as an editor, and make files in a shared drive",
+     extra: {scopes: ["drive.readonly", "drive.file", "documents", "spreadsheets", "presentations"]}}
 
   # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
   # every server, granted per connection: holding one on a server says nothing about the

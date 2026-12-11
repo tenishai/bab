@@ -6,6 +6,10 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Google Workspace: Drive, Docs, Sheets and Slides.** A new service vendor, `gworkspace`, with two permissions: `gworkspace_files_read` ("Read shared files", read tier) and `gworkspace_files_write` ("Change shared files", mutate tier). A lease is an access token for the agent's own Google account (the pattern in `BAB_GCP_AGENT_ACCOUNT`), so what the agent opens is what people share with that address, and Drive's history names the agent. The connection takes no credential. bab asks for the token with its own identity and only with Workspace scopes: a scope that reaches Google Cloud is refused whatever a catalogue names. `GET /identity/gworkspace` answers the address pattern for a console to show each agent's own; `POST /probe/gworkspace` says whether there is anything to mint with. A room with no pattern set answers 409 with the sentence.
+
 ## [0.4.33] - 2026-12-07
 
 ### Added
