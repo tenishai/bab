@@ -173,6 +173,59 @@ class PodVerifier:
         return Caller("agent", sa, namespace=ns)
 
 
+def test_a_connection_made_under_an_older_catalogue_catches_up_and_the_new_permission_can_be_granted():
+    """A ceiling is written when a connection is made, from the catalogue of that day. A
+    permission a later release adds was above every older connection: requested, approved,
+    and refused. The service now brings each ceiling up to the catalogue, at start and on the
+    room's topology push, in the tiers the ceiling already carries and no further."""
+    clock = {"now": T0}
+    store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins"), Tuple("team:sre", "team", "agent:sherlock")})
+    cat = catalogue.load("catalogues/room.yaml")
+    ledger = Ledger()
+    settings = Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"])
+
+    def start():
+        return TestClient(create_app(store, cat, ledger, StaticVerifier({"sherlock-token": "sherlock"}),
+                                     ConsoleAuth("console-secret"), {"aws": StaticMinter()}, settings))
+
+    c = start()
+    # As the last release left it: a read-only connection whose ceiling lacks a read permission
+    # the catalogue has now, and a parent row that holds accounts and no ceiling at all.
+    connect(c, ["aws_inventory_read"])
+    c.put("/integrations/aws-org", json={"vendor": "aws", "spec": {"hub_role_arn": "arn:aws:iam::999999999999:role/Hub"}, "ceiling": []},
+          headers=ADMIN)
+    rid = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_logs_read"]}, headers=OWNER).json()["id"]
+    refused = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
+    assert refused["status"] == "refused" and "holds no ceiling" in refused["outcome"]["aws_logs_read"]
+
+    # The service starts again (a release): the ceiling catches up, for the team as well.
+    c = start()
+    listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=OWNER).json()["integrations"]}
+    reads = sorted(a.name for a in cat.for_vendor("aws") if a.tier == "read")
+    assert sorted(listed["aws-prod"]) == reads and listed["aws-org"] == []
+    assert not [n for n in listed["aws-prod"] if cat.action(n).tier != "read"]   # read-only stays read-only
+    assert Tuple("team:sre", "ceiling_aws_logs_read", "integration:aws-prod") in store.tuples
+    grant(c, "sherlock", "aws-prod", ["aws_logs_read"])
+    assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_logs_read"]
+    # Starting again changes nothing more.
+    events = lambda: [e for e in c.get("/events?limit=200", headers=ADMIN).json()["events"] if e["kind"] == "integration.ceiling_caught_up"]
+    once = len(events())
+    c = start()
+    assert once == 1 and len(events()) == 1
+
+
+def test_the_topology_push_catches_ceilings_up_too(world):
+    """A room that pushes its topology after the service changed its catalogue under it gets
+    the same catch-up, so nothing waits for a restart."""
+    c, store, _, _ = world
+    connect(c, ["aws_inventory_read"])
+    c.put("/topology", json={"agents": [{"name": "sherlock", "team": "sre", "namespace": "sherlock", "service_account": "agent-sherlock"}]},
+          headers=ADMIN)
+    (row,) = c.get("/integrations", headers=OWNER).json()["integrations"]
+    assert "aws_logs_read" in row["ceiling"] and "aws_inventory_read" in row["ceiling"]
+    assert Tuple("team:sre", "ceiling_aws_logs_read", "integration:aws-prod") in store.tuples
+
+
 def test_a_new_team_gets_the_ceiling_less_a_permission_the_catalogue_dropped(world):
     c, store, _, _ = world
     connect(c, ["aws_inventory_read"])

@@ -535,6 +535,32 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def obj(integration: str) -> str:
         return f"integration:{integration}"
 
+    def catch_up_ceilings(s, now: datetime, actor: str | None) -> dict[str, list[str]]:
+        """A ceiling follows the catalogue. A connection's ceiling is written when it is
+        made, from the catalogue of that day, so a permission a later release adds was above
+        every older connection: requested, approved, and refused with "holds no ceiling".
+        Each row with a ceiling gains the vendor's permissions it lacks in the tiers it
+        already carries (a read-only connection gains new read permissions and never one
+        that changes things), and every team the store knows gets the same ceiling tuple
+        connect would have written. A row with an empty ceiling (a parent that only holds
+        accounts, a connection for models alone) stays empty. Returns what each row gained."""
+        gained: dict[str, list[str]] = {}
+        for row in s.scalars(select(Integration)):
+            carried = {cat.action(n).tier for n in row.ceiling if cat.action(n) is not None}
+            new = [a.name for a in cat.for_vendor(row.vendor) if a.tier in carried and a.name not in row.ceiling]
+            if new:
+                gained[row.id] = new
+        if not gained:
+            return gained
+        teams = sorted({t.user for t in store.read_all() if t.relation == "team"})
+        store.write([Tuple(team, f"ceiling_{name}", obj(i)) for i, names in gained.items() for team in teams for name in names])
+        for row in s.scalars(select(Integration)):
+            if row.id in gained:
+                row.ceiling = [*row.ceiling, *gained[row.id]]  # a new list, so the JSON column is seen to change
+                ledger.event(s, now, "integration.ceiling_caught_up", actor, integration=row.id, added=gained[row.id])
+        log.info("ceilings caught up with the catalogue: %s", {i: len(n) for i, n in gained.items()})
+        return gained
+
     def integration_or_404(s, integration: str) -> Integration:
         row = s.get(Integration, integration)
         if row is None:
@@ -847,6 +873,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         with ledger.session() as s:
             try:
                 written, deleted = reconcile(store, topology.tuples(topo, cat), owned)
+                catch_up_ceilings(s, now, caller.actor)
                 # A team that appears after an integration was connected has no
                 # ceiling there yet; connect gives every team the same one, so
                 # give it the same one now (the same tuples connect writes).
@@ -1623,4 +1650,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return {"expired_tuples_deleted": len(dead), "leases_ended": ended}
 
     _ = Verdict  # re-exported through /check's verdict values
+    # Once at start: a new release may carry a catalogue with permissions the connections
+    # made under the last one do not have. A store that cannot answer leaves it for the
+    # room's next topology push, which does the same; it never stops the service starting.
+    try:
+        with ledger.session() as s:
+            if catch_up_ceilings(s, settings.now(), None):
+                s.commit()
+    except StoreError as exc:
+        log.warning("ceilings not caught up at start (the next topology push will): %s", exc)
+
     return app
