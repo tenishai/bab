@@ -737,7 +737,8 @@ def test_an_amplitude_probe_warns_when_the_service_account_can_see_no_projects()
     every tool then answers with empty lists. The probe still passes (the pair is good), and
     says so in a warning the room can show. An answer that lists projects warns of nothing,
     and an answer that could not be had is not a fact about the account."""
-    from bab.service.minters import AMPLITUDE_NO_PROJECTS, AmplitudeMinter, Connections, projects_listed
+    from bab.service.keys import Connections
+    from bab.service.minters import AMPLITUDE_NO_PROJECTS, AmplitudeMinter, projects_listed
     from tests.conftest import FakeAmplitude, FakeKeys
 
     asked: list[tuple[str, str]] = []

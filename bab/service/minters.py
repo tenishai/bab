@@ -1453,9 +1453,9 @@ class GcpMinter:
             if not projects:
                 # Reachable, and empty: the identity may read the folder or organization
                 # itself and none of the projects under it.
-                out["warnings"] = [f"bab's identity can read {parent} and sees no projects under it, so there is "
-                                   "nothing for an agent to be granted. Grant the role pack on the projects, or on "
-                                   "a folder that holds them."]
+                out["warnings"] = [(f"bab's identity can read {parent} and sees no projects under it, so there is "
+                                    "nothing for an agent to be granted. Grant the role pack on the projects, or on "
+                                    "a folder that holds them.")]
             return out
         project = str(project or "").strip()
         if not project:
