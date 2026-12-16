@@ -732,6 +732,54 @@ def test_amplitude_exchanges_the_service_account_for_a_read_token_in_its_region(
     assert "wrong-s3cret" not in str(refused.value) and len(old.calls) == 3
 
 
+def test_an_amplitude_probe_warns_when_the_service_account_can_see_no_projects():
+    """Amplitude takes a service account that has no project: a new one is a plain member, and
+    every tool then answers with empty lists. The probe still passes (the pair is good), and
+    says so in a warning the room can show. An answer that lists projects warns of nothing,
+    and an answer that could not be had is not a fact about the account."""
+    from bab.service.keys import Connections
+    from bab.service.minters import AMPLITUDE_NO_PROJECTS, AmplitudeMinter, projects_listed
+    from tests.conftest import FakeAmplitude, FakeKeys
+
+    asked: list[tuple[str, str]] = []
+
+    def minter(answer):
+        def context(token, region):
+            asked.append((token, region))
+            return answer
+        return AmplitudeMinter(Connections(FakeKeys()), http=FakeAmplitude(), context=context)
+
+    empty = {"content": [{"type": "text", "text": '{"organization": {"name": "acme"}, "projects": []}'}]}
+    out = minter(empty).probe("svc-1", "amp-s3cret", "eu")
+    assert out["ok"] is True and out["projects"] == 0 and out["warnings"] == [AMPLITUDE_NO_PROJECTS]
+    assert asked[-1][1] == "eu" and asked[-1][0]            # asked with the token it was just handed
+    assert "amp-s3cret" not in str(out)
+    two = {"structuredContent": {"user": {"organization": {"projects": [{"id": 1}, {"id": 2}]}}}}
+    out = minter(two).probe("svc-1", "amp-s3cret", "us")
+    assert out["projects"] == 2 and "warnings" not in out
+    for unknown in (None, {}, {"content": [{"type": "text", "text": "not json"}]}, {"content": []}):
+        out = minter(unknown).probe("svc-1", "amp-s3cret", "us")
+        assert "projects" not in out and "warnings" not in out and out["ok"] is True
+    # The count is the first `projects` list, wherever it sits and whichever way it was sent.
+    assert projects_listed({"a": [{"b": {"projects": [1, 2, 3]}}]}) == 3
+    assert projects_listed('{"projects": []}') == 0 and projects_listed({"projects": "many"}) is None
+    # A minter with a transport of its own asks nothing over the network unless handed a context.
+    quiet = AmplitudeMinter(Connections(FakeKeys()), http=FakeAmplitude())
+    assert quiet.context("t", "us") is None
+
+
+def test_a_google_cloud_parent_with_no_projects_under_it_passes_with_a_warning():
+    from bab.service.minters import GcpMinter
+    from tests.conftest import FakeGoogle
+
+    m = GcpMinter(http=FakeGoogle())
+    m.list_accounts = lambda parent: []
+    out = m.probe(parent="folders/123456789012")
+    assert out["projects"] == 0 and "sees no projects under it" in out["warnings"][0]
+    m.list_accounts = lambda parent: [{"id": "p-1"}]
+    assert "warnings" not in m.probe(parent="folders/123456789012")
+
+
 def test_every_datadog_permission_names_its_scopes():
     cat = catalogue.load("catalogues/room.yaml")
     scopes = {a.name: a.extra.get("scopes") for a in cat.for_vendor("datadog")}

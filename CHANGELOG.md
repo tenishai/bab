@@ -6,6 +6,10 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A probe can pass with a warning.** `POST /probe/{vendor}` may now answer with `warnings`, a list of sentences, beside its usual fields: the connection is good, and something about what it can reach is worth a person's eye before agents use it. Two vendors say one today. **Amplitude** asks its MCP server what the service account can see (`get_amplitude_context`) and warns when that is no project at all: a new service account is a plain member with none, every tool then answers with empty lists, and nothing said why. The answer also carries `projects`, the count. **Google Cloud**, probed with a folder or an organization, warns when it can read the parent and sees no project under it. A warning never fails a probe, and an answer that could not be had (the server did not answer, or answered in another shape) warns of nothing.
+
 ## [0.4.35] - 2026-12-16
 
 ### Fixed
