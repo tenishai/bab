@@ -1,21 +1,23 @@
-# Dependabot version updates, grouped so a week's bumps land as one PR per ecosystem.
+# Dependabot version updates, once a month, grouped so a month's bumps land as one PR per
+# ecosystem. Weekly was a pull request per ecosystem every week, most of them replaced by the
+# next before anyone merged them. Security updates are separate and still arrive at once.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     groups:
       github-actions:
         patterns: ["*"]
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     groups:
       python:
         patterns: ["*"]
     ignore:
-      # Majors by hand, with a changelog entry; the weekly group stays mergeable.
+      # Majors by hand, with a changelog entry; the monthly group stays mergeable.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
