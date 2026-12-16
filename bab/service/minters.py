@@ -1449,7 +1449,14 @@ class GcpMinter:
         answer, or Unreachable naming the location."""
         if parent and not project:
             projects = self.list_accounts(parent)
-            return {"parent": parent, "projects": len(projects), "subject": self._email(), "hops": 1}
+            out = {"parent": parent, "projects": len(projects), "subject": self._email(), "hops": 1}
+            if not projects:
+                # Reachable, and empty: the identity may read the folder or organization
+                # itself and none of the projects under it.
+                out["warnings"] = [f"bab's identity can read {parent} and sees no projects under it, so there is "
+                                   "nothing for an agent to be granted. Grant the role pack on the projects, or on "
+                                   "a folder that holds them."]
+            return out
         project = str(project or "").strip()
         if not project:
             raise MintError("a Google Cloud probe names a project, or a folder or organization")
@@ -1710,6 +1717,37 @@ _LOCAL_HOST = re.compile(r"^(localhost|127\.0\.0\.1|[a-z0-9.-]+\.svc(\.cluster\.
 AMPLITUDE_TOKEN_URLS = {"us": "https://mcp.amplitude.com/token", "eu": "https://mcp.eu.amplitude.com/token"}
 # The read scope, and the name older accounts know it by: tried in turn when the first is refused as invalid.
 AMPLITUDE_SCOPES = ("all:read", "mcp:read")
+# Amplitude's MCP server, asked once at a probe what the service account can see.
+AMPLITUDE_MCP_URLS = {"us": "https://mcp.amplitude.com/mcp", "eu": "https://mcp.eu.amplitude.com/mcp"}
+AMPLITUDE_CONTEXT_TOOL = "get_amplitude_context"
+AMPLITUDE_NO_PROJECTS = (
+    "Amplitude shows this service account no projects, so agents will get empty answers. In Amplitude: "
+    "Settings, Members & Groups, tick SA: and its name, Manage Project Access, pick the projects, Viewer."
+)
+
+
+def projects_listed(found) -> int | None:
+    """How many projects a tool answer lists: the length of the first `projects` list in it,
+    wherever it sits, or None when the answer carries no such list. Text content that is
+    JSON is read as JSON, so the count is the same whichever way a server answers."""
+    if isinstance(found, str):
+        try:
+            found = json.loads(found)
+        except ValueError:
+            return None
+    if isinstance(found, dict):
+        if isinstance(found.get("projects"), list):
+            return len(found["projects"])
+        for value in found.values():
+            count = projects_listed(value) if isinstance(value, (dict, list, str)) else None
+            if count is not None:
+                return count
+    if isinstance(found, list):
+        for value in found:
+            count = projects_listed(value) if isinstance(value, (dict, list, str)) else None
+            if count is not None:
+                return count
+    return None
 AMPLITUDE_MARGIN_S = 60  # a token is handed out as ending this long before Amplitude ends it
 AMPLITUDE_NOTE = ("a read-only token for the room's one Amplitude service account: Amplitude sees that "
                   "account, not the agent, and the gateway is what holds the agent to its grant")
@@ -2035,9 +2073,12 @@ class AmplitudeMinter(KeptCredential):
     label = "Amplitude"
     fields = ("client_id", "client_secret")
 
-    def __init__(self, connections: Connections | None = None, http=None, now=time.time):
+    def __init__(self, connections: Connections | None = None, http=None, now=time.time, context=None):
         super().__init__(connections, now)
         self.http = http or self._http
+        # What the account can see, asked of Amplitude's MCP server. A minter handed its own
+        # transport (a test, a dry run) asks nothing over the network unless it is handed this too.
+        self.context = context or (self._context if http is None else (lambda _token, _region: None))
         self._listing: dict[str, tuple[float, str, str, float]] = {}  # id -> kept_at, region, token, ends
         self._lock = threading.Lock()
 
@@ -2134,8 +2175,57 @@ class AmplitudeMinter(KeptCredential):
         if not client_id or not client_secret:
             raise BadCredential("Amplitude is connected with client_id and client_secret")
         where = self.region({"region": region})
-        _, _, scope = self._exchange(client_id, client_secret, where)
-        return {"ok": True, "subject": client_id, "region": where, "scope": scope}
+        token, _, scope = self._exchange(client_id, client_secret, where)
+        out: dict = {"ok": True, "subject": client_id, "region": where, "scope": scope}
+        # Amplitude takes a service account that can see nothing: a new one is a plain member
+        # with no project, and every tool then answers with empty lists. That is not a
+        # refusal, so the connect goes on, and the room is told in a sentence.
+        seen = projects_listed(self.context(token, where))
+        if seen is not None:
+            out["projects"] = seen
+            if seen == 0:
+                out["warnings"] = [AMPLITUDE_NO_PROJECTS]
+        return out
+
+    @staticmethod
+    def _context(token: str, region: str) -> dict | None:
+        """What Amplitude's MCP server says this token can see: one `get_amplitude_context`
+        call on a session opened for it. None for anything that is not an answer (the server
+        did not answer, refused, or spoke another shape): not being able to ask is not a
+        fact about the account, so a probe never fails here."""
+        url = AMPLITUDE_MCP_URLS[region]
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+
+        def answer(raw: str, request_id: int) -> dict | None:
+            for body in [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")] or [raw]:
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and parsed.get("id") == request_id:
+                    return parsed
+            return None
+
+        try:
+            opened = httpx.post(url, headers=headers, timeout=10.0, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "bab", "version": "0"}}})
+            if opened.status_code != 200:
+                return None
+            session = opened.headers.get("Mcp-Session-Id")
+            if session:
+                headers["Mcp-Session-Id"] = session
+            httpx.post(url, headers=headers, timeout=10.0, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            called = httpx.post(url, headers=headers, timeout=10.0, json={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": AMPLITUDE_CONTEXT_TOOL, "arguments": {}}})
+        except httpx.HTTPError:
+            return None
+        found = answer(called.text, 2) if called.status_code == 200 else None
+        result = (found or {}).get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return None
+        return result
 
 
 def default_minters() -> dict[str, Minter]:
