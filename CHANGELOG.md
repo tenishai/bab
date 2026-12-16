@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.35] - 2026-12-16
+
 ### Fixed
 
 - **A permission added to the catalogue later can be granted on a connection made before it.** A connection's ceiling was written once, when it was made, from the catalogue of that day. A permission a later release added was above every older connection: an owner could request it, a reviewer could approve it, and the grant was refused with "holds no ceiling", so the agent held nothing new. A ceiling now follows the catalogue: at start, and on each topology push, every connection gains the vendor's permissions it lacks in the tiers its ceiling already carries, and every team gets the matching ceiling. A read-only connection gains new read permissions and never one that changes things; a connection with an empty ceiling stays empty. Each catch-up is in the ledger as `integration.ceiling_caught_up`.
