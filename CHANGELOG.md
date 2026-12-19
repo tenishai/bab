@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.37] - 2026-12-19
+
 ### Added
 
 - **A connected MCP server can be reached through this service: `/mcp/{integration}`.** A tool
