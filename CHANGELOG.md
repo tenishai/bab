@@ -6,6 +6,28 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A connected MCP server can be reached through this service: `/mcp/{integration}`.** A tool
+  gateway that speaks plain MCP is given this address as the server's, and passes on the token
+  the agent sent it. The service works out which agent that is (`BAB_PROXY_TOKEN_AUDIENCE`
+  names the audience the token was made for), leases it the connection's credential exactly as
+  `POST /leases` does (same grant checks, same cache, a ledger row marked `via: proxy`), and
+  sends the call on to the server with that credential and the agent's name in `X-Agent`. The
+  gateway holds no credential and the agent never sees one. Only the MCP headers travel, each
+  way. The server is called at `spec.url` exactly as written; a connection that has only
+  `address` gets `/mcp` on the end, as before. With the audience unset the route answers 501.
+- **A room with no directory names its own admins: `PUT /reviewers`.** With
+  `BAB_REVIEWERS_FROM_ROOM=1` the console says who is on the admin and security teams, and the
+  two teams become exactly those people. Unset, the route answers 409 and the teams are what
+  the directory sync wrote, as today.
+
+### Changed
+
+- **The service waits for OpenFGA when it starts** (up to 90 seconds) instead of exiting when
+  the store is not listening yet. On a slow start it used to be restarted two or three times
+  before it came up.
+
 ## [0.4.36] - 2026-12-16
 
 ### Added

@@ -1747,6 +1747,38 @@ def test_an_mcp_server_is_connected_with_its_token_and_leased_to_the_agent_that_
     assert list(keys.stored) == ["other-tools"]
 
 
+def test_a_room_with_no_directory_names_its_own_admins_and_only_when_the_service_is_set_to_take_them():
+    """Gate (authorization): who is on the admin and security teams. A service that reads them
+    from a directory refuses the room's list. One set to take them from the room
+    (`reviewers_from_room`) makes the two teams exactly the people named: those left out are
+    taken off, and only the console may say so."""
+    def room(from_room):
+        store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins")})
+        app = create_app(store, catalogue.load("catalogues/room.yaml"), Ledger(), StaticVerifier({"sherlock-token": "sherlock"}),
+                         ConsoleAuth("console-secret"), {"aws": StaticMinter()},
+                         Settings(room="acme", admin_team="admins", security_team="security", reviewers_from_room=from_room))
+        return TestClient(app), store
+
+    def members(store):
+        return sorted((t.user, t.object) for t in store.read_all() if t.relation == "member")
+
+    body = {"admins": ["Dana@Example.com"], "security": ["dana@example.com", "sam@example.com"]}
+    c, store = room(False)
+    r = c.put("/reviewers", json=body, headers=ADMIN)
+    assert r.status_code == 409 and "reads its admin and security teams from the directory" in r.json()["detail"]
+    assert members(store) == [("user:kyle@example.com", "team:admins")]
+
+    c, store = room(True)
+    assert c.put("/reviewers", json=body).status_code == 401
+    assert c.put("/reviewers", json=body, headers=AGENT).status_code == 401
+    r = c.put("/reviewers", json=body, headers=ADMIN)
+    assert r.status_code == 200 and r.json() == {"admins": 1, "security": 2, "added": 3, "removed": 1}
+    assert members(store) == [("user:dana@example.com", "team:admins"), ("user:dana@example.com", "team:security"),
+                              ("user:sam@example.com", "team:security")]
+    # Saying the same again changes nothing.
+    assert c.put("/reviewers", json=body, headers=ADMIN).json() == {"admins": 1, "security": 2, "added": 0, "removed": 0}
+
+
 def test_an_agents_mcp_call_is_carried_to_the_servers_whole_address_with_the_connections_token(monkeypatch):
     """Wire shape of `/mcp/<integration>`, the address a tool gateway is given for a connected
     server: the agent's own token proves who calls, the server is called at its whole address
