@@ -13,11 +13,17 @@ import logging
 import shutil
 import subprocess
 import tempfile
+import time
 
 from bab import model
 from bab.catalogue import Catalogue
 
 log = logging.getLogger(__name__)
+
+
+# How long to wait for OpenFGA at start: this many tries, this far apart.
+BOOT_ATTEMPTS = 45
+BOOT_WAIT_S = 2.0
 
 
 class BootError(RuntimeError):
@@ -49,6 +55,17 @@ def ensure_store_and_model(api_url: str, cat: Catalogue, store_name: str = "bab"
             cfg.credentials = Credentials(method="api_token",
                                           configuration=CredentialConfiguration(api_token=api_token))
         client = OpenFgaClient(cfg)
+    # OpenFGA starts beside this service and may not be listening yet. Exiting here made the
+    # platform start the service again, three times on a slow start; wait for it instead.
+    for attempt in range(1, BOOT_ATTEMPTS + 1):
+        try:
+            client.list_stores()
+            break
+        except Exception as exc:
+            if attempt == BOOT_ATTEMPTS:
+                raise BootError(f"OpenFGA at {api_url}: {exc}") from exc
+            log.info("OpenFGA at %s is not answering yet (attempt %d of %d); waiting", api_url, attempt, BOOT_ATTEMPTS)
+            time.sleep(BOOT_WAIT_S)
     try:
         stores = client.list_stores().stores or []
         match = [s for s in stores if s.name == store_name]

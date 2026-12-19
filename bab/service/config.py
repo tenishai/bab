@@ -43,6 +43,18 @@ def agent_verifier():
     raise SystemExit(f"BAB_IDENTITY {mode!r}: tokenreview | jwks:<issuer> | static:<token=agent,...>")
 
 
+def proxy_verifier():
+    """How an agent is known on a call a tool gateway forwards (`/mcp/<integration>`): the same
+    way as on a lease, but by the token the agent sent the gateway, whose audience is the
+    gateway's. None when no such audience is named, and the route then refuses."""
+    audience = os.environ.get("BAB_PROXY_TOKEN_AUDIENCE", "").strip()
+    if not audience:
+        return None
+    verifier = agent_verifier()
+    verifier.audience = audience
+    return verifier
+
+
 def build_app():
     cat = cat_mod.load(os.environ.get("BAB_CATALOGUE", "catalogues/room.yaml"))
     url, token = _required("BAB_FGA_URL"), os.environ.get("BAB_FGA_TOKEN") or None
@@ -61,6 +73,7 @@ def build_app():
     settings = Settings(room=_required("BAB_ROOM"), admin_team=_required("BAB_ADMIN_TEAM"),
                         security_team=_required("BAB_SECURITY_TEAM"),
                         gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None,
-                        reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"))
+                        reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"),
+                        reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"))
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
-                      default_minters(), settings)
+                      default_minters(), settings, proxy_verifier=proxy_verifier())

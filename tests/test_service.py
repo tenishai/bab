@@ -1660,9 +1660,10 @@ def test_a_missing_integration_is_404_whoever_asks(world):
     assert c.delete("/integrations/aws-prod", headers=OWNER).status_code == 404
 
 
-def connections_room(keys="fake"):
+def connections_room(keys="fake", carries=False):
     """A room with a tool gateway whose connections keep a credential of their own: any MCP
-    server and Amplitude. `keys=None` is a bab with no secret store named."""
+    server and Amplitude. `keys=None` is a bab with no secret store named. `carries`: the
+    service also carries an agent's MCP call to the server itself (`/mcp/<integration>`)."""
     from bab.service.keys import Connections
     from bab.service.minters import AmplitudeMinter, McpMinter
     from tests.conftest import FakeAmplitude, FakeKeys
@@ -1679,7 +1680,8 @@ def connections_room(keys="fake"):
     app = create_app(FakeStore({Tuple("user:kyle@example.com", "member", "team:admins")}), catalogue.load("catalogues/room.yaml"),
                      ledger, verifier, ConsoleAuth("console-secret"), minters,
                      Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"],
-                              gateway_service_account="gateway/tool-gateway"))
+                              gateway_service_account="gateway/tool-gateway"),
+                     proxy_verifier=verifier if carries else None)
     c = TestClient(app)
     c.put("/topology", json={"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"},
                                         {"name": "watson", "team": "sre", "namespace": "watson", "service_account": "agent-watson"}]},
@@ -1743,6 +1745,90 @@ def test_an_mcp_server_is_connected_with_its_token_and_leased_to_the_agent_that_
     # Disconnecting forgets the token; the other connection keeps its own.
     assert c.delete("/integrations/acme-tools", headers=ADMIN).status_code == 200
     assert list(keys.stored) == ["other-tools"]
+
+
+def test_a_room_with_no_directory_names_its_own_admins_and_only_when_the_service_is_set_to_take_them():
+    """Gate (authorization): who is on the admin and security teams. A service that reads them
+    from a directory refuses the room's list. One set to take them from the room
+    (`reviewers_from_room`) makes the two teams exactly the people named: those left out are
+    taken off, and only the console may say so."""
+    def room(from_room):
+        store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins")})
+        app = create_app(store, catalogue.load("catalogues/room.yaml"), Ledger(), StaticVerifier({"sherlock-token": "sherlock"}),
+                         ConsoleAuth("console-secret"), {"aws": StaticMinter()},
+                         Settings(room="acme", admin_team="admins", security_team="security", reviewers_from_room=from_room))
+        return TestClient(app), store
+
+    def members(store):
+        return sorted((t.user, t.object) for t in store.read_all() if t.relation == "member")
+
+    body = {"admins": ["Dana@Example.com"], "security": ["dana@example.com", "sam@example.com"]}
+    c, store = room(False)
+    r = c.put("/reviewers", json=body, headers=ADMIN)
+    assert r.status_code == 409 and "reads its admin and security teams from the directory" in r.json()["detail"]
+    assert members(store) == [("user:kyle@example.com", "team:admins")]
+
+    c, store = room(True)
+    assert c.put("/reviewers", json=body).status_code == 401
+    assert c.put("/reviewers", json=body, headers=AGENT).status_code == 401
+    r = c.put("/reviewers", json=body, headers=ADMIN)
+    assert r.status_code == 200 and r.json() == {"admins": 1, "security": 2, "added": 3, "removed": 1}
+    assert members(store) == [("user:dana@example.com", "team:admins"), ("user:dana@example.com", "team:security"),
+                              ("user:sam@example.com", "team:security")]
+    # Saying the same again changes nothing.
+    assert c.put("/reviewers", json=body, headers=ADMIN).json() == {"admins": 1, "security": 2, "added": 0, "removed": 0}
+
+
+def test_an_agents_mcp_call_is_carried_to_the_servers_whole_address_with_the_connections_token(monkeypatch):
+    """Wire shape of `/mcp/<integration>`, the address a tool gateway is given for a connected
+    server: the agent's own token proves who calls, the server is called at its whole address
+    exactly as written (`spec.url`; a connection kept before that has `address`, which lacks
+    its last `/mcp`), the connection's token rides as a Bearer with the agent's name beside
+    it, and nothing else of the caller's goes along. No grant, no call."""
+    import httpx
+
+    c, *_ = connections_room(carries=True)
+    assert connections_room()[0].post("/mcp/pay", headers={"Authorization": "Bearer ledger-pod"}).status_code == 501
+    seen = []
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc": "2.0", "id": 1, "result": {}}'
+
+    def server(request):
+        seen.append(request)
+        return httpx.Response(200, stream=Answer(), headers={"content-type": "application/json", "mcp-session-id": "s-1",
+                                                             "set-cookie": "theirs=1"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(server), **kw))
+    tools = {"vendor": "mcp", "ceiling": ["mcp_tools_read"]}
+    for name, spec, token in (("pay", {"url": "https://mcp.pay.example"}, "tok-pay"),
+                              ("docs", {"url": "https://docs.example/v1/mcp"}, "tok-docs"),
+                              ("old", {"address": "https://old.example"}, "tok-old")):
+        assert c.put(f"/integrations/{name}", json={**tools, "spec": spec, "credential": {"token": token}}, headers=ADMIN).status_code == 200
+        grant(c, "ledger", name, ["mcp_tools_read"])
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    mine = {"Authorization": "Bearer ledger-pod", "Cookie": "mine=1", "Mcp-Session-Id": "s-0"}
+    for name, url, token in (("pay", "https://mcp.pay.example", "tok-pay"),
+                             ("docs", "https://docs.example/v1/mcp", "tok-docs"),
+                             ("old", "https://old.example/mcp", "tok-old")):
+        r = c.post(f"/mcp/{name}", json=call, headers=mine)
+        assert r.status_code == 200, r.text
+        sent = seen[-1]
+        assert str(sent.url) == url
+        assert (sent.headers["authorization"], sent.headers["x-agent"]) == (f"Bearer {token}", "ledger")
+        assert sent.headers["mcp-session-id"] == "s-0" and "cookie" not in sent.headers
+        assert r.headers["mcp-session-id"] == "s-1" and "set-cookie" not in r.headers
+    carried = len(seen)
+    # An agent with no grant, a caller with no token and something that is not an MCP server: nothing leaves.
+    assert c.post("/mcp/pay", json=call, headers={"Authorization": "Bearer stray-pod"}).status_code in (401, 403)
+    assert c.post("/mcp/pay", json=call).status_code == 401
+    c.put("/topology", json={"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"},
+                                        {"name": "watson", "team": "sre", "namespace": "watson", "service_account": "agent-watson"}]},
+          headers=ADMIN)
+    assert c.post("/mcp/nope", json=call, headers=mine).status_code == 404
+    assert len(seen) == carried
 
 
 def test_the_gateway_fetches_a_token_to_list_a_connections_tools_with():

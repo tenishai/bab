@@ -15,9 +15,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
+import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Request as HttpRequest
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.orm import object_session
@@ -101,6 +104,10 @@ class Settings:
     # A reviewer may not approve a request they raised themselves (tenishai/bab#121). Off unless a
     # room asks for it: a room with one reviewer has nobody else to ask.
     reviewer_not_requester: bool = False
+    # Who is on the admin and security teams comes from the room (PUT /reviewers), for a room
+    # with no directory to sync them from. Off, those two teams are only what a directory sync
+    # wrote, and the room's push is refused.
+    reviewers_from_room: bool = False
 
     def team(self, name: str) -> str:
         return name if ":" in name else f"team:{name}"
@@ -218,6 +225,14 @@ class TopologyRoot(BaseModel):
     team: str | None = Field(default=None, max_length=100)
 
 
+class ReviewersBody(BaseModel):
+    """Who decides in this room, as the room knows it: the people on the admin team and on the
+    security team, by email."""
+
+    admins: list[str] = Field(default_factory=list, max_length=500)
+    security: list[str] = Field(default_factory=list, max_length=500)
+
+
 class TopologyBody(BaseModel):
     """What the room knows: its agents (with the pod identity that is each one) and its teams.
     The same shape `bab sync topology` reads from a file; here the room pushes it."""
@@ -228,8 +243,15 @@ class TopologyBody(BaseModel):
     rooms: list[TopologyRoot] | None = Field(default=None, max_length=100)
 
 
+# What a proxied MCP call carries each way. Nothing else of the caller's reaches the server,
+# and nothing else of the server's reaches the caller.
+MCP_REQUEST_HEADERS = ("content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id")
+MCP_RESPONSE_HEADERS = ("content-type", "mcp-session-id", "cache-control")
+MCP_PATH = "/mcp"
+
+
 def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, console: ConsoleAuth,
-               minters: dict[str, Minter], settings: Settings) -> FastAPI:
+               minters: dict[str, Minter], settings: Settings, proxy_verifier=None) -> FastAPI:
     from importlib.metadata import version as _v
 
     app = FastAPI(title="bab", version=_v("tenish-bab"))
@@ -858,6 +880,33 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
                 "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec),
                 "credential_kept": kept}
+
+    @app.put("/reviewers")
+    def put_reviewers(body: ReviewersBody, caller: Console):
+        """The room says who is on the admin and security teams. For a room with no directory
+        (`reviewers_from_room`): the two teams' members become exactly these people. The console
+        token is the authority, as for the topology: who runs a room is the room's own fact, and
+        a console that could name anybody as the actor gains nothing by naming them here."""
+        if not settings.reviewers_from_room:
+            raise HTTPException(409, "this service reads its admin and security teams from the directory; "
+                                     "set BAB_REVIEWERS_FROM_ROOM=1 for a room that keeps them itself")
+        teams = {settings.team(settings.admin_team): body.admins, settings.team(settings.security_team): body.security}
+        wanted = {Tuple(f"user:{email.strip().lower()}", "member", team)
+                  for team, emails in teams.items() for email in emails if email.strip()}
+        try:
+            have = {t for t in store.read_all() if t.relation == "member" and t.object in teams}
+            store.write(sorted(wanted - have, key=str))
+            store.delete(sorted(have - wanted, key=str))
+        except StoreError as exc:
+            raise HTTPException(503, f"the store cannot answer: {exc}") from exc
+        with ledger.session() as s:
+            ledger.event(s, settings.now(), "reviewers.put", caller.actor, admins=len(body.admins),
+                         security=len(body.security), added=len(wanted - have), removed=len(have - wanted))
+            s.commit()
+        log.info("reviewers from %s: %d admin, %d security, +%d -%d", caller.actor, len(body.admins),
+                 len(body.security), len(wanted - have), len(have - wanted))
+        return {"admins": len(body.admins), "security": len(body.security),
+                "added": len(wanted - have), "removed": len(have - wanted)}
 
     @app.put("/topology")
     def put_topology(body: TopologyBody, caller: Console):
@@ -1543,6 +1592,80 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             raise HTTPException(409, f"{agent} holds {integ.id} on more than one of its integrations ({names}); ask for one by name")
         log.info("lease for %s on %s resolved to %s (the one child %s holds a grant on)", agent, integ.id, held[0].id, agent)
         return held[0]
+
+    # ---- a connected MCP server, reached through bab -----------------------------------
+
+    def _mcp_refusal(status: int, said: str) -> JSONResponse:
+        return JSONResponse(status_code=status, content={"jsonrpc": "2.0", "id": None,
+                                                         "error": {"code": -32001, "message": said}})
+
+    @app.api_route("/mcp/{integration}", methods=["GET", "POST", "DELETE"])
+    async def mcp_proxy(integration: str, request: HttpRequest, authorization: str = Header(default="")):
+        """A connected MCP server, as a tool gateway reaches it: the gateway forwards the
+        agent's own token, bab leases the agent the connection's credential exactly as
+        `POST /leases` does (same grant checks, same cache, same ledger row, marked
+        `via: proxy`), and sends the call on to the server with that credential. The gateway
+        holds no credential and the agent never sees one. Which of the server's tools the
+        agent's permission opens is the gateway's rule; bab opens nothing for an agent that
+        holds no permission on the connection."""
+        if proxy_verifier is None:
+            return _mcp_refusal(501, "this service is not set up to carry MCP calls (BAB_PROXY_TOKEN_AUDIENCE)")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            return _mcp_refusal(401, "an agent proves itself with its service account token")
+
+        def settle() -> tuple[str, str, str]:
+            caller = proxy_verifier.verify(token)
+            with ledger.session() as s:
+                agent = ledger.resolve_agent(s, caller.name, caller.namespace)
+                if agent is None:
+                    raise IdentityError(f"{caller.namespace}/{caller.name} is not an agent this room knows")
+                integ = integration_or_404(s, integration)
+                if integ.vendor != "mcp":
+                    raise HTTPException(409, f"{integration!r} is not an MCP server")
+                # `url` is the server's whole address, called as written. A connection kept
+                # before the room sent it has only `address`, which lacks its last `/mcp`.
+                spec = integ.spec or {}
+                address = str(spec.get("url") or "").strip()
+                if not address:
+                    base = str(spec.get("address") or "").rstrip("/")
+                    address = base if not base or base.endswith(MCP_PATH) else f"{base}{MCP_PATH}"
+            lease = lease_for(agent, LeaseBody(integration=integration), "proxy")
+            credential = lease.get("credential") or {}
+            bearer = credential.get("token") or credential.get("access_token") or ""
+            if not lease.get("granted") or not bearer or not address:
+                raise HTTPException(403, f"{agent} holds nothing on {integration}")
+            return agent, address, bearer
+
+        try:
+            agent, address, bearer = await run_in_threadpool(settle)
+        except IdentityError as exc:
+            return _mcp_refusal(401, str(exc))
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else f"no permission on {integration}"
+            return _mcp_refusal(exc.status_code, detail)
+        headers = {k: v for k, v in request.headers.items() if k.lower() in MCP_REQUEST_HEADERS}
+        headers["Authorization"] = f"Bearer {bearer}"
+        headers["X-Agent"] = agent  # the server's own log tells agents apart by this; it is not signed
+        url = address
+        client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
+        try:
+            upstream = await client.send(
+                client.build_request(request.method, url, headers=headers, content=await request.body()), stream=True)
+        except httpx.HTTPError as exc:
+            await client.aclose()
+            return _mcp_refusal(502, f"{integration} did not answer: {exc.__class__.__name__}")
+
+        async def body():
+            try:
+                async for chunk in upstream.aiter_raw():
+                    yield chunk
+            finally:
+                await upstream.aclose()
+                await client.aclose()
+
+        return StreamingResponse(body(), status_code=upstream.status_code,
+                                 headers={k: v for k, v in upstream.headers.items() if k.lower() in MCP_RESPONSE_HEADERS})
 
     @app.post("/leases")
     def post_lease(body: LeaseBody, caller: Agent, after: BackgroundTasks):
