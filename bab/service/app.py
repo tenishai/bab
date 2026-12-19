@@ -101,6 +101,10 @@ class Settings:
     # A reviewer may not approve a request they raised themselves (tenishai/bab#121). Off unless a
     # room asks for it: a room with one reviewer has nobody else to ask.
     reviewer_not_requester: bool = False
+    # Who is on the admin and security teams comes from the room (PUT /reviewers), for a room
+    # with no directory to sync them from. Off, those two teams are only what a directory sync
+    # wrote, and the room's push is refused.
+    reviewers_from_room: bool = False
 
     def team(self, name: str) -> str:
         return name if ":" in name else f"team:{name}"
@@ -216,6 +220,14 @@ class TopologyAgent(BaseModel):
 class TopologyRoot(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     team: str | None = Field(default=None, max_length=100)
+
+
+class ReviewersBody(BaseModel):
+    """Who decides in this room, as the room knows it: the people on the admin team and on the
+    security team, by email."""
+
+    admins: list[str] = Field(default_factory=list, max_length=500)
+    security: list[str] = Field(default_factory=list, max_length=500)
 
 
 class TopologyBody(BaseModel):
@@ -858,6 +870,33 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
                 "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec),
                 "credential_kept": kept}
+
+    @app.put("/reviewers")
+    def put_reviewers(body: ReviewersBody, caller: Console):
+        """The room says who is on the admin and security teams. For a room with no directory
+        (`reviewers_from_room`): the two teams' members become exactly these people. The console
+        token is the authority, as for the topology: who runs a room is the room's own fact, and
+        a console that could name anybody as the actor gains nothing by naming them here."""
+        if not settings.reviewers_from_room:
+            raise HTTPException(409, "this service reads its admin and security teams from the directory; "
+                                     "set BAB_REVIEWERS_FROM_ROOM=1 for a room that keeps them itself")
+        teams = {settings.team(settings.admin_team): body.admins, settings.team(settings.security_team): body.security}
+        wanted = {Tuple(f"user:{email.strip().lower()}", "member", team)
+                  for team, emails in teams.items() for email in emails if email.strip()}
+        try:
+            have = {t for t in store.read_all() if t.relation == "member" and t.object in teams}
+            store.write(sorted(wanted - have, key=str))
+            store.delete(sorted(have - wanted, key=str))
+        except StoreError as exc:
+            raise HTTPException(503, f"the store cannot answer: {exc}") from exc
+        with ledger.session() as s:
+            ledger.event(s, settings.now(), "reviewers.put", caller.actor, admins=len(body.admins),
+                         security=len(body.security), added=len(wanted - have), removed=len(have - wanted))
+            s.commit()
+        log.info("reviewers from %s: %d admin, %d security, +%d -%d", caller.actor, len(body.admins),
+                 len(body.security), len(wanted - have), len(have - wanted))
+        return {"admins": len(body.admins), "security": len(body.security),
+                "added": len(wanted - have), "removed": len(have - wanted)}
 
     @app.put("/topology")
     def put_topology(body: TopologyBody, caller: Console):

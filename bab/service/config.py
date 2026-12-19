@@ -61,6 +61,7 @@ def build_app():
     settings = Settings(room=_required("BAB_ROOM"), admin_team=_required("BAB_ADMIN_TEAM"),
                         security_team=_required("BAB_SECURITY_TEAM"),
                         gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None,
-                        reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"))
+                        reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"),
+                        reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"))
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
                       default_minters(), settings)
