@@ -1623,7 +1623,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 integ = integration_or_404(s, integration)
                 if integ.vendor != "mcp":
                     raise HTTPException(409, f"{integration!r} is not an MCP server")
-                address = str((integ.spec or {}).get("address") or "").rstrip("/")
+                # `url` is the server's whole address, called as written. A connection kept
+                # before the room sent it has only `address`, which lacks its last `/mcp`.
+                spec = integ.spec or {}
+                address = str(spec.get("url") or "").strip()
+                if not address:
+                    base = str(spec.get("address") or "").rstrip("/")
+                    address = base if not base or base.endswith(MCP_PATH) else f"{base}{MCP_PATH}"
             lease = lease_for(agent, LeaseBody(integration=integration), "proxy")
             credential = lease.get("credential") or {}
             bearer = credential.get("token") or credential.get("access_token") or ""
@@ -1641,7 +1647,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         headers = {k: v for k, v in request.headers.items() if k.lower() in MCP_REQUEST_HEADERS}
         headers["Authorization"] = f"Bearer {bearer}"
         headers["X-Agent"] = agent  # the server's own log tells agents apart by this; it is not signed
-        url = address if address.endswith(MCP_PATH) else f"{address}{MCP_PATH}"
+        url = address
         client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
         try:
             upstream = await client.send(
