@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.39] - 2026-12-20
+
 ### Added
 
 - **A connection can say which permissions open which of its tools.** `spec.tool_rules` on
