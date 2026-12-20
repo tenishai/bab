@@ -6,6 +6,33 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The vendors' own MCP servers can be reached through this service too.** `/mcp/{integration}`
+  now carries a connection whose vendor is `amplitude`, `github`, `datadog` or `atlassian`, as
+  well as `mcp`. A vendor's server is called at the vendor's own address, whatever the
+  connection names: GitHub's, Atlassian's, Amplitude's for the connection's region, and
+  Datadog's for the site its keys are for. An `mcp` connection is called at its `url`, as before. The lease is the agent's own, as before, and its
+  credential is sent the way each server takes it: a Bearer token for Amplitude and GitHub,
+  `DD_API_KEY` and `DD_APPLICATION_KEY` for Datadog, Basic sign-in for Atlassian. A GitHub
+  token is for the levels the agent holds, on its own repository set.
+- **GitHub has a second lane: `/mcp/{integration}/write`.** The default lane asks GitHub's
+  server to read only (`X-MCP-Readonly: true`); the `write` lane does not. Any other lane, or
+  `write` on another vendor, answers 404.
+- **Atlassian is connected with an account's email and API token**, handed over once in
+  `credential` on `PUT /integrations/{id}` and kept in the secret store like an MCP server's
+  token. The service signs a carried call in with the pair. It is the room's one account, so
+  nothing is leased for it: `POST /leases` and `/leases/for-agent` answer 409 for an Atlassian
+  connection.
+- **`GET /integrations` says whether a credential is kept** for a connection made with one:
+  `credential_kept` is true or false, and null for every other vendor. The credential itself
+  is never in an answer.
+
+### Changed
+
+- **A connection with no address to call answers 409 on `/mcp/{integration}`**, with a
+  sentence that says so, before any lease is made. It used to answer 403.
+
 ## [0.4.37] - 2026-12-19
 
 ### Added

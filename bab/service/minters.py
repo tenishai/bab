@@ -7,9 +7,10 @@ Where a vendor's own key does not expire (Datadog), bab may keep one per agent a
 hand it out lease after lease: the lease is still the hour, and the key goes when
 what the agent may do changes (see DatadogMinter.mint_standing).
 
-Two vendors have no identity of bab's to trust and are connected with a credential the
-room hands over: any MCP server (a bearer token) and Amplitude (a service account). bab
-keeps that credential in the secret store, never in its ledger (see KeptCredential).
+Three vendors have no identity of bab's to trust and are connected with a credential the
+room hands over: any MCP server (a bearer token), Amplitude (a service account) and
+Atlassian (an account's email and API token). bab keeps that credential in the secret
+store, never in its ledger (see KeptCredential).
 
 An MCP server whose app issues its own tokens is the third way: bab signs in with its own
 signed identity, names the agent, and the app answers with a token for that agent that
@@ -441,6 +442,7 @@ DD_SITE_ENV, DD_API_KEY_ENV = "DD_SITE", "DD_API_KEY"
 DD_MGMT_APP_KEY_ENV, DD_SERVICE_ACCOUNT_ID_ENV = "DD_MGMT_APP_KEY", "DD_SERVICE_ACCOUNT_ID"
 DD_DIR_ENV, DD_DEFAULT_DIR = "BAB_DATADOG_DIR", "/etc/bab/datadog"
 DD_DEFAULT_SITE = "datadoghq.com"
+DD_MCP_URL = "https://mcp.{site}/v1/mcp"  # Datadog's own MCP server, on the site the keys are for
 DD_NOT_CONFIGURED = "Datadog is not configured on the permission service yet: connect it under Admin > Integrations"
 DD_KEYS_DIR_ENV, DD_DEFAULT_KEYS_DIR = "BAB_DATADOG_KEYS_DIR", "/etc/bab/datadog-keys"
 DD_MAX_SECONDS = 3600  # Datadog keys do not expire; the lease is what ends, so a lease stays short
@@ -1047,6 +1049,7 @@ GH_INSTALLATION_ID_ENV = "GITHUB_APP_INSTALLATION_ID"
 GH_PRIVATE_KEY_ENV = "GITHUB_APP_PRIVATE_KEY"
 GH_API_URL_ENV = "GITHUB_API_URL"
 GH_DEFAULT_API_URL = "https://api.github.com"
+GH_MCP_URL = "https://api.githubcopilot.com/mcp"  # GitHub's own MCP server
 GH_NOT_CONFIGURED = "GitHub is not configured on the permission service yet: connect it under Admin > Integrations"
 GH_MAX_SECONDS = 3600  # an installation token lives an hour on GitHub's clock and cannot be shortened
 GH_PROBE_PERMISSIONS = {"metadata": "read"}
@@ -1687,7 +1690,7 @@ class WorkspaceMinter:
         self.gcp._own_token()
         return {"ok": True, "subject": pattern}
 
-# ---- connections made with a credential of their own: an MCP server, Amplitude ---------
+# ---- connections made with a credential of their own: an MCP server, Amplitude, Atlassian ----
 
 CONNECTIONS_NOT_CONFIGURED = (
     "the permission service has no secret store to keep a connection's credential in "
@@ -1751,6 +1754,9 @@ def projects_listed(found) -> int | None:
 AMPLITUDE_MARGIN_S = 60  # a token is handed out as ending this long before Amplitude ends it
 AMPLITUDE_NOTE = ("a read-only token for the room's one Amplitude service account: Amplitude sees that "
                   "account, not the agent, and the gateway is what holds the agent to its grant")
+ATLASSIAN_MCP_URL = "https://mcp.atlassian.com/v2/mcp"  # Atlassian's own MCP server
+ATLASSIAN_NOTE = ("the room's one Atlassian account: Atlassian sees that account, not the agent, "
+                  "and the gateway is what holds the agent to its grant")
 
 
 class KeptCredential:
@@ -1800,6 +1806,10 @@ class KeptCredential:
         if kept is None or any(not kept.values.get(f) for f in (self.fields if fields is None else fields)):
             raise NotConfigured(f"no credential is kept for {integration_id}: connect it again under Admin > Integrations")
         return kept
+
+    def has_credential(self, integration_id: str) -> bool:
+        """Is one kept for this connection? What a listing says of it: that, and never a value."""
+        return self.connections.get(integration_id) is not None
 
 
 def own_identity_token(audience: str) -> str:
@@ -2228,6 +2238,28 @@ class AmplitudeMinter(KeptCredential):
         return result
 
 
+class AtlassianMinter(KeptCredential):
+    """Atlassian's MCP server takes an account's email and API token. The room keeps one
+    account, that pair, with bab; the carrier takes a lease on it for the agent whose call
+    it carries and sends the pair as the server's sign-in. No other caller is leased it. Nothing is made at Atlassian, so there is
+    nothing to end. Atlassian attributes every call to the account, so the agent is told
+    apart by the gateway alone."""
+
+    name = "atlassian"
+    label = "Atlassian"
+    fields = ("email", "token")
+    # The pair is the whole account, so only the carrier takes a lease on it (`lease_for`).
+    carried_only = True
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        kept = self._credential(integration_id).values
+        return Minted(credential={"email": kept["email"], "token": kept["token"]},
+                      expires_at=self.now() + max(1, int(seconds)), handle={}, note=ATLASSIAN_NOTE)
+
+    def end(self, handle):
+        return
+
+
 def default_minters() -> dict[str, Minter]:
     """Datadog and GitHub are always registered; whether each can mint is decided per call
     from its mounted Secret (`BAB_DATADOG_DIR` /etc/bab/datadog, `BAB_GITHUB_DIR`
@@ -2236,9 +2268,9 @@ def default_minters() -> dict[str, Minter]:
     names each agent's own service account for the Google Cloud chain, and a Google Workspace
     lease is a token for that account. Datadog keeps one key
     per agent when the secret store is named (`BAB_SERO_*`, see bab/service/keys.py), read
-    back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart. An MCP server and
-    Amplitude are connected with a credential the room hands over: kept in the same store at
-    a path of its own, read back from `BAB_CONNECTIONS_DIR` /etc/bab/connections; without a
+    back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart. An MCP server,
+    Amplitude and Atlassian are connected with a credential the room hands over: kept in the
+    same store at a path of its own, read back from `BAB_CONNECTIONS_DIR` /etc/bab/connections; without a
     store such a connection is refused. An MCP server whose app issues its own tokens is
     signed in to with bab's own identity: the metadata server's, or the token mounted at
     `BAB_IDENTITY_TOKEN_FILE`."""
@@ -2252,4 +2284,5 @@ def default_minters() -> dict[str, Minter]:
             "datadog": DatadogMinter.from_dir(os.environ.get(DD_DIR_ENV, "").strip() or DD_DEFAULT_DIR, keys=dd_keys),
             "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
             "mcp": McpMinter(connections),
-            "amplitude": AmplitudeMinter(connections)}
+            "amplitude": AmplitudeMinter(connections),
+            "atlassian": AtlassianMinter(connections)}

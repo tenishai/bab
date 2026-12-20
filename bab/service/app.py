@@ -6,6 +6,7 @@ person) asks, decides, revokes and reads. bab decides; nothing here trusts the
 caller's claim about what it holds.
 """
 
+import base64
 import inspect
 import logging
 import threading
@@ -31,7 +32,13 @@ from bab.door import Door, Verdict, rfc3339
 from bab.service.identity import Caller, ConsoleAuth, IdentityError
 from bab.service.ledger import AgentRow, Event, GrantRow, Integration, Lease, Ledger, Request
 from bab.service.minters import (
+    AMPLITUDE_MCP_URLS,
+    ATLASSIAN_MCP_URL,
+    DD_DEFAULT_SITE,
+    DD_MCP_URL,
     DEFAULT_AUDIENCE,
+    GH_MCP_URL,
+    AmplitudeMinter,
     BadCredential,
     Minter,
     MintError,
@@ -166,9 +173,10 @@ class IntegrationBody(BaseModel):
     # A cloud account under its organization's row: the parent holds the hub role.
     parent: str | None = Field(default=None, max_length=64)
     # What the vendor is connected with, for a vendor that has no identity of bab's to trust
-    # (an MCP server's bearer token, Amplitude's service account). Handed to the vendor's
-    # minter to keep in the secret store and nowhere else: never in the ledger, a log line or
-    # an answer. Omitted, whatever is kept stays (a ceiling edit carries none).
+    # (an MCP server's bearer token, Amplitude's service account, an Atlassian account's
+    # email and API token). Handed to the vendor's minter to keep in the secret store and
+    # nowhere else: never in the ledger, a log line or an answer. Omitted, whatever is kept
+    # stays (a ceiling edit carries none).
     credential: dict[str, str] | None = Field(default=None, repr=False)
 
 
@@ -248,6 +256,56 @@ class TopologyBody(BaseModel):
 MCP_REQUEST_HEADERS = ("content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id")
 MCP_RESPONSE_HEADERS = ("content-type", "mcp-session-id", "cache-control")
 MCP_PATH = "/mcp"
+# What is carried: any MCP server a room connects, and these vendors' own hosted servers.
+MCP_CARRIED = ("mcp", "amplitude", "github", "datadog", "atlassian")
+# GitHub's server is asked to read only unless the call comes in on this lane. No other
+# vendor has a lane.
+MCP_WRITE_LANE = "write"
+MCP_LANES = {"github": (MCP_WRITE_LANE,)}
+
+
+def carried_address(vendor: str, spec: dict, minter: Minter | None) -> str:
+    """Where a carried call goes. A vendor's own hosted server is at the vendor's address
+    and nowhere else, whatever the connection says: Datadog's on the site its keys are for
+    (`minter.config()`), Amplitude's in the connection's region. An MCP server a room
+    connects is where the connection says: `url` is its whole address, called as written,
+    and a connection kept before the room sent that has only `address`, which lacks its
+    last `/mcp`. Empty when nothing says."""
+    if vendor == "github":
+        return GH_MCP_URL
+    if vendor == "atlassian":
+        return ATLASSIAN_MCP_URL
+    if vendor == "amplitude":
+        return AMPLITUDE_MCP_URLS[AmplitudeMinter.region(spec)]
+    if vendor == "datadog":
+        config = getattr(minter, "config", None)
+        return DD_MCP_URL.format(site=config().site if config is not None else DD_DEFAULT_SITE)
+    address = str(spec.get("url") or "").strip()
+    if address:
+        return address
+    base = str(spec.get("address") or "").rstrip("/")
+    if base:
+        return base if base.endswith(MCP_PATH) else f"{base}{MCP_PATH}"
+    return ""
+
+
+def carried_sign_in(vendor: str, lane: str | None, credential: dict) -> dict[str, str]:
+    """The headers a carried call signs in with, made from the lease's credential in the shape
+    the vendor's server takes. Empty when the lease carries none."""
+    if vendor == "github":
+        token = str(credential.get("github_token") or "")
+        read_only = {} if lane == MCP_WRITE_LANE else {"X-MCP-Readonly": "true"}
+        return {"Authorization": f"Bearer {token}", **read_only} if token else {}
+    if vendor == "datadog":
+        # Datadog's MCP server reads these two names, underscores and all.
+        api_key, app_key = str(credential.get("dd_api_key") or ""), str(credential.get("dd_app_key") or "")
+        return {"DD_API_KEY": api_key, "DD_APPLICATION_KEY": app_key} if api_key and app_key else {}
+    if vendor == "atlassian":
+        email, token = str(credential.get("email") or ""), str(credential.get("token") or "")
+        basic = base64.b64encode(f"{email}:{token}".encode()).decode()
+        return {"Authorization": f"Basic {basic}"} if email and token else {}
+    token = str(credential.get("token") or credential.get("access_token") or "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, console: ConsoleAuth,
@@ -776,7 +834,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         A set that changes under grants drops the credential cached for it, so the next lease carries
         the new set.
         A `credential` is what a vendor with no identity of bab's to trust is connected with (an MCP
-        server, Amplitude): a reviewer's to hand over, kept by the vendor's minter in the secret store
+        server, Amplitude, Atlassian): a reviewer's to hand over, kept by the vendor's minter in the secret store
         and never in the ledger or an answer. Without one, what is kept stays; with one, every lease
         made from the old one is ended. A vendor that keeps none refuses it (422).
         A minter may say a save changed how its credentials are made (`remade`: an MCP server's
@@ -1164,6 +1222,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         and is kind `account`; a console lists it under that parent."""
         with ledger.session() as s:
             rows = list(s.scalars(select(Integration).order_by(Integration.id)))
+
+        def credential_kept(row: Integration) -> bool | None:
+            has = getattr(minters.get(row.vendor), "has_credential", None)
+            return None if has is None else has(row.id)
+
         return {"integrations": [{"integration": r.id, "vendor": r.vendor, "ceiling": list(r.ceiling),
                                   "kind": r.kind, "parent": r.parent,
                                   "name": str((r.spec or {}).get("name") or r.id),
@@ -1180,6 +1243,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                                   # render the trust a member account's role must carry.
                                   "hub_role_arn": (r.spec or {}).get("hub_role_arn") if r.kind == "org" else None,
                                   "external_id": (r.spec or {}).get("external_id") if r.kind == "org" else None,
+                                  # Whether one is kept, for a vendor connected with a credential of
+                                  # its own (None for any other). Never the credential.
+                                  "credential_kept": credential_kept(r),
                                   "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat()}
                                  for r in rows]}
 
@@ -1457,6 +1523,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             minter = minters.get(integ.vendor)
             if minter is None:
                 raise HTTPException(501, f"bab cannot mint for {integ.vendor!r} yet")
+            if via != "proxy" and getattr(minter, "carried_only", False):
+                # This connection's credential is the room's one account. bab signs a call in
+                # with it when it carries one (`/mcp/<integration>`) and hands it to nobody.
+                raise HTTPException(409, f"{integ.id} is used through the tool gateway; nothing is leased for it")
             mint_spec = dict(integ.spec or {})
             if integ.parent:
                 parent = s.get(Integration, integ.parent)
@@ -1599,53 +1669,59 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return JSONResponse(status_code=status, content={"jsonrpc": "2.0", "id": None,
                                                          "error": {"code": -32001, "message": said}})
 
-    @app.api_route("/mcp/{integration}", methods=["GET", "POST", "DELETE"])
-    async def mcp_proxy(integration: str, request: HttpRequest, authorization: str = Header(default="")):
-        """A connected MCP server, as a tool gateway reaches it: the gateway forwards the
+    async def carry(integration: str, lane: str | None, request: HttpRequest, authorization: str):
+        """A connection's MCP server, as a tool gateway reaches it: the gateway forwards the
         agent's own token, bab leases the agent the connection's credential exactly as
         `POST /leases` does (same grant checks, same cache, same ledger row, marked
         `via: proxy`), and sends the call on to the server with that credential. The gateway
         holds no credential and the agent never sees one. Which of the server's tools the
         agent's permission opens is the gateway's rule; bab opens nothing for an agent that
-        holds no permission on the connection."""
+        holds no permission on the connection.
+        Carried: any MCP server a room connects, and the hosted servers of the vendors in
+        `MCP_CARRIED`, each signed in to the way it takes (`carried_sign_in`) at the
+        connection's address or the vendor's own (`carried_address`). A lease that names no
+        permissions is everything the agent holds there, so a GitHub token is narrowed to
+        the agent's levels and its own repository set. GitHub has a second lane, `write`:
+        the default lane asks GitHub's server to read only, the `write` lane does not."""
         if proxy_verifier is None:
             return _mcp_refusal(501, "this service is not set up to carry MCP calls (BAB_PROXY_TOKEN_AUDIENCE)")
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer" or not token:
             return _mcp_refusal(401, "an agent proves itself with its service account token")
 
-        def settle() -> tuple[str, str, str]:
+        def settle() -> tuple[str, str, dict[str, str]]:
             caller = proxy_verifier.verify(token)
             with ledger.session() as s:
                 agent = ledger.resolve_agent(s, caller.name, caller.namespace)
                 if agent is None:
                     raise IdentityError(f"{caller.namespace}/{caller.name} is not an agent this room knows")
                 integ = integration_or_404(s, integration)
-                if integ.vendor != "mcp":
-                    raise HTTPException(409, f"{integration!r} is not an MCP server")
-                # `url` is the server's whole address, called as written. A connection kept
-                # before the room sent it has only `address`, which lacks its last `/mcp`.
-                spec = integ.spec or {}
-                address = str(spec.get("url") or "").strip()
-                if not address:
-                    base = str(spec.get("address") or "").rstrip("/")
-                    address = base if not base or base.endswith(MCP_PATH) else f"{base}{MCP_PATH}"
+                vendor, spec = integ.vendor, dict(integ.spec or {})
+            if lane is not None and lane not in MCP_LANES.get(vendor, ()):
+                raise HTTPException(404, f"{integration!r} has no {lane[:32]!r} lane")
+            if vendor not in MCP_CARRIED:
+                raise HTTPException(409, f"{integration!r} is not an MCP server")
+            try:
+                address = carried_address(vendor, spec, minters.get(vendor))
+            except MintError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            if not address:
+                raise HTTPException(409, f"{integration!r} names no address to call (url)")
             lease = lease_for(agent, LeaseBody(integration=integration), "proxy")
-            credential = lease.get("credential") or {}
-            bearer = credential.get("token") or credential.get("access_token") or ""
-            if not lease.get("granted") or not bearer or not address:
+            sign_in = carried_sign_in(vendor, lane, lease.get("credential") or {})
+            if not lease.get("granted") or not sign_in:
                 raise HTTPException(403, f"{agent} holds nothing on {integration}")
-            return agent, address, bearer
+            return agent, address, sign_in
 
         try:
-            agent, address, bearer = await run_in_threadpool(settle)
+            agent, address, sign_in = await run_in_threadpool(settle)
         except IdentityError as exc:
             return _mcp_refusal(401, str(exc))
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else f"no permission on {integration}"
             return _mcp_refusal(exc.status_code, detail)
         headers = {k: v for k, v in request.headers.items() if k.lower() in MCP_REQUEST_HEADERS}
-        headers["Authorization"] = f"Bearer {bearer}"
+        headers.update(sign_in)
         headers["X-Agent"] = agent  # the server's own log tells agents apart by this; it is not signed
         url = address
         client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
@@ -1666,6 +1742,15 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
 
         return StreamingResponse(body(), status_code=upstream.status_code,
                                  headers={k: v for k, v in upstream.headers.items() if k.lower() in MCP_RESPONSE_HEADERS})
+
+    @app.api_route("/mcp/{integration}", methods=["GET", "POST", "DELETE"])
+    async def mcp_proxy(integration: str, request: HttpRequest, authorization: str = Header(default="")):
+        return await carry(integration, None, request, authorization)
+
+    # The lane is a part of the path and nothing else: a query string never picks one.
+    @app.api_route("/mcp/{integration}/{lane}", methods=["GET", "POST", "DELETE"])
+    async def mcp_proxy_lane(integration: str, lane: str, request: HttpRequest, authorization: str = Header(default="")):
+        return await carry(integration, lane, request, authorization)
 
     @app.post("/leases")
     def post_lease(body: LeaseBody, caller: Agent, after: BackgroundTasks):
