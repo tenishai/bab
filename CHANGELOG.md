@@ -6,6 +6,29 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A connection can say which permissions open which of its tools.** `spec.tool_rules` on
+  `PUT /integrations/{id}` is `{"default": [permission], "tools": {tool: [permission]}}`. On
+  `/mcp/{integration}` the service holds an agent to the tools its permissions open: a
+  `tools/call` goes on when the agent's lease was granted any one of the permissions listed
+  for the tool, or any one of `default` for a tool the rules do not name. An empty list is
+  nobody. A call that is not open is answered by the service, HTTP 200 with a JSON-RPC
+  error (code -32001) under the request's id and a sentence naming the agent, the tool and
+  the connection, and the server is sent nothing. A batch goes on whole or not at all.
+  Every other method goes on as it came, and so does a GET or a DELETE. The rules are
+  checked when they are saved: the two keys in their shape, and every permission one the
+  catalogue has for the connection's vendor, or 422. They work for any vendor.
+
+### Changed
+
+- **An Atlassian connection opens no tool until it has `tool_rules`.** Every agent is signed
+  in to it as the room's one account, so the rules alone say whose tools are whose. Listing
+  its tools and every other method work as before.
+- **A carried call asks the server for an answer that is not compressed**
+  (`Accept-Encoding: identity`), whatever the caller sent. The answer is passed on as the
+  server wrote it.
+
 ## [0.4.38] - 2026-12-20
 
 ### Added

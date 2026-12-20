@@ -8,6 +8,7 @@ caller's claim about what it holds.
 
 import base64
 import inspect
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -306,6 +307,86 @@ def carried_sign_in(vendor: str, lane: str | None, credential: dict) -> dict[str
         return {"Authorization": f"Basic {basic}"} if email and token else {}
     token = str(credential.get("token") or credential.get("access_token") or "")
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def mcp_error(request_id, said: str) -> dict:
+    """The JSON-RPC answer that refuses one request, in a sentence."""
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32001, "message": said}}
+
+
+class _SaidTwice(Exception):
+    """A JSON object names one field more than once."""
+
+
+def _said_once(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise _SaidTwice
+    return fields
+
+
+def _field(message: dict, name: str):
+    """One field of a JSON-RPC message, by its name in any case: a server may read `Method`
+    as `method`, so the carrier reads it the same way and takes one spelling a message."""
+    found = [v for k, v in message.items() if k.casefold() == name]
+    if len(found) > 1:
+        raise _SaidTwice
+    return found[0] if found else None
+
+
+def tool_is_open(rules: dict, tool: str, held: list[str]) -> bool:
+    """Whether a connection's `tool_rules` open `tool` to an agent that holds `held`. A tool
+    the rules name (`tools`) takes any one of the permissions listed for it, and an empty
+    list is nobody. Every other tool takes any one of `default`, and none listed is nobody."""
+    tools = rules.get("tools")
+    tools = tools if isinstance(tools, dict) else {}
+    # A server may read a tool's name more loosely than it lists it, so a name that differs
+    # from a named tool only by case or by the space around it takes that tool's rule.
+    loose = tool.strip().casefold()
+    known = tool if tool in tools else next((t for t in tools if t.strip().casefold() == loose), None)
+    named = tools[known] if known is not None else rules.get("default")
+    return isinstance(named, list) and any(p in held for p in named if isinstance(p, str))
+
+
+def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: str, integration: str) -> dict | list | None:
+    """What the carrier answers in the server's place, or None when the body goes on as it
+    came. `rules` is the connection's `tool_rules`; None is a connection that must have
+    them and has none yet, which opens no tool. Only `tools/call` is held to the rules:
+    every other method goes on. A body that is not JSON is answered here. A batch goes on whole
+    or not at all: one call in it that is not open refuses every request in it."""
+    try:
+        said = json.loads(content, object_pairs_hook=_said_once)
+    except (_SaidTwice, RecursionError, ValueError):
+        # A POST to an MCP server is JSON. One the carrier cannot read is not sent on.
+        return mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
+    asked: list[tuple[object, str | None]] = []  # each request's id, and why it is refused if it is
+    try:
+        for message in said if isinstance(said, list) else [said]:
+            method = _field(message, "method") if isinstance(message, dict) else None
+            if method is None:
+                continue  # an answer to the server, or nothing a server takes as a request
+            why = None
+            if method == "tools/call":
+                params = _field(message, "params")
+                tool = _field(params, "name") if isinstance(params, dict) else None
+                if not isinstance(tool, str) or not tool:
+                    why = f"{agent} named no tool to call on {integration}"
+                elif rules is None:
+                    why = f"{integration} has no tool rules yet, so {agent} may not call {tool[:64]} on it"
+                elif not tool_is_open(rules, tool, held):
+                    why = f"{agent} may not call {tool[:64]} on {integration}"
+            request_id = _field(message, "id")
+            usable = isinstance(request_id, (str, int, float)) and not isinstance(request_id, bool)
+            asked.append((request_id if usable else None, why))
+    except _SaidTwice:
+        return mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
+    first = next((why for _, why in asked if why), None)
+    if first is None:
+        return None
+    errors = [mcp_error(request_id, why or first) for request_id, why in asked if request_id is not None]
+    if not errors:
+        return mcp_error(None, first)  # nothing in it has an id to answer under
+    return errors if isinstance(said, list) else errors[0]
 
 
 def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, console: ConsoleAuth,
@@ -658,6 +739,26 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             acts.append(a)
         return acts
 
+    def tool_rules_or_422(spec: dict, vendor: str) -> None:
+        """A connection's `tool_rules`, when it has them: `default` is a list of permissions,
+        `tools` names a list of permissions for each tool, and every permission is one the
+        catalogue has for the connection's vendor. The carrier reads them (`refused_calls`)."""
+        if "tool_rules" not in spec:
+            return
+        rules = spec["tool_rules"]
+        if not isinstance(rules, dict) or set(rules) - {"default", "tools"}:
+            raise HTTPException(422, "tool_rules is an object with default and tools and nothing else")
+        tools = rules.get("tools", {})
+        if not isinstance(tools, dict):
+            raise HTTPException(422, "tool_rules.tools names a list of permissions for each tool")
+        known = {a.name for a in cat.for_vendor(vendor)}
+        for where, names in (("default", rules.get("default", [])), *((f"tools.{t[:64]}", ns) for t, ns in tools.items())):
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise HTTPException(422, f"tool_rules.{where} is a list of permissions")
+            for n in names:
+                if n not in known:
+                    raise HTTPException(422, f"{n[:64]!r} in tool_rules.{where} is not a permission the catalogue has for {vendor}")
+
     def grant_summary(g: GrantRow) -> dict:
         return {"id": g.id, "agent": g.agent, "integration": g.integration, "permission": g.permission,
                 "tier": (cat.action(g.permission).tier if cat.action(g.permission) else None),
@@ -842,7 +943,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         and the minter is told once the save is on the books (`settled`).
         A `parent` hangs this row under an organization (a cloud account under its hub) or under a
         service connection (a repository set under the GitHub connection), one level deep: the parent
-        must be the same vendor and must not have a parent of its own."""
+        must be the same vendor and must not have a parent of its own.
+        `spec.tool_rules` says which permissions open which of the connection's tools to a
+        carried call (`tool_rules_or_422` for its shape, `carry` for its use); any vendor may
+        have them, and a save without them leaves the connection with none."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
         minter = minters.get(body.vendor)
@@ -855,6 +959,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 minter.check_spec(body.spec)
             except MintError as exc:
                 raise HTTPException(422, str(exc)) from exc
+        tool_rules_or_422(body.spec, body.vendor)
         now = settings.now()
         stale: set[tuple[str, str]] = set()
         remade = False
@@ -1666,17 +1771,23 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     # ---- a connected MCP server, reached through bab -----------------------------------
 
     def _mcp_refusal(status: int, said: str) -> JSONResponse:
-        return JSONResponse(status_code=status, content={"jsonrpc": "2.0", "id": None,
-                                                         "error": {"code": -32001, "message": said}})
+        return JSONResponse(status_code=status, content=mcp_error(None, said))
 
     async def carry(integration: str, lane: str | None, request: HttpRequest, authorization: str):
         """A connection's MCP server, as a tool gateway reaches it: the gateway forwards the
         agent's own token, bab leases the agent the connection's credential exactly as
         `POST /leases` does (same grant checks, same cache, same ledger row, marked
         `via: proxy`), and sends the call on to the server with that credential. The gateway
-        holds no credential and the agent never sees one. Which of the server's tools the
-        agent's permission opens is the gateway's rule; bab opens nothing for an agent that
+        holds no credential and the agent never sees one. bab opens nothing for an agent that
         holds no permission on the connection.
+        Which of the server's tools those permissions open is the connection's to say
+        (`spec.tool_rules`, see `refused_calls`): with rules, a `tools/call` for a tool the
+        lease's `granted` permissions do not open is answered here, a JSON-RPC error under
+        the request's id, and is not sent on. A connection that signs every agent in as one
+        account (`carried_only`) must have rules: until it does, no tool is open on it.
+        Every other connection without rules sends every call on, and which tools an agent
+        sees there is the gateway's rule. The body is read once and only where rules apply;
+        a GET or DELETE is never read.
         Carried: any MCP server a room connects, and the hosted servers of the vendors in
         `MCP_CARRIED`, each signed in to the way it takes (`carried_sign_in`) at the
         connection's address or the vendor's own (`carried_address`). A lease that names no
@@ -1689,7 +1800,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         if scheme.lower() != "bearer" or not token:
             return _mcp_refusal(401, "an agent proves itself with its service account token")
 
-        def settle() -> tuple[str, str, dict[str, str]]:
+        def settle() -> tuple[str, str, dict[str, str], Callable[[bytes], dict | list | None] | None]:
             caller = proxy_verifier.verify(token)
             with ledger.session() as s:
                 agent = ledger.resolve_agent(s, caller.name, caller.namespace)
@@ -1711,10 +1822,19 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             sign_in = carried_sign_in(vendor, lane, lease.get("credential") or {})
             if not lease.get("granted") or not sign_in:
                 raise HTTPException(403, f"{agent} holds nothing on {integration}")
-            return agent, address, sign_in
+            if "tool_rules" in spec:
+                rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}
+            elif getattr(minters.get(vendor), "carried_only", False):
+                rules = None  # one account for every agent, and nothing yet says whose tools are whose
+            else:
+                return agent, address, sign_in, None
+            # What the agent holds is what this lease was granted: the same answer the
+            # credential was made from, so no second lease is taken to read it.
+            held = list(lease["granted"])
+            return agent, address, sign_in, lambda content: refused_calls(content, rules, held, agent, integration)
 
         try:
-            agent, address, sign_in = await run_in_threadpool(settle)
+            agent, address, sign_in, refused = await run_in_threadpool(settle)
         except IdentityError as exc:
             return _mcp_refusal(401, str(exc))
         except HTTPException as exc:
@@ -1723,11 +1843,20 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         headers = {k: v for k, v in request.headers.items() if k.lower() in MCP_REQUEST_HEADERS}
         headers.update(sign_in)
         headers["X-Agent"] = agent  # the server's own log tells agents apart by this; it is not signed
+        # The answer is passed on byte for byte with no word on how it is encoded, so the
+        # server is asked for one any caller can read.
+        headers["Accept-Encoding"] = "identity"
+        content = await request.body()
+        if refused is not None and request.method == "POST":
+            answer = refused(content)
+            if answer is not None:
+                log.info("carry: a tool call by %s on %s was refused and not sent on", agent, integration)
+                return JSONResponse(answer)
         url = address
         client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
         try:
             upstream = await client.send(
-                client.build_request(request.method, url, headers=headers, content=await request.body()), stream=True)
+                client.build_request(request.method, url, headers=headers, content=content), stream=True)
         except httpx.HTTPError as exc:
             await client.aclose()
             return _mcp_refusal(502, f"{integration} did not answer: {exc.__class__.__name__}")

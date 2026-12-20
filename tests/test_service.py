@@ -1850,7 +1850,8 @@ def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_
     own hosted server is carried: the vendor's own address, whatever the connection names, and the
     exact headers the lease's credential becomes. GitHub's default lane asks its server to
     read only and its `write` lane does not; the token either way is the agent's own, for
-    what it holds on its own repository set. A lane nobody has is 404, a vendor with no
+    what it holds on its own repository set. Every server is asked for an answer that is
+    not compressed, whatever the caller takes. A lane nobody has is 404, a vendor with no
     server to carry is 409, and neither leaves the service."""
     import base64
 
@@ -1892,7 +1893,7 @@ def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_
             grant(c, "ledger", name, [held])
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     # What the caller sends under a sign-in header's name is not what goes on.
-    mine = {"Authorization": "Bearer ledger-pod", "X-MCP-Readonly": "false", "DD_API_KEY": "mine"}
+    mine = {"Authorization": "Bearer ledger-pod", "X-MCP-Readonly": "false", "DD_API_KEY": "mine", "Accept-Encoding": "gzip, br"}
     basic = base64.b64encode(b"bot@example.com:atl-s3cret").decode()
     for path, url, sign_in in (
             ("amplitude", "https://mcp.eu.amplitude.com/mcp", {"authorization": "Bearer amp-1"}),
@@ -1905,6 +1906,7 @@ def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_
         assert r.status_code == 200, (path, r.text)
         sent = seen[-1]
         assert str(sent.url) == url and sent.headers["x-agent"] == "ledger", path
+        assert sent.headers["accept-encoding"] == "identity", path
         assert {k: sent.headers.get(k) for k in ("authorization", "dd_api_key", "dd_application_key", "x-mcp-readonly")} == {
             "authorization": None, "dd_api_key": None, "dd_application_key": None, "x-mcp-readonly": None, **sign_in}, path
     # The GitHub token is one lease on everything the agent holds: its level, on its own repository set.
@@ -1917,6 +1919,103 @@ def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_
         assert (r.status_code, r.json()["error"]["code"]) == (status, -32001), (path, r.text)
     assert c.post("/mcp/aws-prod", json=call, headers=mine).json()["error"]["message"] == "'aws-prod' is not an MCP server"
     assert len(seen) == carried
+
+
+def test_the_carrier_holds_an_agent_to_the_tools_its_permissions_open(monkeypatch):
+    """Wire shape of a connection's `spec.tool_rules` on `/mcp/<integration>`: a `tools/call`
+    goes on when the agent's lease was granted one of the permissions listed for the tool
+    (`tools`), or one of `default` for a tool the rules do not name. An empty list is nobody.
+    A call that is not open is answered by the carrier, HTTP 200 and a JSON-RPC error under
+    the request's id, and the server is sent nothing; a batch goes on whole or not at all.
+    Every other method goes on. A connection that signs every agent in as one account
+    (Atlassian) opens no tool until it has rules. The rules are checked when they are saved."""
+    import json
+
+    import httpx
+
+    c, *_ = connections_room(carries=True)
+    seen = []
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc": "2.0", "id": 1, "result": {}}'
+
+    def server(request):
+        seen.append(json.loads(request.content) if request.content else request.method)
+        return httpx.Response(200, stream=Answer(), headers={"content-type": "application/json"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(server), **kw))
+    mine = {"Authorization": "Bearer ledger-pod"}
+    pay = {"vendor": "mcp", "ceiling": ["mcp_tools_read", "mcp_tools_write"], "credential": {"token": "tok-pay"},
+           "spec": {"url": "https://mcp.pay.example", "tool_rules": {
+               "default": ["mcp_tools_read", "mcp_tools_write"],
+               "tools": {"create_thing": ["mcp_tools_write"], "drop_thing": []}}}}
+    atlassian = {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"],
+                 "credential": {"email": "bot@example.com", "token": "atl-s3cret"}}
+    assert c.put("/integrations/pay", json=pay, headers=ADMIN).status_code == 200
+    assert c.put("/integrations/atlassian", json=atlassian, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "pay", ["mcp_tools_read"])
+    grant(c, "ledger", "atlassian", ["atlassian_jira_issues_read"])
+
+    def call(tool, rid=7):
+        return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+
+    def refusal(rid, said):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": said}}
+
+    def sent_on(path, body):
+        before = len(seen)
+        r = c.post(f"/mcp/{path}", json=body, headers=mine)
+        assert r.status_code == 200 and r.headers["content-type"] == "application/json", r.text
+        return seen[before:] == [body], r.json()
+
+    # Holding a default permission opens a tool the rules do not name, and not one they name for another.
+    assert sent_on("pay", call("list_things"))[0]
+    assert sent_on("pay", call("create_thing")) == (False, refusal(7, "ledger may not call create_thing on pay"))
+    # A batch with one call that is not open: every request in it is answered here, and nothing goes on.
+    batch = [call("list_things", 1), call("create_thing", "b"), {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}]
+    assert sent_on("pay", batch) == (False, [refusal(rid, "ledger may not call create_thing on pay") for rid in (1, "b", 3)])
+    assert sent_on("pay", [call("list_things", 1), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])[0]
+    # The rules are read whatever the case of a field's name, and from a body that names each field once.
+    assert sent_on("pay", {"jsonrpc": "2.0", "id": 7, "Method": "tools/call", "Params": {"Name": "create_thing"}}) == (
+        False, refusal(7, "ledger may not call create_thing on pay"))
+    twice = '{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_things", "name": "create_thing"}}'
+    r = c.post("/mcp/pay", content=twice, headers={**mine, "Content-Type": "application/json"})
+    assert (r.status_code, r.json()) == (200, refusal(None, "this call to pay cannot be read against its tool rules"))
+    # A tool's name is matched whatever its case and the space around it, and a body that is not JSON goes nowhere.
+    assert sent_on("pay", call(" Create_Thing ")) == (False, refusal(7, "ledger may not call  Create_Thing  on pay"))
+    carried = len(seen)
+    r = c.post("/mcp/pay", content="{tools/call create_thing}", headers={**mine, "Content-Type": "application/json"})
+    assert (r.status_code, r.json()) == (200, refusal(None, "this call to pay cannot be read against its tool rules"))
+    assert len(seen) == carried
+    # Every other method goes on as it came, and so does a call that is not a POST.
+    for method in ("initialize", "tools/list", "ping", "notifications/initialized"):
+        assert sent_on("pay", {"jsonrpc": "2.0", "id": 1, "method": method})[0], method
+    carried = len(seen)
+    assert c.get("/mcp/pay", headers=mine).status_code == 200 and seen[carried:] == ["GET"]
+    # The permission a tool is named for opens it; a tool named for nobody stays shut.
+    grant(c, "ledger", "pay", ["mcp_tools_write"])
+    assert sent_on("pay", call("create_thing"))[0]
+    assert sent_on("pay", call("drop_thing")) == (False, refusal(7, "ledger may not call drop_thing on pay"))
+    # One account for every agent and no rules yet: the tools are listed, and none is called.
+    assert sent_on("atlassian", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]
+    assert sent_on("atlassian", call("getJiraIssue")) == (
+        False, refusal(7, "atlassian has no tool rules yet, so ledger may not call getJiraIssue on it"))
+    rules = {"default": ["atlassian_jira_issues_read"], "tools": {"createJiraIssue": []}}
+    assert c.put("/integrations/atlassian", json={**atlassian, "spec": {"tool_rules": rules}}, headers=ADMIN).status_code == 200
+    assert sent_on("atlassian", call("getJiraIssue"))[0]
+    assert sent_on("atlassian", call("createJiraIssue")) == (False, refusal(7, "ledger may not call createJiraIssue on atlassian"))
+    # Rules are saved only in their shape, naming permissions the catalogue has for the vendor.
+    for bad, said in ((["mcp_tools_read"], "tool_rules is an object with default and tools and nothing else"),
+                      ({"default": "mcp_tools_read"}, "tool_rules.default is a list of permissions"),
+                      ({"tools": {"create_thing": "mcp_tools_write"}}, "tool_rules.tools.create_thing is a list of permissions"),
+                      ({"tools": {"create_thing": ["atlassian_jira_issues_read"]}},
+                       "'atlassian_jira_issues_read' in tool_rules.tools.create_thing is not a permission the catalogue has for mcp")):
+        r = c.put("/integrations/pay", json={**pay, "spec": {**pay["spec"], "tool_rules": bad}}, headers=ADMIN)
+        assert (r.status_code, r.json()["detail"]) == (422, said), bad
+    assert sent_on("pay", call("drop_thing"))[1] == refusal(7, "ledger may not call drop_thing on pay")
 
 
 def test_an_atlassian_account_is_kept_and_never_shown_again():
