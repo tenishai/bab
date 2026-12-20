@@ -1662,18 +1662,31 @@ def test_a_missing_integration_is_404_whoever_asks(world):
 
 def connections_room(keys="fake", carries=False):
     """A room with a tool gateway whose connections keep a credential of their own: any MCP
-    server and Amplitude. `keys=None` is a bab with no secret store named. `carries`: the
-    service also carries an agent's MCP call to the server itself (`/mcp/<integration>`)."""
+    server, Amplitude and Atlassian. `keys=None` is a bab with no secret store named.
+    `carries`: the service also carries an agent's MCP call to the server itself
+    (`/mcp/<integration>`), GitHub's and Datadog's among them (`app.state.github` is the
+    GitHub the minter talks to)."""
     from bab.service.keys import Connections
-    from bab.service.minters import AmplitudeMinter, McpMinter
-    from tests.conftest import FakeAmplitude, FakeKeys
+    from bab.service.minters import (
+        AmplitudeMinter,
+        AtlassianMinter,
+        DatadogMinter,
+        GitHubMinter,
+        McpMinter,
+    )
+    from tests.conftest import FakeAmplitude, FakeDatadog, FakeGitHub, FakeKeys
 
     clock = {"now": T0}
     now = lambda: clock["now"].timestamp()
     keys = FakeKeys() if keys == "fake" else keys
     kept = Connections(keys, now=now)
-    amp = FakeAmplitude()
-    minters = {"aws": StaticMinter(now=now), "mcp": McpMinter(kept, now=now), "amplitude": AmplitudeMinter(kept, http=amp, now=now)}
+    amp, gh = FakeAmplitude(), FakeGitHub()
+    minters = {"aws": StaticMinter(now=now), "mcp": McpMinter(kept, now=now), "amplitude": AmplitudeMinter(kept, http=amp, now=now),
+               "atlassian": AtlassianMinter(kept, now=now),
+               "github": GitHubMinter.from_env({"GITHUB_APP_ID": "4242", "GITHUB_APP_INSTALLATION_ID": "777",
+                                                "GITHUB_APP_PRIVATE_KEY": "k"}, http=gh, now=now),
+               "datadog": DatadogMinter.from_env({"DD_SERVICE_ACCOUNT_ID": "sa-123", "DD_API_KEY": "api-xyz", "DD_MGMT_APP_KEY": "mgmt-abc",
+                                                  "DD_SITE": "datadoghq.eu"}, http=FakeDatadog(), now=now)}
     verifier = PodVerifier({"ledger-pod": ("agent-ledger", "ledger"), "gateway-pod": ("tool-gateway", "gateway"),
                             "stray-pod": ("default", "kube-system")})
     ledger = Ledger()
@@ -1682,6 +1695,7 @@ def connections_room(keys="fake", carries=False):
                      Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"],
                               gateway_service_account="gateway/tool-gateway"),
                      proxy_verifier=verifier if carries else None)
+    app.state.github = gh
     c = TestClient(app)
     c.put("/topology", json={"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"},
                                         {"name": "watson", "team": "sre", "namespace": "watson", "service_account": "agent-watson"}]},
@@ -1829,6 +1843,106 @@ def test_an_agents_mcp_call_is_carried_to_the_servers_whole_address_with_the_con
           headers=ADMIN)
     assert c.post("/mcp/nope", json=call, headers=mine).status_code == 404
     assert len(seen) == carried
+
+
+def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_takes(monkeypatch):
+    """Wire shape of `/mcp/<integration>` and `/mcp/<integration>/<lane>` for the vendors whose
+    own hosted server is carried: the vendor's own address, whatever the connection names, and the
+    exact headers the lease's credential becomes. GitHub's default lane asks its server to
+    read only and its `write` lane does not; the token either way is the agent's own, for
+    what it holds on its own repository set. A lane nobody has is 404, a vendor with no
+    server to carry is 409, and neither leaves the service."""
+    import base64
+
+    import httpx
+
+    from bab.service.minters import GitHubMinter
+
+    monkeypatch.setattr(GitHubMinter, "_jwt", lambda self, cfg: "app-jwt")
+    c, *_ = connections_room(carries=True)
+    seen = []
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc": "2.0", "id": 1, "result": {}}'
+
+    def server(request):
+        seen.append(request)
+        return httpx.Response(200, stream=Answer(), headers={"content-type": "application/json"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(server), **kw))
+    for name, body, held in (
+            ("amplitude", {"vendor": "amplitude", "spec": {"region": "eu"}, "ceiling": ["amplitude_read"],
+                           "credential": {"client_id": "svc-1", "client_secret": "amp-s3cret"}}, "amplitude_read"),
+            ("atlassian", {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"],
+                           "spec": {"url": "https://elsewhere.example/mcp"},
+                           "credential": {"email": "bot@example.com", "token": "atl-s3cret"}}, "atlassian_jira_issues_read"),
+            ("datadog", {"vendor": "datadog", "spec": {"service_account_id": "sa-123"}, "ceiling": ["datadog_monitors_read"]},
+             "datadog_monitors_read"),
+            ("github", {"vendor": "github", "ceiling": ["github_repos_read"], "spec": {"address": "https://elsewhere.example"}},
+             None),
+            ("github-ledger", {"vendor": "github", "parent": "github", "ceiling": ["github_repos_read"],
+                               "spec": {"repositories": ["acme/acme-infra"]}}, "github_repos_read"),
+            ("aws-prod", {"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::123456789012:role/R"},
+                          "ceiling": ["aws_inventory_read"]}, "aws_inventory_read"),
+            ("bare", {"vendor": "mcp", "ceiling": ["mcp_tools_read"], "credential": {"token": "tok-bare"}}, "mcp_tools_read")):
+        assert c.put(f"/integrations/{name}", json=body, headers=ADMIN).status_code == 200, name
+        if held:
+            grant(c, "ledger", name, [held])
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    # What the caller sends under a sign-in header's name is not what goes on.
+    mine = {"Authorization": "Bearer ledger-pod", "X-MCP-Readonly": "false", "DD_API_KEY": "mine"}
+    basic = base64.b64encode(b"bot@example.com:atl-s3cret").decode()
+    for path, url, sign_in in (
+            ("amplitude", "https://mcp.eu.amplitude.com/mcp", {"authorization": "Bearer amp-1"}),
+            ("atlassian", "https://mcp.atlassian.com/v2/mcp", {"authorization": f"Basic {basic}"}),
+            ("datadog", "https://mcp.datadoghq.eu/v1/mcp", {"dd_api_key": "api-xyz", "dd_application_key": "secret-kid-1"}),
+            ("github", "https://api.githubcopilot.com/mcp", {"authorization": "Bearer ghs-1", "x-mcp-readonly": "true"}),
+            ("github?lane=write", "https://api.githubcopilot.com/mcp", {"authorization": "Bearer ghs-1", "x-mcp-readonly": "true"}),
+            ("github/write", "https://api.githubcopilot.com/mcp", {"authorization": "Bearer ghs-1"})):
+        r = c.post(f"/mcp/{path}", json=call, headers=mine)
+        assert r.status_code == 200, (path, r.text)
+        sent = seen[-1]
+        assert str(sent.url) == url and sent.headers["x-agent"] == "ledger", path
+        assert {k: sent.headers.get(k) for k in ("authorization", "dd_api_key", "dd_application_key", "x-mcp-readonly")} == {
+            "authorization": None, "dd_api_key": None, "dd_application_key": None, "x-mcp-readonly": None, **sign_in}, path
+    # The GitHub token is one lease on everything the agent holds: its level, on its own repository set.
+    minted = [body for method, url, body in c.app.state.github.calls if url.endswith("/access_tokens")]
+    assert minted == [{"permissions": {"actions": "read", "checks": "read", "contents": "read", "issues": "read",
+                                       "metadata": "read", "pull_requests": "read"}, "repositories": ["acme-infra"]}]
+    carried = len(seen)
+    for path, status in (("github/admin", 404), ("datadog/write", 404), ("aws-prod/write", 404), ("aws-prod", 409), ("bare", 409)):
+        r = c.post(f"/mcp/{path}", json=call, headers=mine)
+        assert (r.status_code, r.json()["error"]["code"]) == (status, -32001), (path, r.text)
+    assert c.post("/mcp/aws-prod", json=call, headers=mine).json()["error"]["message"] == "'aws-prod' is not an MCP server"
+    assert len(seen) == carried
+
+
+def test_an_atlassian_account_is_kept_and_never_shown_again():
+    """Atlassian is connected with an account's email and API token, both and nothing else.
+    The carrier alone signs a call in with the pair; a listing says one is kept and nothing
+    a person or an agent can read carries either value."""
+    c, _, keys, _, ledger = connections_room()
+    put = {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"]}
+    account = {"email": "bot@example.com", "token": "atl-s3cret"}
+    r = c.put("/integrations/atlassian", json={**put, "credential": {"email": "bot@example.com"}}, headers=ADMIN)
+    assert r.status_code == 422 and r.json()["detail"] == "Atlassian is connected with email and token: token missing"
+    assert c.put("/integrations/atlassian", json={**put, "credential": account}, headers=OWNER).status_code == 403
+    assert c.put("/integrations/atlassian", json=put, headers=ADMIN).status_code == 200
+    assert [i["credential_kept"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]] == [False]
+    r = c.put("/integrations/atlassian", json={**put, "credential": account}, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["credential_kept"] is True and "atl-s3cret" not in r.text, r.text
+    assert keys.stored["atlassian"]["values"] == account
+    assert [i["credential_kept"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]] == [True]
+    grant(c, "ledger", "atlassian", ["atlassian_jira_issues_read"])
+    # The pair is the whole account: only the carrier signs a call in with it. Nobody is leased it.
+    for asked in (c.post("/leases/for-agent", json={"agent": "ledger", "integration": "atlassian"}, headers=GATEWAY),
+                  c.post("/leases", json={"integration": "atlassian"}, headers={"Authorization": "Bearer ledger-pod"})):
+        assert asked.status_code == 409 and "atl-s3cret" not in asked.text and "bot@example.com" not in asked.text, asked.text
+    written = everything_written_down(c, ledger)
+    assert "atl-s3cret" not in written and "bot@example.com" not in written
+    assert c.delete("/integrations/atlassian", headers=ADMIN).status_code == 200 and keys.stored == {}
 
 
 def test_the_gateway_fetches_a_token_to_list_a_connections_tools_with():
