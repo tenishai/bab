@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.42] - 2026-12-21
+
 ### Added
 
 - **Google Cloud as tools: `projects`, `read`, `logs`, `metrics`.** `gcp` is the second
