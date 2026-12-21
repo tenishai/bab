@@ -20,7 +20,7 @@ from bab.catalogue import Action
 from bab.service import tools, tools_aws
 from bab.service.app import Settings, create_app
 from bab.service.identity import ConsoleAuth, StaticVerifier
-from bab.service.ledger import Base, Ledger
+from bab.service.ledger import Base, Event, Ledger
 from bab.service.minters import AwsMinter
 from bab.service.tools import Tool, Toolset
 from bab.service.tools_aws import TOOLSET
@@ -31,6 +31,7 @@ T0 = datetime.datetime(2026, 10, 27, 12, 0, tzinfo=datetime.UTC)
 ADMIN = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "kyle@example.com"}
 OWNER = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "owner@example.com"}
 LEDGER = {"Authorization": "Bearer ledger-token"}
+WATSON = {"Authorization": "Bearer watson-token"}
 PROD, DEV = "111111111111", "222222222222"
 
 
@@ -246,6 +247,8 @@ def test_a_full_pool_answers_busy_and_the_health_route_keeps_answering(monkeypat
         thread.join(10)
     assert first["answer"]["result"] == {"content": [{"type": "text", "text": '{"done": true}'}], "isError": False}
     assert r.call("wait", toolset="slow") == (False, {"done": True})
+    # The call that found no thread free is on record as that, beside the two that ran.
+    assert sorted(e["outcome"] for e in r.events("tool.called")) == ["busy", "ok", "ok"]
 
 
 def test_a_long_answer_is_cut_with_a_note():
@@ -609,6 +612,173 @@ def test_a_credential_is_in_no_answer_no_log_line_and_no_ledger_row(one, caplog)
         ("call", {"service": "ec2", "action": "DescribeInstances", "account": "aws-other"}),
         ("cloudtrail_lake_query", {"sql": "DELETE FROM x"}))]
     assert len(one.sts.assumed) == 1 and one.events("tool.refused")
+    assert len(one.events("tool.called")) == len(answers)
     everything = "\n".join([*answers, one.written_down(), caplog.text])
-    for secret in ("ASIAKEY1", "secret-key-1", "session-token-1", "identity-token"):
+    for secret in ("ASIAKEY1", "secret-key-1", "session-token-1", "identity-token", "ledger-token"):
         assert secret not in everything
+
+
+# ---- every call is on record -------------------------------------------------------
+
+CALLED = {"agent", "via", "toolset", "integration", "tool", "operation", "outcome", "ms"}
+
+
+def test_a_call_that_is_served_is_one_row_on_record_with_no_argument_and_no_answer(one):
+    """Wire shape of `tool.called`, the one event a tool call leaves: who, which tool of
+    which toolset, the integration and the operation it ran on, how it ended and how long
+    it took. Nothing of what was asked or answered is in the row."""
+    one.aws.answers["ec2:DescribeInstances"] = {"Reservations": [{"Instances": [{"InstanceId": "i-0abc"}]}]}
+    ask = {"service": "ec2", "action": "DescribeInstances", "params": {"MaxResults": 5}, "region": "us-east-2"}
+    assert one.call("call", ask)[0] is False
+    (row,) = one.c.get("/events?kind=tool.called", headers=ADMIN).json()["events"]
+    assert (row["kind"], row["actor"]) == ("tool.called", "ledger")
+    ms = row["detail"].pop("ms")
+    assert isinstance(ms, int) and ms >= 0
+    assert row["detail"] == {"agent": "ledger", "via": "tools", "toolset": "aws", "integration": "aws-prod",
+                             "tool": "call", "operation": "ec2:DescribeInstances", "outcome": "ok"}
+    with one.ledger.session() as s:
+        kept = repr([tuple(r) for r in s.execute(select(Event.__table__).where(Event.kind == "tool.called"))])
+    assert not any(word in kept for word in ("MaxResults", "us-east-2", "i-0abc", "Reservations"))
+    # A call that ran on no integration and no operation says so with nothing in their place.
+    assert one.call("whoami")[0] is False
+    assert one.events("tool.called")[0] | {"ms": 0} == {
+        "agent": "ledger", "via": "tools", "toolset": "aws", "integration": None, "tool": "whoami",
+        "operation": None, "outcome": "ok", "ms": 0}
+    assert one.events("tool.refused") == []
+
+
+def test_a_call_that_is_not_served_is_on_record_with_how_it_ended(one, monkeypatch):
+    """Every outcome the log line has is the row's: `refused` beside the `tool.refused` row
+    that keeps the sentence, `denied` for the vendor's own no, `invalid` for a call that
+    cannot be read or a tool the toolset does not have, `error` for a tool that broke."""
+    failed, said = one.call("call", {"service": "s3", "action": "GetObject", "params": {"Bucket": "b", "Key": "k"}})
+    assert failed is True
+    assert one.events("tool.refused") == [
+        {"agent": "ledger", "toolset": "aws", "tool": "call", "integration": "aws-prod", "reason": said}]
+    (refused,) = one.events("tool.called")
+    assert set(refused) == CALLED and said not in repr(refused)
+    assert (refused["tool"], refused["integration"], refused["operation"], refused["outcome"]) == (
+        "call", "aws-prod", "s3:GetObject", "refused")
+
+    one.aws.answers["rds:DescribeDBInstances"] = _denied("because no session policy allows it")
+    assert one.call("call", {"service": "rds", "action": "DescribeDBInstances"})[0] is True
+    assert one.call("call", {"service": "ec2"})[0] is True
+    assert one.rpc("tools/call", {"name": " Nope ", "arguments": {"x": "an-argument"}}).json()["error"]["code"] == -32602
+    assert one.rpc("tools/call", {"name": "whoami", "arguments": ["an-argument"]}).json()["error"]["code"] == -32602
+    monkeypatch.setattr(tools_aws, "account_row", lambda call: 1 / 0)
+    assert one.call("call", {"service": "ec2", "action": "DescribeInstances"})[0] is True
+    # A `tools/call` that names no tool is no call to a tool, and no other method is one.
+    assert one.rpc("tools/call", {"arguments": {}}).json()["error"]["code"] == -32602
+    assert one.rpc("tools/list").status_code == 200 and one.rpc("initialize").status_code == 200
+    rows = one.c.get("/events?kind=tool.called&order=asc", headers=ADMIN).json()["events"]
+    assert [(r["detail"]["tool"], r["detail"]["operation"], r["detail"]["outcome"]) for r in rows] == [
+        ("call", "s3:GetObject", "refused"), ("call", "rds:DescribeDBInstances", "denied"), ("call", None, "invalid"),
+        ("Nope", None, "invalid"), ("whoami", None, "invalid"), ("call", "ec2:DescribeInstances", "error")]
+    assert all(set(r["detail"]) == CALLED and r["actor"] == "ledger" for r in rows)
+    assert "an-argument" not in repr(rows) and len(one.events("tool.refused")) == 1
+
+
+def test_a_ledger_that_cannot_take_the_row_does_not_fail_the_call(one, caplog):
+    real = one.ledger.event
+
+    def broken(s, at, kind, actor, **detail):
+        if kind == "tool.called":
+            raise RuntimeError("the database is away")
+        return real(s, at, kind, actor, **detail)
+
+    one.ledger.event = broken
+    assert one.call("whoami")[0] is False
+    assert one.call("call", {"service": "s3", "action": "GetObject"})[0] is True
+    assert one.rpc("tools/call", {"name": "nope"}).json()["error"]["code"] == -32602
+    assert one.events("tool.called") == [] and len(one.events("tool.refused")) == 1
+    assert caplog.text.count("were not put on record: RuntimeError") == 3
+
+
+def test_the_room_reads_an_agents_calls_in_a_window_and_its_last_one(one):
+    """What a room sends to show what an agent did: `GET /events` by kind and agent, in a
+    window, newest first or oldest first, a page at a time; and `GET
+    /agents/<agent>/last-call` for the one line on the agent's page."""
+    at = lambda minutes: (T0 + datetime.timedelta(minutes=minutes)).isoformat()
+    assert one.c.get("/agents/ledger/last-call").status_code == 401
+    r = one.c.get("/agents/ledger/last-call", headers=OWNER)
+    assert (r.status_code, r.json()["detail"]) == (404, "no tool call by ledger is on record")
+    for minute, headers, tool, arguments in ((0, LEDGER, "whoami", {}), (1, WATSON, "whoami", {}),
+                                             (2, LEDGER, "call", {"service": "ec2", "action": "DescribeInstances"}),
+                                             (3, LEDGER, "call", {"service": "s3", "action": "GetObject"}),
+                                             (4, LEDGER, "operations", {"service": "ec2"})):
+        one.clock["now"] = T0 + datetime.timedelta(minutes=minute)
+        one.call(tool, arguments, headers=headers)
+
+    def calls(**params):
+        rows = one.c.get("/events", params={"kind": "tool.called", **params}, headers=OWNER).json()["events"]
+        assert all(set(r) == {"id", "at", "kind", "actor", "detail"} and r["kind"] == "tool.called" for r in rows)
+        return [(r["at"], r["detail"]["agent"], r["detail"]["tool"], r["detail"]["outcome"]) for r in rows]
+
+    mine = [(at(4)[:19], "ledger", "operations", "ok"), (at(3)[:19], "ledger", "call", "refused"),
+            (at(2)[:19], "ledger", "call", "ok"), (at(0)[:19], "ledger", "whoami", "ok")]
+    assert calls(agent="ledger") == mine
+    assert calls(agent="ledger", order="asc") == mine[::-1]
+    assert calls(agent="watson") == [(at(1)[:19], "watson", "whoami", "ok")] and calls(agent="nobody") == []
+    assert len(calls()) == 5
+    # A window takes its start and leaves out its end; a limit is the newest, or the oldest, so many.
+    assert calls(agent="ledger", since=at(2), until=at(4)) == mine[1:3]
+    assert calls(agent="ledger", limit=2) == mine[:2]
+    assert calls(agent="ledger", limit=2, order="asc") == mine[:1:-1]
+    assert one.c.get("/events?order=sideways", headers=OWNER).status_code == 422
+    # The filter on the agent still finds every other kind that names one.
+    refused = one.c.get("/events?kind=tool.refused&agent=ledger", headers=OWNER).json()["events"]
+    assert len(refused) == 1 and one.c.get("/events?kind=tool.refused&agent=watson", headers=OWNER).json()["events"] == []
+
+    assert one.c.get("/agents/ledger/last-call", headers=OWNER).json() == {
+        "agent": "ledger", "at": at(4)[:19], "via": "tools", "toolset": "aws", "integration": None,
+        "tool": "operations", "outcome": "ok"}
+    assert one.c.get("/agents/watson/last-call", headers=OWNER).json() == {
+        "agent": "watson", "at": at(1)[:19], "via": "tools", "toolset": "aws", "integration": None,
+        "tool": "whoami", "outcome": "ok"}
+    assert one.c.get("/agents/nobody/last-call", headers=OWNER).status_code == 404
+
+
+def test_calls_kept_long_enough_are_taken_off_the_record_and_nothing_else_is(one):
+    """`Settings.tool_call_days` (30): a `tool.called` row older than that is deleted when
+    a later call is put on record, at most once an hour. Every other kind of event stays."""
+    day = datetime.timedelta(days=1)
+
+    def kinds():
+        rows = one.c.get("/events?limit=1000&order=asc", headers=ADMIN).json()["events"]
+        return [(r["kind"], r["detail"].get("tool")) for r in rows if r["kind"].startswith("tool.")]
+
+    one.call("whoami")
+    one.call("call", {"service": "s3", "action": "GetObject"})
+    others = [r for r in one.c.get("/events?limit=1000", headers=ADMIN).json()["events"] if r["kind"] != "tool.called"]
+    assert kinds() == [("tool.called", "whoami"), ("tool.refused", "call"), ("tool.called", "call")]
+    # A day short of the limit nothing goes; past it, the next call that is recorded takes the old ones.
+    one.clock["now"] = T0 + 29 * day
+    one.call("operations", {"service": "ec2"})
+    assert len(kinds()) == 4
+    one.clock["now"] = T0 + 31 * day
+    one.call("whoami")
+    assert kinds() == [("tool.refused", "call"), ("tool.called", "operations"), ("tool.called", "whoami")]
+    assert [r for r in one.c.get("/events?limit=1000", headers=ADMIN).json()["events"] if r["kind"] != "tool.called"] == others
+    # Within the hour of a pass there is no other: a row that is old then waits for the next.
+    with one.ledger.session() as s:
+        one.ledger.event(s, T0, "tool.called", "ledger", agent="ledger", tool="old")
+        s.commit()
+    one.clock["now"] += datetime.timedelta(minutes=59)
+    one.call("whoami")
+    assert ("tool.called", "old") in kinds()
+    one.clock["now"] += datetime.timedelta(minutes=2)
+    one.call("whoami")
+    assert [tool for _, tool in kinds()] == ["call", "operations", "whoami", "whoami", "whoami"]
+
+
+def test_the_days_a_call_is_kept_is_a_setting(monkeypatch):
+    from bab.service import config
+
+    monkeypatch.delenv("BAB_TOOL_CALL_DAYS", raising=False)
+    assert config._days() == 30 == Settings(room="acme", admin_team="admins", security_team="security").tool_call_days
+    monkeypatch.setenv("BAB_TOOL_CALL_DAYS", " 7 ")
+    assert config._days() == 7
+    for bad in ("0", "-1", "a week", "1.5"):
+        monkeypatch.setenv("BAB_TOOL_CALL_DAYS", bad)
+        with pytest.raises(SystemExit, match="BAB_TOOL_CALL_DAYS .*: a whole number of days, 1 or more"):
+            config._days()
