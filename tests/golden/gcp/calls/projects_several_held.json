@@ -1,0 +1,15 @@
+{
+  "answer": "{\"projects\": [{\"project\": \"my-project-5678\", \"integration\": \"gcp-dev\", \"name\": \"Gcp-Dev\", \"permissions\": [\"gcp_iam_read\", \"gcp_vertex_ai_user\"], \"services\": [\"cloudresourcemanager\", \"iam\"]}, {\"project\": \"my-project-1234\", \"integration\": \"gcp-prod\", \"name\": \"Gcp-Prod\", \"permissions\": [\"gcp_compute_read\", \"gcp_logging_read\"], \"services\": [\"compute\", \"logging\"]}], \"note\": \"name one as project for the paths and examples each permission opens\"}",
+  "call": {
+    "arguments": {},
+    "tool": "projects"
+  },
+  "is_error": false,
+  "leases": [],
+  "log": [
+    "tool gcp.projects by ledger on - (-): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

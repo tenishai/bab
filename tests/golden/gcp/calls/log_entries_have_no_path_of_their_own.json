@@ -1,0 +1,26 @@
+{
+  "answer": "none of the permissions you hold on gcp-prod (gcp_logging_read) opens entries:list on logging; gcp.projects lists the paths they open",
+  "call": {
+    "arguments": {
+      "path": "entries:list",
+      "service": "logging"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (logging): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "none of the permissions you hold on gcp-prod (gcp_logging_read) opens entries:list on logging; gcp.projects lists the paths they open",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

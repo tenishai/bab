@@ -1,0 +1,81 @@
+{
+  "answer": "{\"items\": {\"zones/us-central1-a\": {\"instances\": [{\"name\": \"web-1\", \"status\": \"RUNNING\"}]}}, \"nextPageToken\": \"page-2\"}",
+  "call": {
+    "arguments": {
+      "path": "aggregated/instances",
+      "query": {
+        "alt": "json",
+        "fields": "items/*/instances(name,status),nextPageToken",
+        "filter": [
+          "a",
+          "b"
+        ],
+        "maxResults": 5,
+        "pageToken": "page-1",
+        "returnPartialSuccess": true,
+        "skipped": null
+      },
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read",
+        "gcp_logging_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute:GET aggregated/*): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [
+        [
+          "fields",
+          "items/*/instances(name,status),nextPageToken"
+        ],
+        [
+          "maxResults",
+          "5"
+        ],
+        [
+          "pageToken",
+          "page-1"
+        ],
+        [
+          "filter",
+          "a"
+        ],
+        [
+          "filter",
+          "b"
+        ],
+        [
+          "returnPartialSuccess",
+          "true"
+        ],
+        [
+          "alt",
+          "json"
+        ]
+      ],
+      "url": "https://compute.googleapis.com/compute/v1/projects/my-project-1234/aggregated/instances"
+    }
+  ],
+  "tokens_minted": 1
+}

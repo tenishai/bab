@@ -1,0 +1,27 @@
+{
+  "answer": "gcp.read: the lease on gcp-prod is for another project than the room's row names",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute): failed in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 1
+}

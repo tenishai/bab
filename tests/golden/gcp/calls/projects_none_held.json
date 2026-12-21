@@ -1,0 +1,15 @@
+{
+  "answer": "{\"projects\": [], \"note\": \"watson holds no Google Cloud project; its owner can ask for it\"}",
+  "call": {
+    "arguments": {},
+    "tool": "projects"
+  },
+  "is_error": false,
+  "leases": [],
+  "log": [
+    "tool gcp.projects by watson on - (-): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

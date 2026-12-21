@@ -1,0 +1,15 @@
+{
+  "answer": "gcp.projects: the catalogue cannot serve Google Cloud: gcp_compute_read extra.rest[0] has a key this toolset does not read: method",
+  "call": {
+    "arguments": {},
+    "tool": "projects"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.projects by ledger on - (-): failed in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

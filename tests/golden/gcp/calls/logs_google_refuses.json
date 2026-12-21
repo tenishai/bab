@@ -1,0 +1,45 @@
+{
+  "answer": "gcp.logs: Google refused the log entries on gcp-prod: the identity the room uses there lacks logging.logEntries.list. Either the roles gcp_logging_read stands for (roles/logging.viewer) are not granted to it on that project, or they do not carry that. Someone who manages the Google Cloud project can tell; tell your owner",
+  "call": {
+    "arguments": {},
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read",
+        "gcp_logging_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.logs by ledger on gcp-prod (logging:entries.list): denied in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": {
+        "filter": "timestamp >= \"2026-10-27T11:00:00Z\" AND timestamp <= \"2026-10-27T12:00:00Z\"",
+        "orderBy": "timestamp desc",
+        "pageSize": 50,
+        "resourceNames": [
+          "projects/my-project-1234"
+        ]
+      },
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "content-type": "application/json",
+        "user-agent": "bab-tools"
+      },
+      "method": "POST",
+      "query": [],
+      "url": "https://logging.googleapis.com/v2/entries:list"
+    }
+  ],
+  "tokens_minted": 1
+}

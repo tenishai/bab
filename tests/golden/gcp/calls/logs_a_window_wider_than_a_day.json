@@ -1,0 +1,18 @@
+{
+  "answer": "a window is at most a day wide: ask for 2026-10-20T00:00:00Z to 2026-10-21T00:00:00Z, then the next day in another call",
+  "call": {
+    "arguments": {
+      "from": "2026-10-20T00:00:00Z",
+      "to": "2026-10-22T00:00:00Z"
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

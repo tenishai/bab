@@ -1,0 +1,15 @@
+{
+  "answer": "{\"project\": \"my-project-1234\", \"integration\": \"gcp-prod\", \"name\": \"Gcp-Prod\", \"permissions\": [{\"permission\": \"gcp_compute_read\", \"opens\": [{\"service\": \"compute\", \"paths\": [\"aggregated/*\", \"global/*\", \"global/*/*\", \"global/images/family/*\", \"global/networks/*/getEffectiveFirewalls\", \"zones\", \"zones/*\", \"zones/*/*\", \"zones/*/*/*\", \"regions\", \"regions/*\", \"regions/*/*\", \"regions/*/*/*\", \"regions/*/routers/*/getRouterStatus\"], \"examples\": [{\"about\": \"Instances in every zone. Add a filter such as status = \\\"RUNNING\\\".\", \"path\": \"aggregated/instances\", \"query\": {\"maxResults\": 100, \"fields\": \"items/*/instances(name,zone,machineType,status,networkInterfaces(networkIP,network,accessConfigs/natIP),labels),nextPageToken\"}}, {\"about\": \"VPC networks: mode, peerings, how many subnetworks.\", \"path\": \"global/networks\", \"query\": {\"fields\": \"items(name,autoCreateSubnetworks,subnetworks,mtu,peerings/name),nextPageToken\"}}, {\"about\": \"Subnetworks in every region: ranges and private Google access.\", \"path\": \"aggregated/subnetworks\", \"query\": {\"fields\": \"items/*/subnetworks(name,region,network,ipCidrRange,secondaryIpRanges/ipCidrRange,privateIpGoogleAccess,purpose),nextPageToken\"}}, {\"about\": \"Firewall rules. Add a filter such as direction = \\\"INGRESS\\\".\", \"path\": \"global/firewalls\", \"query\": {\"fields\": \"items(name,network,direction,priority,disabled,sourceRanges,destinationRanges,targetTags,allowed,denied),nextPageToken\"}}]}]}, {\"permission\": \"gcp_logging_read\", \"opens\": [{\"service\": \"logging\", \"paths\": [\"logs\", \"sinks\", \"sinks/*\", \"exclusions\", \"exclusions/*\", \"metrics\", \"metrics/*\", \"locations/*/buckets\", \"locations/*/buckets/*\", \"locations/*/buckets/*/views\", \"locations/*/buckets/*/views/*\"], \"tools\": [\"gcp.logs\"], \"examples\": [{\"about\": \"The names of the logs the project has.\", \"path\": \"logs\", \"query\": {\"pageSize\": 200}}, {\"about\": \"Sinks: where logs are routed, and by which filter.\", \"path\": \"sinks\", \"query\": {\"fields\": \"sinks(name,destination,filter,disabled),nextPageToken\"}}, {\"about\": \"Log buckets in every location, with their retention.\", \"path\": \"locations/-/buckets\", \"query\": {\"fields\": \"buckets(name,retentionDays,locked,lifecycleState),nextPageToken\"}}]}]}], \"note\": \"pass a service and a path under it to gcp.read; * in a path is one name, ** is the rest. A permission that opens nothing here has no tool in this toolset\"}",
+  "call": {
+    "arguments": {},
+    "tool": "projects"
+  },
+  "is_error": false,
+  "leases": [],
+  "log": [
+    "tool gcp.projects by ledger on gcp-prod (-): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

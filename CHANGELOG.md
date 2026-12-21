@@ -6,6 +6,21 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **What the Google Cloud toolset does that is no vendor's is one module,
+  `bab/service/rest.py`.** For people building on bab: nothing an agent, a room or a
+  catalogue sees has changed, and `tests/test_gcp_golden.py` holds the `gcp` toolset to
+  what it did. Reading `extra.rest`, matching a path, settling a query, taking the lease,
+  sending the request and wording the answer now take a `rest.Profile`, which says what
+  differs by vendor: host suffixes, the placeholder, the auth scheme, the credential
+  fields, what is never sent, and its words. `tools_gcp.GCP` is Google Cloud's. The names
+  `tools_gcp` had (`rules`, `opened`, `Lease`, `_send`, `answered` and the rest) are
+  still there with that profile in them; `tools_gcp.At` carries `key` and `extra` where
+  it had `project` and `roles`. `Vendor` gains `rest`, the mapping under
+  `vendors.<name>.rest` in a catalogue, kept as written: nothing reads it yet and no
+  route shows it.
+
 ## [0.4.44] - 2026-12-21
 
 ### Added

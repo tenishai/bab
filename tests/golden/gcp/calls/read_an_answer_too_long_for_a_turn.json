@@ -1,0 +1,45 @@
+{
+  "answer": {
+    "characters": 79849,
+    "head": "{\"truncated\": true, \"characters\": 117638, \"nextPageToken\": \"page-2\", \"note\": \"the answer was too long and was cut; trim it with fields=, or ask for a smaller page\", \"head\": \"{\\\"items\\\": [{\\\"name\\\": \\\"instance-0000\\\", \\\"description\\\": \\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "sha256": "4bbf115f7aeb6829619505789d5775306426c57fee06c2d177217e7722eedfb3",
+    "tail": "e\\\": \\\"instance-0389\\\", \\\"description\\\": \\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\"}, {\\\"name\\\": \\\"instance-0390\\\", \\\"description\\\": \\\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}"
+  },
+  "call": {
+    "arguments": {
+      "path": "zones/us-central1-a/instances",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read",
+        "gcp_logging_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute:GET zones/*/*): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [],
+      "url": "https://compute.googleapis.com/compute/v1/projects/my-project-1234/zones/us-central1-a/instances"
+    }
+  ],
+  "tokens_minted": 1
+}

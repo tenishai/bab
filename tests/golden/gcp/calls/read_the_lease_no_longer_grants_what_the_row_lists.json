@@ -1,0 +1,35 @@
+{
+  "answer": "secretmanager is opened by Security or Full read access, and you hold none of them on gcp-prod; its owner can ask for it",
+  "call": {
+    "arguments": {
+      "path": "secrets",
+      "service": "secretmanager"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (secretmanager): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "secretmanager is opened by Security or Full read access, and you hold none of them on gcp-prod; its owner can ask for it",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 1
+}

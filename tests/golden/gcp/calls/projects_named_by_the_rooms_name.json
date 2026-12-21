@@ -1,0 +1,17 @@
+{
+  "answer": "{\"project\": \"my-project-5678\", \"integration\": \"gcp-dev\", \"name\": \"Gcp-Dev\", \"permissions\": [{\"permission\": \"gcp_iam_read\", \"opens\": [{\"service\": \"iam\", \"paths\": [\"serviceAccounts\", \"serviceAccounts/*\", \"roles\", \"roles/*\", \"locations/global/workloadIdentityPools\", \"locations/global/workloadIdentityPools/*\", \"locations/global/workloadIdentityPools/*/providers\", \"locations/global/workloadIdentityPools/*/providers/*\"], \"examples\": [{\"about\": \"Service accounts of the project. Never their keys.\", \"path\": \"serviceAccounts\", \"query\": {\"fields\": \"accounts(email,displayName,description,disabled,uniqueId),nextPageToken\"}}, {\"about\": \"Custom roles defined in the project, with the permissions each includes.\", \"path\": \"roles\", \"query\": {\"view\": \"FULL\", \"fields\": \"roles(name,title,stage,description,deleted,includedPermissions),nextPageToken\"}}]}, {\"service\": \"cloudresourcemanager\", \"fixed_calls\": [\"projects/my-project-5678:getIamPolicy\"], \"examples\": [{\"about\": \"The project's own IAM policy: each role and its members. What a folder or organization above grants is not in it.\", \"path\": \"projects/my-project-5678:getIamPolicy\", \"query\": {\"fields\": \"bindings(role,members,condition/expression)\"}}]}]}, {\"permission\": \"gcp_vertex_ai_user\", \"opens\": []}], \"note\": \"pass a service and a path under it to gcp.read; * in a path is one name, ** is the rest. A permission that opens nothing here has no tool in this toolset\"}",
+  "call": {
+    "arguments": {
+      "project": "gcp-dev"
+    },
+    "tool": "projects"
+  },
+  "is_error": false,
+  "leases": [],
+  "log": [
+    "tool gcp.projects by ledger on gcp-dev (-): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

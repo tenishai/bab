@@ -1,0 +1,29 @@
+{
+  "answer": "none of the permissions you hold on gcp-prod (gcp_monitoring_read) opens timeSeries on monitoring; gcp.projects lists the paths they open",
+  "call": {
+    "arguments": {
+      "path": "timeSeries",
+      "query": {
+        "filter": "metric.type = \"compute.googleapis.com/instance/cpu/utilization\""
+      },
+      "service": "monitoring"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (monitoring): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "none of the permissions you hold on gcp-prod (gcp_monitoring_read) opens timeSeries on monitoring; gcp.projects lists the paths they open",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

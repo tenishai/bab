@@ -1,0 +1,18 @@
+{
+  "answer": "service is the short name gcp.projects lists, e.g. compute, container, logging",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "service": "Compute Engine"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

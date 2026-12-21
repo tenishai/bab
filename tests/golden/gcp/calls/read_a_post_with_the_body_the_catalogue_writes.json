@@ -1,0 +1,57 @@
+{
+  "answer": "{\"version\": 3, \"bindings\": [{\"role\": \"roles/viewer\", \"members\": [\"user:ada@example.com\"]}]}",
+  "call": {
+    "arguments": {
+      "body": {
+        "options": {
+          "requestedPolicyVersion": 1
+        }
+      },
+      "path": "projects/my-project-1234:getIamPolicy",
+      "query": {
+        "fields": "bindings"
+      },
+      "service": "cloudresourcemanager"
+    },
+    "tool": "read"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_iam_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (cloudresourcemanager:POST projects/{project}:getIamPolicy): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": {
+        "options": {
+          "requestedPolicyVersion": 3
+        }
+      },
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "content-type": "application/json",
+        "user-agent": "bab-tools"
+      },
+      "method": "POST",
+      "query": [
+        [
+          "fields",
+          "bindings"
+        ]
+      ],
+      "url": "https://cloudresourcemanager.googleapis.com/v3/projects/my-project-1234:getIamPolicy"
+    }
+  ],
+  "tokens_minted": 1
+}

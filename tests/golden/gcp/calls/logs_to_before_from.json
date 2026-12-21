@@ -1,0 +1,18 @@
+{
+  "answer": "to must be after from, e.g. from 2026-12-01T01:18:00Z to 2026-12-01T01:30:00Z",
+  "call": {
+    "arguments": {
+      "from": "2026-10-20T02:00:00Z",
+      "to": "2026-10-20T01:00:00Z"
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

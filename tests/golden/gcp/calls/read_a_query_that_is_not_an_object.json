@@ -1,0 +1,19 @@
+{
+  "answer": "query must be an object: the call's query parameters, as the Google API names them",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "query": "fields=name",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

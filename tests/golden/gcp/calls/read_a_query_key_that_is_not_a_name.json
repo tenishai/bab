@@ -1,0 +1,21 @@
+{
+  "answer": "a query key is a parameter name as the Google API spells it, e.g. fields, pageToken, filter",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "query": {
+        "$alt": "media"
+      },
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

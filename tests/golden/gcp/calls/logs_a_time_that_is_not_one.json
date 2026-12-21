@@ -1,0 +1,17 @@
+{
+  "answer": "from must be a time in UTC such as 2026-12-01T01:18:00Z",
+  "call": {
+    "arguments": {
+      "from": "yesterday"
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

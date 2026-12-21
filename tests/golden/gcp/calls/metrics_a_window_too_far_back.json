@@ -1,0 +1,18 @@
+{
+  "answer": "a window starts at most 42 days back, which is as long as Google keeps these; the earliest from is 2026-09-15T12:00:00Z",
+  "call": {
+    "arguments": {
+      "filter": "metric.type = \"compute.googleapis.com/instance/cpu/utilization\"",
+      "from": "2026-09-01T00:00:00Z"
+    },
+    "tool": "metrics"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.metrics by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

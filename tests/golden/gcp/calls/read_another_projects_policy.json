@@ -1,0 +1,26 @@
+{
+  "answer": "none of the permissions you hold on gcp-prod (gcp_iam_read) opens projects/my-project-9999:getIamPolicy on cloudresourcemanager; gcp.projects lists the paths they open",
+  "call": {
+    "arguments": {
+      "path": "projects/my-project-9999:getIamPolicy",
+      "service": "cloudresourcemanager"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (cloudresourcemanager): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "none of the permissions you hold on gcp-prod (gcp_iam_read) opens projects/my-project-9999:getIamPolicy on cloudresourcemanager; gcp.projects lists the paths they open",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

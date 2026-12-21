@@ -1,0 +1,27 @@
+{
+  "answer": "ledger holds nothing on Google Cloud project my-project-9999; its owner can ask for it. It holds: gcp-prod (my-project-1234)",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "project": "my-project-9999",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (compute): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": null,
+      "reason": "ledger holds nothing on Google Cloud project my-project-9999; its owner can ask for it. It holds: gcp-prod (my-project-1234)",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

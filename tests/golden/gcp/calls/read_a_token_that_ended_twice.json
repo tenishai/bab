@@ -1,0 +1,60 @@
+{
+  "answer": "gcp.read: the hour's lease on gcp-prod ended mid-call; try again",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read",
+        "gcp_logging_read"
+      ]
+    ],
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read",
+        "gcp_logging_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute:GET zones): failed in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [],
+      "url": "https://compute.googleapis.com/compute/v1/projects/my-project-1234/zones"
+    },
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-2",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [],
+      "url": "https://compute.googleapis.com/compute/v1/projects/my-project-1234/zones"
+    }
+  ],
+  "tokens_minted": 2
+}
