@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.40] - 2026-12-21
+
 ### Added
 
 - **The service signs what an agent writes.** A vendor shows one author for everything
