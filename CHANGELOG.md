@@ -6,6 +6,37 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The service signs what an agent writes.** A vendor shows one author for everything
+  written with a room's credential, so a connection can say which fields of which tools
+  carry words a person reads. `spec.sign` is
+  `{tool: {field: {"before": text, "once": bool} | {"value": text}}}`. On
+  `/mcp/{integration}` a `tools/call` for a tool `sign` names goes on with each named field
+  of `params.arguments` as its rule says. `before` opens the field with its text, `{agent}`
+  replaced by the agent's name, followed by the field's own text with the space around it
+  trimmed. With `once`, a field that already starts with that text is left as it is. A field
+  that is absent, null or blank becomes the text alone. `value` sets the field, whatever
+  was sent. `{agent}` is the only placeholder. A field that is present and not text refuses
+  the call: HTTP 200 with a JSON-RPC error (code -32001) under the request's id and a
+  sentence naming the tool and the field, and the server is sent nothing. A batch is signed
+  call by call and goes on whole or not at all. Signing follows the tool rules, so a call
+  they do not open is never signed. Every other method goes on as it came, and so does a
+  GET or a DELETE. A signed body goes on as JSON with its own length. A connection with
+  `sign` and no `tool_rules` signs and opens every tool as before. `sign` is checked when
+  it is saved, in its shape and with `before` and `value` at most 4000 characters, or 422.
+  It works for any vendor.
+- **The room can replace a connection's rules by themselves.**
+  `PUT /integrations/{id}/rules` takes `{"tool_rules": {...} | null, "sign": {...} | null}`
+  with the console token, from any actor, the room itself included. The connection's
+  `tool_rules` and `sign` become exactly the two given; one that is null or left out is
+  removed. Both are checked as `PUT /integrations/{id}` checks them. Every other part of
+  the connection stays as it is: the rest of its spec, its ceiling, its parent, its kept
+  credential and the leases in hand. One `integration.rules` event records who called and
+  the names of the tools the rules mention. A connection that is not there is 404.
+- **`GET /integrations` lists each connection's `tool_rules` and `sign`**, as they were
+  saved, or null.
+
 ## [0.4.39] - 2026-12-20
 
 ### Added
