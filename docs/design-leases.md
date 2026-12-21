@@ -378,7 +378,7 @@ agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. `aws` is the one there is |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. There are two: `aws` and `gcp` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 
@@ -393,6 +393,16 @@ The `aws` toolset has four tools: `whoami`, `call` (one AWS API action on an
 account the agent holds), `operations` (a service's actions and their
 parameters, from the SDK) and `cloudtrail_lake_query`. It needs botocore, the
 `[aws]` extra.
+
+The `gcp` toolset has four tools: `projects` (what the agent holds, and what
+each permission opens), `read` (one GET, one page, on a service and path a
+permission the agent holds opens), `logs` and `metrics` (Cloud Logging entries
+and Cloud Monitoring series, inside a window the tool sets). A Google Cloud
+lease is a token for the identity behind the connection, the same whichever
+permissions an agent holds. So the catalogue says what each permission opens
+(`extra.rest`: the service, its address, the paths), and the toolset sends a
+call only when a permission the lease grants opens it. A catalogue whose
+`extra.rest` cannot be used stops the start with one line.
 
 ## Ledger and audit
 

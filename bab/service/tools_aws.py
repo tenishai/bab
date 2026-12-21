@@ -87,8 +87,8 @@ class Expired(Failed):
     """AWS no longer takes the lease's session."""
 
 
-def ready() -> None:
-    """Whether this toolset can run here: it calls AWS with botocore."""
+def ready(cat=None) -> None:
+    """Whether this toolset can run here: it calls AWS with botocore. The catalogue is not asked."""
     try:
         import botocore.session  # noqa: F401
     except ImportError as exc:

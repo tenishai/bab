@@ -257,7 +257,7 @@ def test_a_long_answer_is_cut_with_a_note():
 def test_bab_tools_names_the_toolsets_that_are_on(monkeypatch):
     assert tools.named("") == () and tools.named(" aws, AWS ,") == ("aws",)
     assert tools.load(("aws",)) == (TOOLSET,)
-    with pytest.raises(tools.ToolsetError, match="BAB_TOOLS names 'jira'; the toolsets bab has are: aws"):
+    with pytest.raises(tools.ToolsetError, match="BAB_TOOLS names 'jira'; the toolsets bab has are: aws, gcp"):
         tools.load(("jira",))
     monkeypatch.setitem(__import__("sys").modules, "botocore.session", None)
     with pytest.raises(tools.ToolsetError, match=r"botocore is not installed: install bab with the \[aws\] extra"):

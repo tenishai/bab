@@ -55,13 +55,14 @@ def proxy_verifier():
     return verifier
 
 
-def own_toolsets():
+def own_toolsets(cat=None):
     """bab's own tools that are on: `BAB_TOOLS`, comma separated, none by default. A name
-    bab does not have, or a toolset that lacks what it needs here, stops the start with one line."""
+    bab does not have, or a toolset that lacks what it needs here (a package, or what the
+    catalogue has to say for it), stops the start with one line."""
     from bab.service import tools
 
     try:
-        return tools.load(tools.named(os.environ.get("BAB_TOOLS", "")))
+        return tools.load(tools.named(os.environ.get("BAB_TOOLS", "")), cat)
     except tools.ToolsetError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -96,4 +97,4 @@ def build_app():
                         reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"),
                         reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"), tools_workers=_workers())
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
-                      default_minters(), settings, proxy_verifier=proxy_verifier(), toolsets=own_toolsets())
+                      default_minters(), settings, proxy_verifier=proxy_verifier(), toolsets=own_toolsets(cat))

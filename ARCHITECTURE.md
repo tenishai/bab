@@ -1,6 +1,6 @@
 ---
 card: repo-card:bab
-updated: 2026-12-20
+updated: 2026-12-21
 anchor: bab/cli.py sha=69e96d24471fbe14779678ea767d68f39af71f28
 ---
 <!-- pyproject.toml and the workflow files are deliberately not anchored: Dependabot moves their
@@ -17,7 +17,7 @@ ENTRY:
 
 SEAMS → card:
 - door  bab/door.py + bab/model.py + bab/grants.py  (decision contract, fail-closed; relation names the generator emits; the grant_window condition; the one grant writer and the sweep)  → docs/arch/door.md
-- tools  bab/service/tools.py + bab/service/tools_aws.py  (bab's own tools: a toolset declared once, served as an MCP server at `POST /tools/{toolset}` and listed at `GET /tools/cards`; the lease a tool takes in process, `via: tools`; the tools' own thread pool; the `aws` toolset)  → docs/arch/tools.md
+- tools  bab/service/tools.py + bab/service/tools_aws.py + bab/service/tools_gcp.py  (bab's own tools: a toolset declared once, served as an MCP server at `POST /tools/{toolset}` and listed at `GET /tools/cards`; the lease a tool takes in process, `via: tools`; the tools' own thread pool; the `aws` toolset; the `gcp` toolset and the catalogue's `extra.rest`, which says what each Google Cloud permission opens)  → docs/arch/tools.md
 - (uncarded) bab/catalogue.py: resources (root first) + actions (tier read|mutate|destroy, global, display `group`, display `label` ("" = show the name), `room_default` (read tier only, a boolean: the service lets the room allow it itself on an agent's repository set)) + `tiers` (lease_seconds, validity_days per tier; defaults TIER_DEFAULTS read 3600/standing, mutate 3600/30d, destroy 1800/7d); validates names against RESERVED and generated suffixes
 - (uncarded) bab/store.py: `Store` Protocol (check(..., context), list_users, list_objects, write, delete, read_all) + OpenFgaStore; `Tuple.expires_at` rides as the `grant_window` condition's context; everything above talks to Store
 - (uncarded) bab/ceiling.py: write-time check `permitted(store, team, Grant)`; `violations()` for a ceiling shrink; `team_of()`. Caller: bab/grants.py `grant`

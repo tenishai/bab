@@ -6,6 +6,59 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Google Cloud as tools: `projects`, `read`, `logs`, `metrics`.** `gcp` is the second
+  toolset `BAB_TOOLS` can name (`BAB_TOOLS=aws,gcp`), served at `POST /tools/gcp`. A lease
+  on a Google Cloud project is a token for the identity behind the connection, the same
+  whichever permissions an agent holds. So the toolset does the narrowing, and the
+  catalogue says how: each Google Cloud read permission lists what it opens under
+  `extra.rest`, one entry for each API. An entry has `service` (the short name an agent
+  passes), `base` (https on a `googleapis.com` host, where `{project}` is the project of
+  the call), `allow` and `deny` (path globs: `*` is one path segment with no colon in it,
+  `**` is anything, `{project}` the project), `redact` (keys whose values are left out of
+  an answer, matched by the end of the dotted key path in any case), `query` (query
+  parameters the tool sets itself and a call cannot change), `post` (a read Google spells
+  as a POST, with the one body it is sent with; `:getIamPolicy` is the only such call),
+  `tools` (`logs`, `metrics`) and `examples` (a path, the `fields` that trim its answer,
+  any other `query`). `catalogues/room.yaml` now carries this for every `gcp_*` read
+  permission. `gcp_vertex_ai_user` is model access and opens nothing here. Every entry
+  has to hold its calls to the project it is for: `{project}` in `base`, in every path, or
+  in a `query` value.
+  `projects` reads the ledger and the catalogue, with no lease and no Google call: the
+  permissions an agent holds on a project and, for each, the services, paths and example
+  calls it opens. `read` takes `project`, `service`, `path` and an optional `query`
+  object, and sends one GET for one page. The agent trims the answer with `fields=` and
+  pages with `pageToken`. `project` is the project id or the integration's id, and may be
+  left out by an agent that holds one project. A call is settled in this order, each
+  refusal one sentence: the project is one the agent holds; a permission it holds there
+  opens the service and the path; the path is plain characters (no `..`, no `//`, no `%`)
+  under the service's `base`; and the call is not one that is never sent. Never sent,
+  whatever the catalogue says: a path with `:access`, `:decrypt`, `:pull`, `:export`,
+  `:signBlob`, `:signJwt`, `:generateAccessToken` or `:generateIdToken`, or ending
+  `/authString`; `alt` other than `json`; the query keys `userProject`, `key`,
+  `access_token`, `oauth_token`, `callback`, `upload_protocol` and `uploadType`. Then the
+  lease is taken, and the same question is asked of the permissions the lease granted
+  before each request. A refusal writes a `tool.refused` event, as for AWS.
+  A request follows no redirect and reads no proxy setting from the environment. An
+  answer is read up to 1 MiB in 30 seconds and only as `application/json`. One that is
+  too long for a turn is cut by the tool, with its `nextPageToken` kept. A 401 from
+  Google drops the lease and asks once more. A 403 is one answer that says what Google
+  said is missing: an API that is not enabled, or an IAM permission the identity behind
+  the connection lacks. The token is sent in the Authorization header and is in no
+  answer, log line or event, and the line httpx writes for a request is not written for
+  these.
+  `logs` reads Cloud Logging entries and `metrics` Cloud Monitoring time series, each
+  inside a window the tool sets: the last 60 minutes unless asked, a day wide at most,
+  and no further back than 30 days for entries and 42 for series. `logs` returns up to
+  100 entries a call (50 unless asked) and puts the window around the caller's filter.
+  `metrics` returns up to 50 series (20 unless asked) of 120 points, aligned to a step.
+  Neither has a path of its own under `read`.
+  `tools.load(names, cat)` now hands each toolset the catalogue (`ready(cat)`). With `gcp`
+  in `BAB_TOOLS`, an `extra.rest` entry that cannot be used stops the start with one line
+  that names the permission and the entry, and so does a catalogue with no `extra.rest`
+  at all.
+
 ## [0.4.41] - 2026-12-21
 
 ### Added
