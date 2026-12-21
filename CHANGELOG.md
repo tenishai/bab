@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.45] - 2026-12-21
+
 ### Added
 
 - **Every tool call is on record.** bab writes one `tool.called` event for each tool call
