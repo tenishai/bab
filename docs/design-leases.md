@@ -84,6 +84,47 @@ console). The generator is unchanged in spirit: per permission `p` it emits
 Hundreds of permissions make a long model; OpenFGA is fine with that, and
 the console never shows the model.
 
+### Levels: one permission that stands for several
+
+A person choosing access for an agent should not have to tick one read per
+service. A **level** is a read permission whose `covers` names other read
+permissions of the same vendor; `level` says which kind it is:
+
+```yaml
+  - {name: aws_all_read, tier: read, vendor: aws, group: Access level, level: all,
+     label: "Full read access", covers: [aws_ec2_read, aws_s3_read, ...]}
+  - {name: aws_area_compute_read, tier: read, vendor: aws, group: Access level, level: area,
+     label: "Compute", covers: [aws_ec2_read, aws_autoscaling_read, ...]}
+  - {name: aws_ec2_read, tier: read, vendor: aws, hidden: true, label: "EC2", group: Compute, ...}
+```
+
+- `level: all` is every read the vendor has (one a vendor); `level: area` is
+  a part of them. A level covers reads only, never a level, never another
+  vendor's permission; the loader refuses anything else in one line.
+- **Holding a level is holding everything it covers**, wherever a held
+  permission is asked about: a connection's `tool_rules`, bab's own tools,
+  the door, a lease that names a permission, and what a minter makes a
+  credential from. `Catalogue.expanded(names)` is the one place that is read.
+- What is stored keeps the level's own name: the grant, the request, the
+  lease, the ledger's events and the model. The model gives a level the five
+  relations any permission gets and says nothing of what it covers.
+- `hidden: true` marks a permission kept for the grants that name it and no
+  longer offered. `GET /catalogue/{vendor}` gives `covers`, `level` and
+  `hidden` on every permission, so a console offers the levels and leaves
+  the hidden rows out; one that does not read them shows every row as before.
+- When a level is approved, the grants the agent holds on that connection for
+  what it covers are ended in the same step (`grant.superseded`), so an agent
+  holds one thing. A covered permission asked for while its level is held is
+  answered as already held. Nothing is converted on its own: an agent keeps
+  the permissions it holds by name until someone asks for a level.
+- A ceiling that carries the read tier gains the levels when the service
+  starts, as it gains any read a release adds.
+
+In `catalogues/room.yaml`: AWS and Google Cloud have Full read access and
+seven areas (Compute, Networking, Data platforms, Security, Observability,
+Cost, Account); Atlassian has Full read access, Jira and Confluence; Datadog
+and Azure have Full read access. Vertex AI model use is covered by no level.
+
 ### Objects
 
 `room:<name>` is the root; its `owner` is the admin team. `integration:<id>`
@@ -168,7 +209,7 @@ principal the vendor trusts.
 
 | family | how bab mints | scoped to the granted set by | max life |
 |---|---|---|---|
-| AWS | `AssumeRoleWithWebIdentity` into the account's `KoboAccess-Role`, trust = bab's own cloud identity, `RoleSessionName=bab-<agent>` (that API takes no SourceIdentity) | a session policy built from the granted permissions | 1 h (role max) |
+| AWS | `AssumeRoleWithWebIdentity` into the account's `KoboAccess-Role`, trust = bab's own cloud identity, `RoleSessionName=bab-<agent>` (that API takes no SourceIdentity) | a session policy built from the granted permissions. With a level held, AWS's own `ReadOnlyAccess` is named on the call (`PolicyArns`) beside a short inline policy: the Deny on reading data always, a Deny of every service outside the areas when the levels held are areas alone, and an Allow only for a write or a read still held by its own name. The inline policy then does not grow with what a level covers; one longer than STS takes (2,048 characters) is refused before STS is asked, in a sentence | 1 h (role max) |
 | Google Cloud (built, 0.4.15) | an access token for bab's own service account from the metadata server (the admin grants it the role pack on the project, folder or organization: no federation step), or `generateAccessToken` on the connection's `service_account` when one is named. With `BAB_GCP_AGENT_ACCOUNT` set, that request goes through the agent's own service account (`delegates`), so Cloud Audit Logs name the agent on every call; see below | bab's check only; the token carries the identity's roles (no session policy on this cloud), and the lease note says so | 1 h, or the metadata token's own expiry when shorter |
 | Azure | workload identity federation client assertion | bab's check only | about 1 h |
 | GitHub | App installation token | `permissions` and `repositories` narrowing on the token request | 1 h |
@@ -446,7 +487,7 @@ not proxy calls and does not try to see them.
 | GET | `/requests?status=pending` | console (reviewer) | the review queue |
 | POST | `/requests/decide` | console (reviewer) | bulk approve or deny, with a reason |
 | GET | `/agents/{agent}/grants` | console | what the agent holds, with expiries |
-| DELETE | `/grants/{id}` | console (admin) | revoke now; optionally invalidate open AWS sessions |
+| DELETE | `/grants/{id}` | console (reviewer, or the room as itself) | revoke now; optionally invalidate open AWS sessions. The room may end a grant for an agent's owner, who needs no review to give access back; `?on_behalf_of=<address>` names that person in the `grant.revoked` event |
 | GET | `/catalogue/{integration}` | console | the permission tree for the picker |
 | POST | `/check` | anyone with a token | increment one's verdict, kept |
 | POST | `/sweep` | cron | delete expired tuples and vendor-side keys |

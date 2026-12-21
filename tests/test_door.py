@@ -57,3 +57,22 @@ def test_an_expired_grant_is_a_deny_and_a_live_one_an_allow(cat):
     after = datetime(2026, 10, 27, 15, 0, tzinfo=UTC)
     assert door.decide("atlas", "pod_delete", "namespace:p/x", now=before).verdict is Verdict.ALLOW
     assert door.decide("atlas", "pod_delete", "namespace:p/x", now=after).verdict is Verdict.DENY
+
+
+def test_a_level_allows_what_it_covers():
+    """An agent that holds a level is allowed each read the level covers, and nothing else."""
+    from bab.catalogue import Catalogue
+
+    cat = Catalogue.from_dict({"resources": ["room", "integration"], "actions": [
+        {"name": "aws_ec2_read", "tier": "read", "vendor": "aws"},
+        {"name": "aws_s3_read", "tier": "read", "vendor": "aws"},
+        {"name": "aws_ec2_stop", "tier": "destroy", "vendor": "aws"},
+        {"name": "aws_area_compute_read", "tier": "read", "vendor": "aws", "level": "area", "covers": ["aws_ec2_read"]}]})
+    door = Door(FakeStore({Tuple("agent:atlas", "aws_area_compute_read", "integration:aws-prod")}), cat)
+    d = door.decide("atlas", "aws_ec2_read", "integration:aws-prod")
+    assert d.verdict is Verdict.ALLOW and not d.degraded
+    assert d.reason == "agent:atlas holds aws_area_compute_read on integration:aws-prod, which covers aws_ec2_read"
+    assert door.decide("atlas", "aws_area_compute_read", "integration:aws-prod").verdict is Verdict.ALLOW
+    for action, where in (("aws_s3_read", "integration:aws-prod"), ("aws_ec2_stop", "integration:aws-prod"),
+                          ("aws_ec2_read", "integration:aws-dev")):
+        assert door.decide("atlas", action, where).verdict is Verdict.DENY, (action, where)

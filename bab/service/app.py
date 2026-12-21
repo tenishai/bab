@@ -898,13 +898,108 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 "decided_at": r.decided_at.isoformat() if r.decided_at else None,
                 "decided_by": r.decided_by, "reason": r.reason, "outcome": r.outcome, "proposal": r.proposal}
 
-    def write_grants(s, req: Request, actor: str, now: datetime, expires: datetime | None | str) -> dict:
-        """Approve one request: ceiling-checked grant per permission; a refusal is recorded, not fatal."""
+    def minted_from(names) -> list:
+        """What a credential for these permissions is made from: each one's catalogue entry
+        and the entry of every permission a level among them covers (`Catalogue.expanded`).
+        A minter reads `extra` one permission at a time, so this is what it is handed; the
+        ledger and an answer keep the names as they were granted."""
+        return [a for a in map(cat.action, cat.expanded(names)) if a is not None]
+
+    def held_through(s, agent: str, integration: str, now: datetime) -> dict[str, GrantRow]:
+        """The permissions `agent` holds on `integration` through a level, each with the
+        level's grant: every permission covered by a level it holds there outright, a
+        grant that is active, not gated and not past its end."""
+        cutoff = rfc3339(now)
+        through: dict[str, GrantRow] = {}
+        for g in ledger.active_grants(s, agent, integration):
+            act = cat.action(g.permission)
+            if act is None or not act.level or g.gated or (g.expires_at and g.expires_at <= cutoff):
+                continue
+            for name in act.covers:
+                # The level that lasts longest speaks for a permission two of them cover.
+                if name not in through or outlasts(g.expires_at, through[name].expires_at):
+                    through[name] = g
+        return through
+
+    def outlasts(ends: str | None, other: str | None) -> bool:
+        """Whether a grant that ends at `ends` lasts at least as long as one that ends at
+        `other`; None is a grant that does not end."""
+        return ends is None or (other is not None and ends >= other)
+
+    def already_held(s, agent: str, integration: str, names, now: datetime) -> dict[str, str]:
+        """Of `names`, the ones `agent` already holds on `integration` through a level, each
+        with that level's name. A level that would end before a grant of the permission
+        itself would is not counted: asking for the permission is then asking for more."""
+        through = held_through(s, agent, integration, now)
+        wider = {g.permission: g for g in through.values()}  # the levels held outright, each once
+        held: dict[str, str] = {}
+        for name in names:
+            g = through.get(name)
+            asked = cat.action(name)
+            if g is None and asked is not None and asked.level:
+                # A level is held through another when that one covers all of it: an area
+                # through the level that covers every read.
+                g = next((w for w in wider.values() if w.permission != name
+                          and set(asked.covers) <= set(cat.action(w.permission).covers)), None)
+            if g is None:
+                continue
+            would = grants.expiry_for(cat, name, now)
+            if outlasts(g.expires_at, rfc3339(would) if would else None):
+                held[name] = g.permission
+        return held
+
+    def held_sentence(name: str, level: str) -> str:
+        act = cat.action(level)
+        return f"already held: {(act.label if act else '') or level} covers {name}"
+
+    def supersede(s, req: Request, levels: list[str], actor: str, now: datetime) -> dict[str, list[str]]:
+        """A level was just granted: what it covers is no longer held beside it. Each
+        active grant `req.agent` holds on `req.integration` for a permission one of
+        `levels` covers, or for a narrower level it covers all of (an area, once the
+        level that covers every read is granted), is ended here, the way a revoke ends
+        it, and the ledger says so once a level (`grant.superseded`: the level and the
+        permissions ended). A grant that would outlast the level's own is left: ending
+        it would take access away when the level runs out. Returns the permissions
+        ended, by level."""
+        ended: dict[str, list[str]] = {}
+        cutoff = rfc3339(now)
+        active = ledger.active_grants(s, req.agent, req.integration)
+        for level in levels:
+            mine = next((g for g in reversed(active) if g.permission == level and g.request_id == req.id), None)
+            covers = set(cat.action(level).covers)
+            covers |= {a.name for a in cat.actions if a.level and a.name != level and set(a.covers) <= covers}
+            # A grant already past its end holds nothing and its tuple may be swept: it is left as it is.
+            gone = [g for g in active if g.permission in covers and g.revoked_at is None
+                    and not (g.expires_at and g.expires_at <= cutoff)
+                    and (mine is None or outlasts(mine.expires_at, g.expires_at))]
+            if not gone:
+                continue
+            tuples = {Tuple(f"agent:{g.agent}", f"{g.permission}_gated" if g.gated else g.permission,
+                            obj(g.integration), g.expires_at) for g in gone}
+            try:
+                store.delete(sorted(tuples, key=str))
+            except StoreError as exc:
+                # The level is granted either way. What it covers stays held beside it, which
+                # opens nothing more, and the next approval of a level tries again.
+                log.warning("grants covered by %s for %s on %s were not ended: %s", level, req.agent, req.integration, exc)
+                continue
+            for g in gone:
+                g.revoked_at, g.revoked_by = now, actor
+            ended[level] = sorted({g.permission for g in gone})
+            ledger.event(s, now, "grant.superseded", actor, agent=req.agent, integration=req.integration,
+                         level=level, permissions=ended[level], grants=sorted(g.id for g in gone), request=req.id)
+        return ended
+
+    def write_grants(s, req: Request, actor: str, now: datetime, expires: datetime | None | str,
+                     names: list[str] | None = None) -> dict:
+        """Approve one request: ceiling-checked grant per permission; a refusal is recorded, not fatal.
+        `names` is the part of the request to write, when it is written in parts."""
+        names = req.permissions if names is None else names
         team = ceiling.team_of(store, req.agent)
         outcome: dict[str, str] = {}
         if team is None:
-            return {p: "refused: the agent has no team (topology sync)" for p in req.permissions}
-        for p in req.permissions:
+            return {p: "refused: the agent has no team (topology sync)" for p in names}
+        for p in names:
             try:
                 t = grants.grant(store, cat, team, ceiling.Grant(req.agent, p, obj(req.integration)), now, expires)
             except grants.CeilingError as exc:
@@ -976,7 +1071,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     if s.get(Integration, integration) is not None:
                         names = [g.permission for g in ledger.active_grants(s, agent, integration)
                                  if not g.gated and not (g.expires_at and g.expires_at <= cutoff)]
-                        holds = [a for a in map(cat.action, names) if a]
+                        holds = minted_from(names)
                     try:
                         m.settle(agent, integration, holds)
                     except Exception as exc:  # noqa: BLE001 - one key's trouble is not the next key's
@@ -1024,9 +1119,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def catalogue(vendor: str, _: Console):
         groups: dict[str, list] = {}
         for a in cat.for_vendor(vendor):
+            # `covers`, `level` and `hidden` say which permissions are levels, what each one
+            # includes, and which are kept only for the grants that name them. A console that
+            # does not read them shows every row as it always has.
             groups.setdefault(a.group or "General", []).append(
                 {"name": a.name, "tier": a.tier, "label": a.label or None, "description": a.description,
-                 "room_default": a.room_default})
+                 "room_default": a.room_default, "covers": list(a.covers), "level": a.level or None,
+                 "hidden": a.hidden})
         if not groups:
             raise HTTPException(404, f"the catalogue has no permissions for {vendor!r}")
         v = cat.vendor(vendor)
@@ -1603,6 +1702,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
 
     @app.post("/requests", status_code=201)
     def post_request(body: RequestBody, caller: Console):
+        """Ask for permissions on an integration: 201 and the request. A permission the agent
+        already holds there through a level is left out, and named under `already_held`
+        with the level that holds it. When that is every permission asked for, no request
+        is made: the answer is 200, shaped as a request with no id and status `held`."""
         now = settings.now()
         with ledger.session() as s:
             # Locked, as a pick is: the set cannot become every repository between this read and the commit.
@@ -1613,13 +1716,28 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             over = beyond_read(a.name for a in acts) if every_repository(integ.spec) else []
             if over:
                 raise HTTPException(409, f"{EVERY} is for Read alone: {', '.join(over)} needs a picked set of repositories")
+            # A permission the agent already holds there through a level is not asked for again.
+            held = already_held(s, body.agent, body.integration, [a.name for a in acts], now)
+            acts = [a for a in acts if a.name not in held]
+            if not acts:
+                # Nothing is left to decide, so no request is made: the answer has a request's
+                # keys, no id, and says which level holds each permission.
+                ledger.event(s, now, "request.already_held", caller.actor, agent=body.agent,
+                             integration=body.integration, permissions=held)
+                s.commit()
+                return JSONResponse(status_code=200, content={
+                    "id": None, "agent": body.agent, "integration": body.integration, "permissions": [], "tiers": {},
+                    "kind": "standing", "status": "held", "requested_by": caller.actor, "note": body.note,
+                    "created_at": now.isoformat(), "decided_at": None, "decided_by": None, "reason": None,
+                    "outcome": {p: held_sentence(p, level) for p, level in held.items()}, "proposal": None,
+                    "already_held": held})
             req = Request(agent=body.agent, integration=body.integration, permissions=[a.name for a in acts],
                           requested_by=caller.actor, note=body.note, created_at=now)
             s.add(req)
             ledger.event(s, now, "request.created", caller.actor, agent=body.agent, integration=body.integration,
-                         permissions=len(acts))
+                         permissions=len(acts), **({"already_held": held} if held else {}))
             s.commit()
-            return request_summary(req)
+            return {**request_summary(req), **({"already_held": held} if held else {})}
 
     @app.get("/requests")
     def list_requests(_: Console, status: str = Query(default="pending"), agent: str | None = None):
@@ -1635,6 +1753,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         room, deciding the default it asked for itself (`room_default_or_403`). It holds neither
         flag below, so nothing a reviewer's team opens (the destroy tier, a pick of
         repositories) is open to it even if the gate were wrong.
+
+        A level in a request is granted first. The grants the agent holds on that connection
+        for what the level covers are ended in the same step (`supersede`, one
+        `grant.superseded` event a level, listed under `superseded` in the result), and a
+        permission in the request that a level the agent now holds covers is not granted
+        beside it: its outcome says which level holds it.
 
         Where a room sets `reviewer_not_requester`, a reviewer's approval of a request they
         raised themselves is skipped with a sentence and the request stays pending."""
@@ -1688,12 +1812,35 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     req.outcome = {**(req.outcome or {}), **{p: "refused: the destroy tier needs the security team" for p in destroy}}
                     req.permissions = [p for p in req.permissions if p not in destroy]
                 expires = (now + timedelta(hours=LEASE_REQUEST_HOURS)) if req.kind == "lease" else "tier"
-                outcome = write_grants(s, req, caller.actor, now, expires)
+                # Levels first: what one of them covers is then held through it, so it is not
+                # granted beside it, whether it was held before or is asked for in this request.
+                levels = [p for p in req.permissions if getattr(cat.action(p), "level", "")]
+                lasting = req.kind != "lease"  # an hour's grant holds nothing in another's place
+                outcome: dict[str, str] = {}
+                held: dict[str, str] = {}
+                up: list[str] = []
+                # The level that covers every read goes first, so an area asked for beside it
+                # is held through it and not granted beside it.
+                for p in sorted(levels, key=lambda p: cat.action(p).level != "all"):
+                    held |= already_held(s, req.agent, req.integration, [p], now) if lasting else {}
+                    if p not in held:
+                        outcome |= write_grants(s, req, caller.actor, now, expires, [p])
+                        up += [p] if outcome.get(p) == "granted" else []
+                superseded = supersede(s, req, up, caller.actor, now) if up else {}
+                rest = [p for p in req.permissions if p not in levels]
+                held |= already_held(s, req.agent, req.integration, rest, now) if lasting else {}
+                outcome |= {p: held_sentence(p, level) for p, level in held.items()}
+                rest = [p for p in rest if p not in held]
+                if rest:
+                    outcome |= write_grants(s, req, caller.actor, now, expires, rest)
+                # In the order they were asked for.
+                outcome = {p: outcome[p] for p in req.permissions if p in outcome}
                 req.outcome = {**(req.outcome or {}), **outcome}
                 granted = [p for p, o in req.outcome.items() if o == "granted"]
-                req.status = "approved" if granted else "refused"
+                req.status = "approved" if granted or held else "refused"
                 req.decided_at, req.decided_by, req.reason = now, caller.actor, body.reason
-                result = {"id": rid, "status": req.status, "outcome": req.outcome}
+                result = {"id": rid, "status": req.status, "outcome": req.outcome,
+                          **({"superseded": superseded} if superseded else {})}
                 if granted and (req.agent, req.integration) not in changed:
                     # The agent now holds more here than the credential in its hand carries:
                     # that one is ended, so the next call gets one with the new access instead
@@ -1732,8 +1879,18 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             return {"agent": agent, "talks_to": list(names)}
 
     @app.delete("/grants/{grant_id}")
-    def revoke(grant_id: int, caller: Console):
-        reviewer(caller)
+    def revoke(grant_id: int, caller: Console, on_behalf_of: str | None = Query(default=None, max_length=320)):
+        """End one grant. A reviewer may, and so may the room acting as itself
+        (`Settings.room_actor`, the actor it sends on the calls nobody on a team clicked):
+        an agent's owner giving a permission back needs no review, since it only takes
+        access away, and the room has settled who the owner is before it asks. Any other
+        caller is refused as before. `on_behalf_of` is the person the room is asking for;
+        it is written to the `grant.revoked` event beside `by_room`, and decides nothing.
+        The credential the agent holds there is ended either way."""
+        by_room = caller.actor == settings.room_actor
+        if not by_room:
+            reviewer(caller)
+        asked_for = (on_behalf_of or "").strip() or None
         now = settings.now()
         with ledger.session() as s:
             g = s.get(GrantRow, grant_id)
@@ -1749,7 +1906,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # the next call mints afresh, narrower, or gets nothing.
             ended = end_live(s, g.agent, g.integration, now)
             ledger.event(s, now, "grant.revoked", caller.actor, grant=grant_id, agent=g.agent,
-                         permission=g.permission, leases_ended=ended)
+                         permission=g.permission, leases_ended=ended, **({"by_room": True} if by_room else {}),
+                         **({"on_behalf_of": asked_for} if asked_for else {}))
             s.commit()
         forget_live([(g.agent, g.integration)])
         return {"revoked": grant_id, "leases_ended": ended}
@@ -1758,7 +1916,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         """One lease, for `agent`: the grant checks, the live-credential cache, the mint and the
         ledger row are the same whether the agent asked with its own token (via None), the
         tool gateway asked for it (via "gateway"), a carried call needed it (via "proxy") or
-        one of bab's own tools did (via "tools"). The caller is settled before this runs."""
+        one of bab's own tools did (via "tools"). The caller is settled before this runs.
+        A level is leased by its own name: the answer and the ledger row say the level, and
+        the minter is handed it with the permissions it covers (`minted_from`). A lease
+        that names a permission the agent holds only through a level is given that
+        permission, and no more of the level than that."""
         now = settings.now()
         context = {"current_time": rfc3339(now)}
         if after is not None:
@@ -1811,9 +1973,16 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 s.commit()
                 raise HTTPException(403, f"{agent} holds nothing on {iid}")
             granted, gated, refused = [], [], []
+
+            def holds_outright(a) -> bool:
+                """Whether the store says the agent holds `a` here, by its own name or through
+                a level that covers it: a lease that names a permission is given it either way."""
+                return any(store.check(f"agent:{agent}", name, obj(iid), context)
+                           for name in (a.name, *cat.levels_covering(a.name)))
+
             try:
                 for a in wanted:
-                    if store.check(f"agent:{agent}", a.name, obj(iid), context):
+                    if holds_outright(a):
                         granted.append(a)
                     elif store.check(f"agent:{agent}", a.gated, obj(iid), context):
                         gated.append(a)
@@ -1860,7 +2029,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # one that names its permissions is a credential of its own.
             mint = minter.mint if body.permissions else getattr(minter, "mint_standing", minter.mint)
             try:
-                minted = mint(agent, iid, mint_spec, granted, seconds)
+                # The minter is handed each level with what it covers; `granted` keeps the names.
+                minted = mint(agent, iid, mint_spec, minted_from(a.name for a in granted), seconds)
             except MintError as exc:
                 ledger.event(s, now, "lease.failed", agent, agent=agent, integration=iid,
                              permissions=[a.name for a in granted], reason=str(exc), error=str(exc), via=via)
@@ -1879,7 +2049,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # here on finds this one. For a kept key the minter is asked too: an approval drops
             # the key without taking a grant away.
             try:
-                still = all(store.check(f"agent:{agent}", a.name, obj(iid), context) for a in granted)
+                still = all(holds_outright(a) for a in granted)
             except StoreError:
                 still = None
             holds = getattr(minter, "holds", None)
@@ -2003,8 +2173,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             else:
                 return agent, address, sign_in, None
             # What the agent holds is what this lease was granted: the same answer the
-            # credential was made from, so no second lease is taken to read it.
-            held = list(lease["granted"])
+            # credential was made from, so no second lease is taken to read it. A level it
+            # was granted is every permission the level covers, so a rule that names one
+            # of those is met by the level.
+            held = list(cat.expanded(lease["granted"]))
             return agent, address, sign_in, lambda content: refused_calls(content, rules, held, agent, integration, sign, ruled)
 
         try:

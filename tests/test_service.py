@@ -55,13 +55,14 @@ def test_connect_writes_the_ceiling_for_every_team_and_the_room_link(world):
     # The picker's tree, grouped the vendor's way, with the tier as a column.
     tree = c.get("/catalogue/aws", headers=OWNER).json()
     assert {g["name"] for g in tree["groups"]} >= {"Compute", "Storage", "Security", "Billing"}
+    assert tree["groups"][0]["name"] == "Access level"  # the levels come first
     assert (tree["kind"], tree["label"], tree["account"]) == ("cloud", "AWS", "account")
     assert tree["tiers"][0] == {"name": "read", "lease_seconds": 3600, "validity_days": None}
     # The vendor list: clouds are connected per account, services are one connection.
     vendors = {v["vendor"]: v for v in c.get("/catalogue", headers=OWNER).json()["vendors"]}
     assert vendors["aws"]["kind"] == "cloud" and vendors["gcp"]["account"] == "project"
     assert vendors["datadog"] == {"vendor": "datadog", "kind": "service", "label": "Datadog", "account": None,
-                                  "permissions": {"read": 12, "mutate": 1}}
+                                  "permissions": {"read": 13, "mutate": 1}}
 
 
 def test_ask_decide_hold_lease_revoke_sweep(world):
@@ -212,6 +213,253 @@ def test_a_connection_made_under_an_older_catalogue_catches_up_and_the_new_permi
     once = len(events())
     c = start()
     assert once == 1 and len(events()) == 1
+
+
+# ---- levels: one permission that stands for several -----------------------------------
+
+def test_the_catalogue_says_which_permissions_are_levels_and_which_are_no_longer_offered(world):
+    """Wire shape of `GET /catalogue/{vendor}`: every permission carries `covers` (the names
+    a level includes, empty for any other), `level` (`all`, `area` or null) and `hidden`
+    (kept for the grants that name it, no longer offered). The keys a console read before
+    are all still there."""
+    c, _, _, _ = world
+    tree = c.get("/catalogue/aws", headers=OWNER).json()
+    assert [g["name"] for g in tree["groups"]][:2] == ["Access level", "Compute"]
+    levels = tree["groups"][0]["permissions"]
+    assert [(p["name"], p["level"], p["label"]) for p in levels] == [
+        ("aws_all_read", "all", "Full read access"), ("aws_area_compute_read", "area", "Compute"),
+        ("aws_area_networking_read", "area", "Networking"), ("aws_area_data_read", "area", "Data platforms"),
+        ("aws_area_security_read", "area", "Security"), ("aws_area_observability_read", "area", "Observability"),
+        ("aws_area_cost_read", "area", "Cost"), ("aws_area_account_read", "area", "Account")]
+    assert levels[6] == {
+        "name": "aws_area_cost_read", "tier": "read", "label": "Cost",
+        "description": "Billing and Cost Management (Cost Explorer, Budgets, Cost and Usage Reports), Compute Optimizer "
+                       "and Pricing: spend, forecasts, budgets and rightsizing recommendations.",
+        "room_default": False, "covers": ["aws_cost_read"], "level": "area", "hidden": False}
+    assert len(levels[0]["covers"]) == 43 and not any(p["hidden"] for p in levels)
+    billing = next(g for g in tree["groups"] if g["name"] == "Billing")["permissions"]
+    assert billing == [{
+        "name": "aws_cost_read", "tier": "read", "label": "Billing and Cost Management",
+        "description": "Cost Explorer, budgets and rightsizing recommendations", "room_default": False,
+        "covers": [], "level": None, "hidden": True}]
+    # A write is neither: it is offered as it always was.
+    rows = {p["name"]: p for g in tree["groups"] for p in g["permissions"]}
+    assert (rows["aws_ecs_update_service"]["covers"], rows["aws_ecs_update_service"]["level"],
+            rows["aws_ecs_update_service"]["hidden"]) == ([], None, False)
+    assert all(set(p) == {"name", "tier", "label", "description", "room_default", "covers", "level", "hidden"}
+               for p in rows.values())
+    # Datadog: one level, and the reads it covers stay offered.
+    datadog = {p["name"]: p for g in c.get("/catalogue/datadog", headers=OWNER).json()["groups"] for p in g["permissions"]}
+    assert datadog["datadog_all_read"]["level"] == "all" and len(datadog["datadog_all_read"]["covers"]) == 12
+    assert not any(p["hidden"] for p in datadog.values())
+
+
+def test_a_ceiling_made_before_the_levels_gains_them_at_start():
+    """A connection whose ceiling was written before the catalogue had levels carries the
+    read tier, so the levels reach it when the service starts, and one can be granted."""
+    import dataclasses
+
+    clock = {"now": T0}
+    store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins"), Tuple("team:sre", "team", "agent:sherlock")})
+    cat = catalogue.load("catalogues/room.yaml")
+    before = dataclasses.replace(cat, actions=tuple(a for a in cat.actions if not a.level))
+    ledger = Ledger()
+    settings = Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"])
+
+    def start(with_cat):
+        return TestClient(create_app(store, with_cat, ledger, StaticVerifier({"sherlock-token": "sherlock"}),
+                                     ConsoleAuth("console-secret"), {"aws": StaticMinter()}, settings))
+
+    c = start(before)
+    reads = [a.name for a in before.for_vendor("aws") if a.tier == "read"]
+    connect(c, reads)
+    c.put("/integrations/aws-writes", json={"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::123456789012:role/W"},
+                                           "ceiling": ["aws_ecs_update_service"]}, headers=ADMIN)
+    assert c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_all_read"]},
+                  headers=OWNER).status_code == 422  # the release before knows no such permission
+
+    c = start(cat)
+    listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=OWNER).json()["integrations"]}
+    levels = [a.name for a in cat.for_vendor("aws") if a.level]
+    assert len(levels) == 8 and listed["aws-prod"] == [*reads, *levels]
+    assert listed["aws-writes"] == ["aws_ecs_update_service"]  # a ceiling with no read gains no level
+    assert all(Tuple("team:sre", f"ceiling_{name}", "integration:aws-prod") in store.tuples for name in levels)
+    (event,) = [e for e in c.get("/events?kind=integration.ceiling_caught_up", headers=ADMIN).json()["events"]]
+    assert event["detail"] == {"integration": "aws-prod", "added": levels}
+    grant(c, "sherlock", "aws-prod", ["aws_all_read"])
+    assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_all_read"]
+
+
+def test_approving_a_level_ends_the_grants_it_covers_and_says_so_once(world):
+    """An agent holds one thing: when a level is approved, the grants the agent holds on
+    that connection for permissions the level covers are ended in the same step, with one
+    `grant.superseded` event that names the level and what ended. Its other grants stay."""
+    c, store, _, minter = world
+    connect(c, ["aws_ec2_read", "aws_ecs_read", "aws_s3_read", "aws_ecs_update_service", "aws_area_compute_read", "aws_all_read"])
+    c.put("/integrations/aws-dev", json={"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::210987654321:role/R"},
+                                        "ceiling": ["aws_ec2_read"]}, headers=ADMIN)
+    grant(c, "sherlock", "aws-prod", ["aws_ec2_read", "aws_ecs_read", "aws_s3_read", "aws_ecs_update_service"])
+    grant(c, "sherlock", "aws-dev", ["aws_ec2_read"])
+    assert c.post("/leases", json={"integration": "aws-prod"}, headers=AGENT).status_code == 200
+
+    def held():
+        return sorted((g["integration"], g["permission"]) for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"])
+
+    def superseded():
+        return [e["detail"] for e in c.get("/events?kind=grant.superseded", headers=ADMIN).json()["events"]]
+
+    rid = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_area_compute_read"]},
+                 headers=OWNER).json()["id"]
+    out = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
+    assert out == {"id": rid, "status": "approved", "outcome": {"aws_area_compute_read": "granted"},
+                   "superseded": {"aws_area_compute_read": ["aws_ec2_read", "aws_ecs_read"]}, "leases_ended": 1}
+    # What the area does not cover stays, and so does the same permission on another account.
+    assert held() == [("aws-dev", "aws_ec2_read"), ("aws-prod", "aws_area_compute_read"),
+                      ("aws-prod", "aws_ecs_update_service"), ("aws-prod", "aws_s3_read")]
+    assert Tuple("agent:sherlock", "aws_ec2_read", "integration:aws-prod") not in store.tuples
+    assert Tuple("agent:sherlock", "aws_ec2_read", "integration:aws-dev") in store.tuples
+    assert Tuple("agent:sherlock", "aws_area_compute_read", "integration:aws-prod") in store.tuples
+    (event,) = superseded()
+    assert {k: event[k] for k in ("agent", "integration", "level", "permissions", "request")} == {
+        "agent": "sherlock", "integration": "aws-prod", "level": "aws_area_compute_read",
+        "permissions": ["aws_ec2_read", "aws_ecs_read"], "request": rid}
+    assert len(event["grants"]) == 2 and len(minter.ended) == 1
+    # The ended grants read as revoked, by the reviewer who approved the level.
+    with c.app.state.ledger.session() as s:
+        from bab.service.ledger import GrantRow
+        gone = list(s.scalars(select(GrantRow).where(GrantRow.id.in_(event["grants"]))))
+        assert {(g.permission, g.revoked_by) for g in gone} == {("aws_ec2_read", "kyle@example.com"), ("aws_ecs_read", "kyle@example.com")}
+    # Full read access takes the area's place too, and the read the area did not cover.
+    rid = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_all_read"]},
+                 headers=OWNER).json()["id"]
+    out = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
+    assert out["superseded"] == {"aws_all_read": ["aws_area_compute_read", "aws_s3_read"]}
+    assert held() == [("aws-dev", "aws_ec2_read"), ("aws-prod", "aws_all_read"), ("aws-prod", "aws_ecs_update_service")]
+    assert [e["level"] for e in superseded()] == ["aws_all_read", "aws_area_compute_read"]
+    # The lease is for the level by its own name, and the minter was handed what it covers.
+    lease = c.post("/leases", json={"integration": "aws-prod"}, headers=AGENT).json()
+    assert sorted(lease["granted"]) == ["aws_all_read", "aws_ecs_update_service"]
+    assert c.get("/leases?agent=sherlock", headers=ADMIN).json()["leases"][0]["permissions"] == lease["granted"]
+
+
+def test_a_permission_a_held_level_covers_is_answered_as_already_held(world):
+    """Asking for a permission the agent holds through a level makes no request: the answer
+    has a request's keys, no id, status `held`, and names the level. Asked beside something
+    new, it is left out of the request. Approved after its level landed, it is not granted
+    beside it. A lease that names it is given it."""
+    c, store, _, _minter = world
+    connect(c, ["aws_ec2_read", "aws_s3_read", "aws_logs_read", "aws_area_compute_read", "aws_area_observability_read",
+                "aws_all_read", "aws_ecs_update_service"])
+    waiting = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_ec2_read"]},
+                     headers=OWNER).json()["id"]
+    grant(c, "sherlock", "aws-prod", ["aws_area_compute_read"])
+    ask = {"agent": "sherlock", "integration": "aws-prod", "note": "again"}
+    r = c.post("/requests", json={**ask, "permissions": ["aws_ec2_read", "aws_ecs_read"]}, headers=OWNER)
+    assert r.status_code == 200 and r.json() == {
+        "id": None, "agent": "sherlock", "integration": "aws-prod", "permissions": [], "tiers": {}, "kind": "standing",
+        "status": "held", "requested_by": "owner@example.com", "note": "again", "created_at": T0.isoformat(),
+        "decided_at": None, "decided_by": None, "reason": None, "proposal": None,
+        "outcome": {"aws_ec2_read": "already held: Compute covers aws_ec2_read",
+                    "aws_ecs_read": "already held: Compute covers aws_ecs_read"},
+        "already_held": {"aws_ec2_read": "aws_area_compute_read", "aws_ecs_read": "aws_area_compute_read"}}
+    assert [x["id"] for x in c.get("/requests", headers=ADMIN).json()["requests"]] == [waiting]
+    (event,) = c.get("/events?kind=request.already_held", headers=ADMIN).json()["events"]
+    assert event["detail"]["permissions"] == {"aws_ec2_read": "aws_area_compute_read", "aws_ecs_read": "aws_area_compute_read"}
+    # Beside something the level does not cover: a request for that alone.
+    r = c.post("/requests", json={**ask, "permissions": ["aws_ec2_read", "aws_s3_read"]}, headers=OWNER)
+    assert r.status_code == 201 and r.json()["permissions"] == ["aws_s3_read"]
+    assert r.json()["already_held"] == {"aws_ec2_read": "aws_area_compute_read"}
+    mixed = r.json()["id"]
+    # The request that was waiting before the level landed, approved now, grants nothing more.
+    out = c.post("/requests/decide", json={"ids": [waiting, mixed], "verdict": "approve"}, headers=ADMIN).json()["results"]
+    assert out[0] == {"id": waiting, "status": "approved", "outcome": {"aws_ec2_read": "already held: Compute covers aws_ec2_read"}}
+    assert out[1]["outcome"] == {"aws_s3_read": "granted"}
+    assert Tuple("agent:sherlock", "aws_ec2_read", "integration:aws-prod") not in store.tuples
+    # A level and what it covers asked for in one request: the level is granted, the rest is held through it.
+    rid = c.post("/requests", json={**ask, "permissions": ["aws_logs_read", "aws_area_observability_read"]},
+                 headers=OWNER).json()["id"]
+    out = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
+    assert out["outcome"] == {"aws_area_observability_read": "granted",
+                              "aws_logs_read": "already held: Observability covers aws_logs_read"}
+    held = [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]]
+    assert held == ["aws_area_compute_read", "aws_s3_read", "aws_area_observability_read"]
+    # A lease that names a covered permission is given it, as that permission and no wider.
+    lease = c.post("/leases", json={"integration": "aws-prod", "permissions": ["aws_ec2_read", "aws_rds_read"]}, headers=AGENT).json()
+    assert (lease["granted"], lease["refused"]) == (["aws_ec2_read"], ["aws_rds_read"])
+    # The door answers the same way: holding the level is holding what it covers.
+    check = lambda action: c.post("/check", json={"agent": "sherlock", "action": action, "object": "integration:aws-prod"},
+                                  headers=OWNER).json()
+    assert check("aws_ec2_read") == {
+        "verdict": "allow", "approvers": [], "degraded": False,
+        "reason": "agent:sherlock holds aws_area_compute_read on integration:aws-prod, which covers aws_ec2_read"}
+    assert check("aws_rds_read")["verdict"] == "deny"
+    # An area asked for while full read access is held is held too.
+    grant(c, "sherlock", "aws-prod", ["aws_all_read"])
+    r = c.post("/requests", json={**ask, "permissions": ["aws_area_security_read", "aws_rds_read"]}, headers=OWNER)
+    assert r.status_code == 200 and r.json()["already_held"] == {
+        "aws_area_security_read": "aws_all_read", "aws_rds_read": "aws_all_read"}
+    assert r.json()["outcome"]["aws_area_security_read"] == "already held: Full read access covers aws_area_security_read"
+
+
+def test_every_level_and_every_read_asked_for_at_once_is_one_grant(world):
+    """A console that ticks every row asks for the levels and the reads they cover in one
+    request. Full read access is granted; each area and each read is held through it."""
+    c, store, _, _ = world
+    cat = catalogue.load("catalogues/room.yaml")
+    reads = [a.name for a in cat.for_vendor("aws") if a.tier == "read"]
+    connect(c, reads)
+    rid = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod", "permissions": reads},
+                 headers=OWNER).json()["id"]
+    out = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
+    assert out["status"] == "approved" and "superseded" not in out and list(out["outcome"]) == reads
+    assert out["outcome"]["aws_all_read"] == "granted"
+    assert out["outcome"]["aws_area_compute_read"] == "already held: Full read access covers aws_area_compute_read"
+    assert out["outcome"]["aws_ec2_read"] == "already held: Full read access covers aws_ec2_read"
+    assert [o for o in out["outcome"].values() if o == "granted"] == ["granted"]
+    assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_all_read"]
+    assert [t.relation for t in store.tuples if t.user == "agent:sherlock" and t.relation != "team"] == ["aws_all_read"]
+
+
+def test_the_room_ends_a_grant_for_an_owner_and_a_person_who_is_no_reviewer_does_not(world):
+    """Giving access up needs no review. The room, acting as itself, may end a grant: it has
+    settled who the agent's owner is before it asks, and names that person in
+    `on_behalf_of`, which the ledger keeps. A person on no reviewing team is refused as
+    before, whatever they name. The credential in hand ends as with any revoke."""
+    c, store, _, minter = world
+    room = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "room@acme"}
+    connect(c, ["aws_all_read", "aws_area_cost_read", "aws_area_security_read"])
+    grant(c, "sherlock", "aws-prod", ["aws_area_cost_read", "aws_area_security_read"])
+    assert c.post("/leases", json={"integration": "aws-prod"}, headers=AGENT).status_code == 200
+    cost, security = (g["id"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"])
+    # A named person who is not a reviewer: refused, and nothing changes.
+    r = c.delete(f"/grants/{cost}", headers=OWNER)
+    assert r.status_code == 403 and r.json()["detail"] == "owner@example.com is not on the admin or security team"
+    assert c.delete(f"/grants/{cost}?on_behalf_of=owner@example.com", headers=OWNER).status_code == 403
+    assert c.delete(f"/grants/{cost}", headers={**room, "X-Bab-Actor": "room@other"}).status_code == 403
+    assert Tuple("agent:sherlock", "aws_area_cost_read", "integration:aws-prod") in store.tuples and minter.ended == []
+    # The room itself, for the owner.
+    r = c.delete(f"/grants/{cost}", params={"on_behalf_of": " owner@example.com "}, headers=room)
+    assert r.status_code == 200 and r.json() == {"revoked": cost, "leases_ended": 1}
+    assert Tuple("agent:sherlock", "aws_area_cost_read", "integration:aws-prod") not in store.tuples
+    assert len(minter.ended) == 1
+    assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_area_security_read"]
+    # The room with nobody named, and a reviewer as before: the event says which it was.
+    assert c.delete(f"/grants/{security}", headers=room).json() == {"revoked": security, "leases_ended": 0}
+    grant(c, "sherlock", "aws-prod", ["aws_all_read"])
+    full = c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"][0]["id"]
+    assert c.delete(f"/grants/{full}", headers=ADMIN).status_code == 200
+    events = [(e["actor"], e["detail"]) for e in reversed(c.get("/events?kind=grant.revoked", headers=ADMIN).json()["events"])]
+    assert events == [
+        ("room@acme", {"grant": cost, "agent": "sherlock", "permission": "aws_area_cost_read", "leases_ended": 1,
+                       "by_room": True, "on_behalf_of": "owner@example.com"}),
+        ("room@acme", {"grant": security, "agent": "sherlock", "permission": "aws_area_security_read", "leases_ended": 0,
+                       "by_room": True}),
+        ("kyle@example.com", {"grant": full, "agent": "sherlock", "permission": "aws_all_read", "leases_ended": 0})]
+    # A grant that is gone is gone for the room too.
+    assert c.delete(f"/grants/{cost}", headers=room).status_code == 404
+    with c.app.state.ledger.session() as s:
+        from bab.service.ledger import GrantRow
+        assert s.get(GrantRow, cost).revoked_by == "room@acme"
 
 
 def test_the_topology_push_catches_ceilings_up_too(world):
@@ -608,6 +856,40 @@ def test_a_datadog_lease_is_a_scoped_key_that_a_revoke_or_expiry_deletes(gateway
     assert [(x["via"], x["expires_at"][:16]) for x in rows] == [("gateway", "2026-10-27T15:00"), ("gateway", "2026-10-27T13:00"), ("gateway", "2026-10-27T12:00")]
 
 
+def test_a_datadog_level_is_a_key_with_the_scopes_of_what_it_covers_and_a_kept_key_stays():
+    """A minter reads `extra` one permission at a time, so a lease for a level hands it what
+    the level covers: Datadog's full read access is a key with the twelve reads' scopes.
+    The kept key is checked against the same reading, so it is not taken for one that
+    carries more than its agent holds."""
+    from tests.conftest import FakeKeys
+
+    keys = FakeKeys()
+    c, clock, _, dd = gateway_room(keys)
+    cat = catalogue.load("catalogues/room.yaml")
+    reads = [a.name for a in cat.for_vendor("datadog") if a.tier == "read" and not a.level]
+    c.put("/integrations/datadog", json={"vendor": "datadog", "spec": {"service_account_id": "sa-123"},
+                                        "ceiling": ["datadog_all_read", *reads]}, headers=ADMIN)
+    grant(c, "ledger", "datadog", ["datadog_logs_read"])
+    grant(c, "ledger", "datadog", ["datadog_all_read"])
+    assert [g["permission"] for g in c.get("/agents/ledger/grants", headers=OWNER).json()["grants"]] == ["datadog_all_read"]
+    ask = {"agent": "ledger", "integration": "datadog"}
+    lease = c.post("/leases/for-agent", json=ask, headers=GATEWAY).json()
+    assert lease["granted"] == ["datadog_all_read"]
+    scopes = sorted({s for name in reads for s in cat.action(name).extra["scopes"]} | {"mcp_read"})
+    (key,) = dd.keys.values()
+    assert key == {"name": "bab-ledger", "scopes": scopes} and len(scopes) == 16 and "monitors_write" not in scopes
+    # An hour on, the check of kept keys runs and the key is still the agent's: the same one is leased again.
+    clock["now"] = T0 + timedelta(hours=2)
+    c.post("/sweep", headers=ADMIN)
+    again = c.post("/leases/for-agent", json=ask, headers=GATEWAY).json()
+    assert again["credential"] == lease["credential"] and list(dd.keys.values()) == [key]
+    # A lease that names one covered permission is a key for that one alone.
+    own = c.post("/leases", json={"integration": "datadog", "permissions": ["datadog_slos_read"]},
+                 headers={"Authorization": "Bearer ledger-pod"}).json()
+    assert own["granted"] == ["datadog_slos_read"]
+    assert dd.keys[own["credential"]["dd_app_key"].removeprefix("secret-")]["scopes"] == ["mcp_read", "slos_read"]
+
+
 def test_a_kept_datadog_key_is_still_leased_by_the_hour_and_goes_when_access_changes():
     """Keeping the key must cost nothing the lease gave: every hour is still a ledger row, a
     revoke still deletes the key the agent holds at once, and disconnecting leaves none behind."""
@@ -812,13 +1094,16 @@ def test_the_github_catalogue_is_three_labelled_levels(world):
     assert [g["name"] for g in tree["groups"]] == ["Repositories", "Pull requests"]
     assert tree["groups"][0]["permissions"] == [
         {"name": "github_repos_read", "tier": "read", "label": "Read",
-         "description": "Read code, issues, pull requests, checks and workflow runs", "room_default": True}]
+         "description": "Read code, issues, pull requests, checks and workflow runs", "room_default": True,
+         "covers": [], "level": None, "hidden": False}]
     # Read is the one level the room may allow itself (on an agent's own repository set).
     assert [p["room_default"] for p in tree["groups"][1]["permissions"]] == [False, False]
     assert [(p["name"], p["label"]) for p in tree["groups"][1]["permissions"]] == [
         ("github_pulls_review", "Review pull requests"), ("github_pulls_write", "Open pull requests")]
-    aws = c.get("/catalogue/aws", headers=OWNER).json()
-    assert all(p["label"] is None and p["room_default"] is False for g in aws["groups"] for p in g["permissions"])
+    # A vendor's row with no label of its own gets null, and nothing but GitHub's Read is a room default.
+    rows = [p for v in ("aws", "datadog") for g in c.get(f"/catalogue/{v}", headers=OWNER).json()["groups"] for p in g["permissions"]]
+    assert {p["name"]: p["label"] for p in rows}["datadog_logs_read"] is None
+    assert not any(p["room_default"] for p in rows)
     assert c.get("/catalogue", headers=OWNER).json()["vendors"][5]["permissions"] == {"read": 1, "mutate": 2}
 
 
@@ -2016,6 +2301,48 @@ def test_the_carrier_holds_an_agent_to_the_tools_its_permissions_open(monkeypatc
         r = c.put("/integrations/pay", json={**pay, "spec": {**pay["spec"], "tool_rules": bad}}, headers=ADMIN)
         assert (r.status_code, r.json()["detail"]) == (422, said), bad
     assert sent_on("pay", call("drop_thing"))[1] == refusal(7, "ledger may not call drop_thing on pay")
+
+
+def test_a_tool_rule_that_names_a_permission_is_met_by_a_level_that_covers_it(monkeypatch):
+    """A connection's `tool_rules` name the permissions that open each tool. An agent that
+    holds a level holds what it covers, so Datadog's full read access opens a tool whose
+    rule names one read, and opens none whose rule names a write."""
+    import json
+
+    import httpx
+
+    c, *_ = connections_room(carries=True)
+    seen = []
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc": "2.0", "id": 7, "result": {}}'
+
+    def server(request):
+        seen.append(json.loads(request.content)["params"]["name"])
+        return httpx.Response(200, stream=Answer(), headers={"content-type": "application/json"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(server), **kw))
+    rules = {"default": [], "tools": {"search_logs": ["datadog_logs_read"], "get_monitor": ["datadog_monitors_read"],
+                                      "mute_monitor": ["datadog_monitors_write"], "anything": ["datadog_all_read"]}}
+    connection = {"vendor": "datadog", "spec": {"service_account_id": "sa-123", "tool_rules": rules},
+                  "ceiling": ["datadog_all_read", "datadog_logs_read", "datadog_monitors_read", "datadog_monitors_write"]}
+    assert c.put("/integrations/datadog", json=connection, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "datadog", ["datadog_all_read"])
+
+    def call(tool):
+        body = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+        return c.post("/mcp/datadog", json=body, headers={"Authorization": "Bearer ledger-pod"}).json()
+
+    for tool in ("search_logs", "get_monitor", "anything"):
+        assert call(tool) == {"jsonrpc": "2.0", "id": 7, "result": {}}, tool
+    for tool in ("mute_monitor", "unlisted"):
+        assert call(tool) == {"jsonrpc": "2.0", "id": 7, "error": {
+            "code": -32001, "message": f"ledger may not call {tool} on datadog"}}
+    assert seen == ["search_logs", "get_monitor", "anything"]
+    # The lease the carrier took is for the level by its own name.
+    assert c.get("/leases?agent=ledger", headers=ADMIN).json()["leases"][0]["permissions"] == ["datadog_all_read"]
 
 
 def test_the_carrier_signs_what_an_agent_writes(monkeypatch):

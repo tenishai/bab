@@ -53,6 +53,8 @@ from bab.service.tools import (
     ToolError,
     Toolset,
     ToolsetError,
+    expanded,
+    shown,
 )
 
 NAME = "gcp"
@@ -377,6 +379,29 @@ def _or(names) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
+def asked_for(cat: Catalogue | None, openers) -> list[str]:
+    """What an owner can ask for to hold one of `openers`: each of them that is still
+    offered, by its name, then the levels that cover any of them, by their labels, an area
+    before the level that covers every read. With no catalogue, the openers as they are."""
+    openers = list(openers)
+    if cat is None:
+        return openers
+    out = dict.fromkeys(name for name in openers if not getattr(cat.action(name), "hidden", False))
+    levels = dict.fromkeys(level for name in openers for level in cat.levels_covering(name))
+    for kind in ("area", "all"):
+        out.update(dict.fromkeys(shown(cat, [level for level in levels if cat.action(level).level == kind])))
+    return list(out) or openers
+
+
+def _lacking(cat: Catalogue | None, what: str, openers, where: str) -> Refused:
+    """`what` is opened by permissions the agent does not hold on `where`: the sentence
+    names what its owner can ask for (`asked_for`)."""
+    ways = asked_for(cat, openers)
+    if len(ways) == 1:
+        return Refused(f"{what} is opened by {ways[0]}, which you do not hold on {where}; {ASK}")
+    return Refused(f"{what} is opened by {_or(ways)}, and you hold none of them on {where}; {ASK}")
+
+
 def never(service: str, path: str) -> None:
     """What is not sent to Google at all, whatever the catalogue says."""
     kind = _never_kind(path)
@@ -387,19 +412,19 @@ def never(service: str, path: str) -> None:
 
 
 def not_opened(found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str, path: str,
-               project: str) -> ToolError:
+               project: str, cat: Catalogue | None = None) -> ToolError:
     """Why nothing among `permissions` opens `path` on `service`, as the sentence an agent
-    reads. A path is written into a sentence, and so into the ledger, only when it is
-    plain characters: one that is not is answered as that."""
+    reads. `permissions` is what the agent holds with what its levels cover; `cat` is how
+    the sentence names what its owner can ask for (`asked_for`). A path is written into a
+    sentence, and so into the ledger, only when it is plain characters: one that is not
+    is answered as that."""
     openers = [name for name, rests in found.items() if any(rest.service == service for rest in rests)]
     if not openers:
         return Refused(f"no permission in the room opens a Google Cloud service called {service}; "
                        "gcp.projects lists the services yours open")
     mine = [name for name in permissions if name in openers]
     if not mine:
-        if len(openers) == 1:
-            return Refused(f"{service} is opened by {openers[0]}, which you do not hold on {where}; {ASK}")
-        return Refused(f"{service} is opened by {_or(openers)}, and you hold none of them on {where}; {ASK}")
+        return _lacking(cat, service, openers, where)
     try:
         shaped(path)
         never(service, path)
@@ -407,23 +432,22 @@ def not_opened(found: dict[str, tuple[Rest, ...]], where: str, permissions, serv
         return exc
     other = opened(found, [name for name in openers if name not in mine], service, path, project)
     if other is not None:
-        return Refused(f"{service} {_shown(path)} is opened by {other.permission}, which you do not hold on {where}; "
-                       f"{ASK}")
+        return _lacking(cat, f"{service} {_shown(path)}", [other.permission], where)
     return Refused(f"none of the permissions you hold on {where} ({', '.join(mine)}) opens {_shown(path)} on "
                    f"{service}; gcp.projects lists the paths they open")
 
 
-def tool_opened(found: dict[str, tuple[Rest, ...]], where: str, permissions, tool: str) -> str:
-    """The permission among `permissions` that opens one of this toolset's own tools."""
+def tool_opened(found: dict[str, tuple[Rest, ...]], where: str, permissions, tool: str,
+                cat: Catalogue | None = None) -> str:
+    """The permission among `permissions` that opens one of this toolset's own tools.
+    `permissions` is what the agent holds with what its levels cover."""
     openers = [name for name, rests in found.items() if any(tool in rest.tools for rest in rests)]
     hit = next((name for name in permissions if name in openers), None)
     if hit is not None:
         return hit
     if not openers:
         raise Refused(f"no permission in the room opens {NAME}.{tool}")
-    if len(openers) == 1:
-        raise Refused(f"{NAME}.{tool} is opened by {openers[0]}, which you do not hold on {where}; {ASK}")
-    raise Refused(f"{NAME}.{tool} is opened by {_or(openers)}, and you hold none of them on {where}; {ASK}")
+    raise _lacking(cat, f"{NAME}.{tool}", openers, where)
 
 
 # ---- what a call names -------------------------------------------------------------
@@ -666,7 +690,9 @@ def project_id(row: dict) -> str:
 
 class Lease:
     """One project for one call: the row, the lease on it and what that lease granted.
-    The token is read from the lease here and handed to `_send` and to nothing else."""
+    `granted` is that with what a level among it covers, so a tool decides on it as it
+    decides on a row's `expanded`. The token is read from the lease here and handed to
+    `_send` and to nothing else."""
 
     def __init__(self, call: Call, row: dict, project: str):
         self.call, self.row, self.project = call, row, project
@@ -687,7 +713,7 @@ class Lease:
 
     @property
     def granted(self) -> list[str]:
-        return list(self.lease.get("granted") or [])
+        return expanded(self.call, self.lease.get("granted") or [])
 
     def ask(self, once):
         """Run `once`, which decides on `granted` and sends with `token`. A token Google
@@ -920,8 +946,8 @@ def projects(call: Call) -> dict[str, Any]:
     held = held_projects(call)
     if not str(call.arguments.get("project") or "").strip() and len(held) != 1:
         return {"projects": [{"project": row["key"] or None, "integration": row["id"], "name": row["name"],
-                              "permissions": row["permissions"],
-                              "services": sorted({rest.service for name in row["permissions"] for rest in found.get(name, ())}),
+                              "permissions": shown(call.catalogue, row["permissions"]),
+                              "services": sorted({rest.service for name in row["expanded"] for rest in found.get(name, ())}),
                               **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {})}
                              for row in held],
                 "note": ("name one as project for the paths and examples each permission opens" if held
@@ -929,9 +955,15 @@ def projects(call: Call) -> dict[str, Any]:
     row = project_row(call)
     call.integration = row["id"]
     project = str(row["key"] or "")
+    cat = call.catalogue
+    levels = {name: cat.action(name) for name in row["expanded"] if getattr(cat.action(name), "level", "")}
     return {"project": project or None, "integration": row["id"], "name": row["name"],
-            "permissions": [{"permission": name, "opens": _opens(found.get(name, ()), project)}
-                            for name in row["permissions"]],
+            # A level is shown by its label with the permissions it covers; each of those
+            # follows with what it opens, as a permission held by its own name does.
+            "permissions": [{"permission": levels[name].label or name, "covers": list(levels[name].covers)}
+                            if name in levels else
+                            {"permission": name, "opens": _opens(found.get(name, ()), project)}
+                            for name in row["expanded"]],
             **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
             "note": "pass a service and a path under it to gcp.read; * in a path is one name, ** is the rest. "
                     "A permission that opens nothing here has no tool in this toolset"}
@@ -946,9 +978,9 @@ def read(call: Call) -> str:
     call.integration = where = row["id"]
     project = project_id(row)
     found = _rules(call)
-    hit = opened(found, row["permissions"], service, path, project)
+    hit = opened(found, row["expanded"], service, path, project)
     if hit is None:
-        raise not_opened(found, where, row["permissions"], service, path, project)
+        raise not_opened(found, where, row["expanded"], service, path, project, call.catalogue)
     shaped(path)
     never(service, path)
     settled(asked, hit.rest, service, project)
@@ -959,7 +991,7 @@ def read(call: Call) -> str:
         # grants. So what is sent is decided on what the lease granted, each time.
         now = opened(found, lease.granted, service, path, project)
         if now is None:
-            raise not_opened(found, where, lease.granted, service, path, project)
+            raise not_opened(found, where, lease.granted, service, path, project, call.catalogue)
         call.operation = f"{service}:{now.method} {now.glob}"
         pairs = settled(asked, now.rest, service, project)
         url = f"{now.rest.base.replace('{project}', project)}/{path}"
@@ -990,7 +1022,7 @@ def logs(call: Call) -> str:
     call.integration = where = row["id"]
     project = project_id(row)
     found = _rules(call)
-    tool_opened(found, where, row["permissions"], "logs")
+    tool_opened(found, where, row["expanded"], "logs", call.catalogue)
     lease = Lease(call, row, project)
     # The times come first and the agent's filter is in parentheses after them, so nothing
     # written in the filter reaches outside the window.
@@ -999,7 +1031,7 @@ def logs(call: Call) -> str:
             **({"pageToken": page} if page else {})}
 
     def once() -> Any:
-        permission = tool_opened(found, where, lease.granted, "logs")
+        permission = tool_opened(found, where, lease.granted, "logs", call.catalogue)
         at = _at(call, "the log entries", lease, permission)
         return answered(*_send("POST", LOGGING_ENTRIES_URL, [], lease.token, body), at, lease.token)
 
@@ -1054,14 +1086,14 @@ def metrics(call: Call) -> str:
     call.integration = where = row["id"]
     project = project_id(row)
     found = _rules(call)
-    tool_opened(found, where, row["permissions"], "metrics")
+    tool_opened(found, where, row["expanded"], "metrics", call.catalogue)
     lease = Lease(call, row, project)
     pairs = [("filter", query), ("interval.startTime", start), ("interval.endTime", end),
              ("aggregation.alignmentPeriod", f"{step}s"), ("aggregation.perSeriesAligner", aligner),
              ("view", "FULL"), ("pageSize", str(limit * POINTS_CAP)), *([("pageToken", page)] if page else [])]
 
     def once() -> Any:
-        permission = tool_opened(found, where, lease.granted, "metrics")
+        permission = tool_opened(found, where, lease.granted, "metrics", call.catalogue)
         at = _at(call, "the time series", lease, permission)
         url = MONITORING_SERIES_URL.replace("{project}", project)
         return answered(*_send("GET", url, pairs, lease.token, None), at, lease.token)

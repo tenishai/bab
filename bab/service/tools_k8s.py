@@ -11,7 +11,8 @@ fleet, read from Google each time (and kept for a minute): the cluster's own
 That token could ask a cluster for anything its identity may read, so the narrowing is
 done here, and none of it is the catalogue's to widen:
 
-- one permission opens every tool, and holding another Google Cloud permission opens none;
+- one permission opens every tool, held by its own name or through a level that covers
+  it, and holding another Google Cloud permission opens none;
 - a kind of object is read only when it is on the list below (`KINDS`). Secrets, service
   accounts and access rules are refused by name; anything else not on the list is
   refused too;
@@ -53,10 +54,13 @@ from bab.service.tools_gcp import (
     _at,
     _forbidden,
     _json,
+    _lacking,
     _listed,
     _named,
+    _or,
     _send,
     answered,
+    asked_for,
     held_projects,
     project_id,
     project_row,
@@ -244,14 +248,21 @@ def _where(arguments: dict[str, Any]) -> tuple[str, str]:
 
 # ---- which project, and which of its clusters --------------------------------------
 
-def _not_held(tool: str, where: str) -> Refused:
-    return Refused(f"{NAME}.{tool} is opened by {PERMISSION}, which you do not hold on {where}; {ASK}")
+def _not_held(call: Call | None, tool: str, where: str) -> Refused:
+    return _lacking(getattr(call, "catalogue", None), f"{NAME}.{tool}", [PERMISSION], where)
+
+
+def _on_no_project(call: Call) -> str:
+    """The sentence for an agent that holds the permission nowhere, naming what its owner
+    can ask for: the permission where it is still offered, and the levels that cover it."""
+    return f"{call.agent} holds {_or(asked_for(call.catalogue, [PERMISSION]))} on no Google Cloud project; {ASK}"
 
 
 def opening(call: Call) -> list[dict]:
     """The Google Cloud projects whose clusters the agent may read: the rows it holds the
-    one permission on. Holding anything else on a project does not put it here."""
-    return [row for row in held_projects(call) if PERMISSION in row["permissions"]]
+    one permission on, by its own name or through a level that covers it (a row's
+    `expanded`). Holding anything else on a project does not put it here."""
+    return [row for row in held_projects(call) if PERMISSION in row["expanded"]]
 
 
 def _row(call: Call, tool: str) -> dict:
@@ -264,14 +275,14 @@ def _row(call: Call, tool: str) -> dict:
     else:
         mine = opening(call)
         if not mine:
-            raise Refused(f"{call.agent} holds {PERMISSION} on no Google Cloud project; {ASK}")
+            raise Refused(_on_no_project(call))
         if len(mine) > 1:
-            raise Refused(f"{call.agent} holds {PERMISSION} on more than one Google Cloud project, so name one as "
+            raise Refused(f"{call.agent} may read clusters on more than one Google Cloud project, so name one as "
                           f"project: {_listed(mine)}")
         row = mine[0]
     call.integration = row["id"]
-    if PERMISSION not in row["permissions"]:
-        raise _not_held(tool, row["id"])
+    if PERMISSION not in row["expanded"]:
+        raise _not_held(call, tool, row["id"])
     return row
 
 
@@ -332,17 +343,17 @@ _seen_lock = threading.Lock()
 _tick = time.monotonic
 
 
-def _granted(tool: str, lease: Lease) -> None:
+def _granted(call: Call | None, tool: str, lease: Lease) -> None:
     """The lease is what the token is for, and the token could read more than the lease
     grants. So each request is decided on what the lease granted."""
     if PERMISSION not in lease.granted:
-        raise _not_held(tool, lease.where)
+        raise _not_held(call, tool, lease.where)
 
 
 def found(call: Call, tool: str, lease: Lease) -> tuple[Cluster, ...]:
     """The GKE clusters of the lease's project, in name order: from what was listed in the
     last minute, or from Google with the lease's token."""
-    _granted(tool, lease)
+    _granted(call, tool, lease)
     key, at = (lease.where, lease.project), _tick()
     with _seen_lock:
         hit = _seen.get(key)
@@ -439,7 +450,7 @@ def ask(call: Call, tool: str, lease: Lease, cluster: Cluster, path: str, pairs:
         text: bool = False) -> Any:
     """One GET on one cluster through Connect Gateway: its answer as JSON, or as text for
     a log. `path` is built by the caller from `KINDS` and names it has checked."""
-    _granted(tool, lease)
+    _granted(call, tool, lease)
     status, content_type, raw = _send("GET", f"{cluster.base}{path}", pairs, lease.token, None,
                                       accept="*/*" if text else "application/json", narrow=NARROW)
     data = _json(content_type, raw)
@@ -610,7 +621,7 @@ def clusters(call: Call) -> dict[str, Any]:
     else:
         rows = opening(call)
     if not rows:
-        return {"projects": [], "note": f"{call.agent} holds {PERMISSION} on no Google Cloud project; {ASK}"}
+        return {"projects": [], "note": _on_no_project(call)}
     out = []
     for row in rows:
         entry = {"project": row["key"] or None, "integration": row["id"], "name": row["name"]}
