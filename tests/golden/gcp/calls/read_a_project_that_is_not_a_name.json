@@ -1,0 +1,19 @@
+{
+  "answer": "project is the Google Cloud project id, or the name the room knows the project by",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "project": "My Project!",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (compute): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

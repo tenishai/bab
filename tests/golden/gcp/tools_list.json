@@ -1,0 +1,143 @@
+{
+  "tools": [
+    {
+      "description": "What you may read on Google Cloud. With a project (or when you hold one): the permissions the room has granted you there and, for each, the services and paths it opens, with example calls for gcp.read. With several and none named: the list to pick from. Read this before gcp.read. No Google call is made.",
+      "inputSchema": {
+        "properties": {
+          "project": {
+            "description": "The Google Cloud project: its project id, or the name the room knows it by. Optional when you hold one project; gcp.projects lists them.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "projects"
+    },
+    {
+      "description": "Read one page from one of a project's Google Cloud APIs and return its answer as JSON: one GET on a service and path your permissions there open (gcp.projects lists them). Trim the answer with fields= in query, and page with pageToken: the answer's nextPageToken is the next one. Secret values, key material and stored data are never read.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "description": "The path under the service, as gcp.projects lists it, e.g. aggregated/instances or locations/-/clusters.",
+            "type": "string"
+          },
+          "project": {
+            "description": "The Google Cloud project: its project id, or the name the room knows it by. Optional when you hold one project; gcp.projects lists them.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Query parameters as the Google API names them, e.g. {\"fields\": \"items(name,status),nextPageToken\", \"pageToken\": \"...\"}.",
+            "type": "object"
+          },
+          "service": {
+            "description": "The service's short name, as gcp.projects lists it: compute, container, run, logging.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "read"
+    },
+    {
+      "description": "Cloud Logging entries in a project, newest first, inside a window: the last minutes asked for, or a from/to window up to a day wide and up to 30 days back. Each entry is its timestamp, severity, log, resource and text. At most 100 entries a call; page with page_token.",
+      "inputSchema": {
+        "properties": {
+          "filter": {
+            "description": "Logging query, e.g. severity>=ERROR AND resource.type=\"k8s_container\". The window is set by minutes or by from and to, not here: a timestamp in the query only narrows inside it.",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start of the window in UTC, e.g. 2026-12-01T01:18:00Z, at most 30 days back. With no to, the window runs for minutes from here.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most entries to return (default 50, at most 100). The more entries, the shorter each text.",
+            "type": "integer"
+          },
+          "minutes": {
+            "description": "How many minutes to read (default 60, at most 1440): the last ones up to now, or with only from or only to, the ones after from or before to. Not read when both are given.",
+            "type": "integer"
+          },
+          "page_token": {
+            "description": "The nextPageToken of the answer before, with every other argument the same.",
+            "type": "string"
+          },
+          "project": {
+            "description": "The Google Cloud project: its project id, or the name the room knows it by. Optional when you hold one project; gcp.projects lists them.",
+            "type": "string"
+          },
+          "to": {
+            "description": "End of the window in UTC, e.g. 2026-12-01T01:30:00Z; at most a day after from. With no from, the window is the minutes before it.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "logs"
+    },
+    {
+      "description": "Cloud Monitoring time series in a project for a metric filter, inside a window (the last minutes asked for, or a from/to window up to a day wide and up to 42 days back), aligned to a step: each series' metric and resource labels and its points. At most 50 series of 120 points. gcp.read on monitoring metricDescriptors finds a metric's type.",
+      "inputSchema": {
+        "properties": {
+          "aligner": {
+            "description": "How each series is aligned to the step (default ALIGN_MEAN).",
+            "enum": [
+              "ALIGN_MEAN",
+              "ALIGN_MAX",
+              "ALIGN_MIN",
+              "ALIGN_SUM",
+              "ALIGN_RATE",
+              "ALIGN_DELTA",
+              "ALIGN_COUNT",
+              "ALIGN_PERCENTILE_50",
+              "ALIGN_PERCENTILE_95",
+              "ALIGN_PERCENTILE_99"
+            ],
+            "type": "string"
+          },
+          "filter": {
+            "description": "Monitoring filter naming one metric, e.g. metric.type = \"compute.googleapis.com/instance/cpu/utilization\".",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start of the window in UTC, e.g. 2026-12-01T01:18:00Z, at most 42 days back. With no to, the window runs for minutes from here.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Most series to return (default 20, at most 50).",
+            "type": "integer"
+          },
+          "minutes": {
+            "description": "How many minutes to read (default 60, at most 1440): the last ones up to now, or with only from or only to, the ones after from or before to. Not read when both are given.",
+            "type": "integer"
+          },
+          "page_token": {
+            "description": "The nextPageToken of the answer before, with every other argument the same.",
+            "type": "string"
+          },
+          "project": {
+            "description": "The Google Cloud project: its project id, or the name the room knows it by. Optional when you hold one project; gcp.projects lists them.",
+            "type": "string"
+          },
+          "step_seconds": {
+            "description": "Seconds between points (at least 60; widened so a series stays within the point cap).",
+            "type": "integer"
+          },
+          "to": {
+            "description": "End of the window in UTC, e.g. 2026-12-01T01:30:00Z; at most a day after from. With no from, the window is the minutes before it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filter"
+        ],
+        "type": "object"
+      },
+      "name": "metrics"
+    }
+  ]
+}

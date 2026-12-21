@@ -1,0 +1,50 @@
+{
+  "cards": [
+    {
+      "card": {
+        "description": "Google Cloud through the room's permissions: read what the calling agent's permissions on the named project open, each call on an hour's lease minted for that agent. A call is sent only when a permission the agent holds there opens its service and its path. Secret values, key material and stored data are never read.",
+        "handler": "gcp",
+        "labels": {
+          "vendor": "gcp"
+        },
+        "required_scope": "gcp:read",
+        "tools": [
+          {
+            "description": "What you may read on Google Cloud. With a project (or when you hold one): the permissions the room has granted you there and, for each, the services and paths it opens, with example calls for gcp.read. With several and none named: the list to pick from. Read this before gcp.read. No Google call is made.",
+            "name": "projects",
+            "permissions": [
+              "*"
+            ],
+            "risk": "low"
+          },
+          {
+            "description": "Read one page from one of a project's Google Cloud APIs and return its answer as JSON: one GET on a service and path your permissions there open (gcp.projects lists them). Trim the answer with fields= in query, and page with pageToken: the answer's nextPageToken is the next one. Secret values, key material and stored data are never read.",
+            "name": "read",
+            "permissions": [
+              "*"
+            ],
+            "risk": "low"
+          },
+          {
+            "description": "Cloud Logging entries in a project, newest first, inside a window: the last minutes asked for, or a from/to window up to a day wide and up to 30 days back. Each entry is its timestamp, severity, log, resource and text. At most 100 entries a call; page with page_token.",
+            "name": "logs",
+            "permissions": [
+              "*"
+            ],
+            "risk": "low"
+          },
+          {
+            "description": "Cloud Monitoring time series in a project for a metric filter, inside a window (the last minutes asked for, or a from/to window up to a day wide and up to 42 days back), aligned to a step: each series' metric and resource labels and its points. At most 50 series of 120 points. gcp.read on monitoring metricDescriptors finds a metric's type.",
+            "name": "metrics",
+            "permissions": [
+              "*"
+            ],
+            "risk": "low"
+          }
+        ]
+      },
+      "name": "gcp",
+      "path": "/tools/gcp"
+    }
+  ]
+}

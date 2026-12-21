@@ -1,0 +1,20 @@
+{
+  "answer": {
+    "characters": 19774,
+    "head": "{\"project\": \"my-project-1234\", \"integration\": \"gcp-prod\", \"name\": \"Gcp-Prod\", \"permissions\": [{\"permission\": \"Full read access\", \"covers\": [\"gcp_compute_read\", \"gcp_gke_read\", \"gcp_gke_workloads_read\", \"gcp_run_read\", \"gcp_functions_read\", \"gcp_storage_read\", \"gcp_artifactregistry_read\", \"gcp_sql_re",
+    "sha256": "bb9305b7640de094d1aeb41be3c5a5815d549cb2bd236ab8bf9883f170b85530",
+    "tail": "[{\"about\": \"Whether billing is on for the project, and the billing account it is linked to.\", \"path\": \"billingInfo\", \"query\": {}}]}]}], \"note\": \"pass a service and a path under it to gcp.read; * in a path is one name, ** is the rest. A permission that opens nothing here has no tool in this toolset\"}"
+  },
+  "call": {
+    "arguments": {},
+    "tool": "projects"
+  },
+  "is_error": false,
+  "leases": [],
+  "log": [
+    "tool gcp.projects by ledger on gcp-prod (-): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

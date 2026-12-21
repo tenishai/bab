@@ -1,0 +1,26 @@
+{
+  "answer": "ledger holds more than one Google Cloud project, so name one as project: gcp-dev (my-project-5678), gcp-prod (my-project-1234)",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (compute): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": null,
+      "reason": "ledger holds more than one Google Cloud project, so name one as project: gcp-dev (my-project-5678), gcp-prod (my-project-1234)",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

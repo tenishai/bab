@@ -1,0 +1,18 @@
+{
+  "answer": "gcp.read: the catalogue cannot serve Google Cloud: gcp_compute_read extra.rest[0] base must be https on a host ending .googleapis.com, with a plain path and no query",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute): failed in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

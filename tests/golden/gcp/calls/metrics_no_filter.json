@@ -1,0 +1,15 @@
+{
+  "answer": "filter is required: a Monitoring filter naming one metric, e.g. metric.type = \"compute.googleapis.com/instance/cpu/utilization\"",
+  "call": {
+    "arguments": {},
+    "tool": "metrics"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.metrics by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

@@ -1,0 +1,17 @@
+{
+  "answer": "page_token is the nextPageToken of the answer before",
+  "call": {
+    "arguments": {
+      "page_token": 7
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

@@ -1,0 +1,26 @@
+{
+  "answer": "cloudresourcemanager projects/my-project-1234 is opened by Account or Full read access, and you hold none of them on gcp-prod; its owner can ask for it",
+  "call": {
+    "arguments": {
+      "path": "projects/my-project-1234",
+      "service": "cloudresourcemanager"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (cloudresourcemanager): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "cloudresourcemanager projects/my-project-1234 is opened by Account or Full read access, and you hold none of them on gcp-prod; its owner can ask for it",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

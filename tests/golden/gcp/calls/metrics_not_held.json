@@ -1,0 +1,25 @@
+{
+  "answer": "gcp.metrics is opened by Observability or Full read access, and you hold none of them on gcp-prod; its owner can ask for it",
+  "call": {
+    "arguments": {
+      "filter": "metric.type = \"compute.googleapis.com/instance/cpu/utilization\""
+    },
+    "tool": "metrics"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.metrics by ledger on gcp-prod (monitoring:timeSeries.list): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "gcp.metrics is opened by Observability or Full read access, and you hold none of them on gcp-prod; its owner can ask for it",
+      "tool": "metrics",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

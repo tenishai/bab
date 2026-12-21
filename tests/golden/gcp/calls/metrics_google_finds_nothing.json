@@ -1,0 +1,67 @@
+{
+  "answer": "gcp.metrics: the time series was not found on gcp-prod: the resource is not there, or the path or the location is wrong",
+  "call": {
+    "arguments": {
+      "filter": "metric.type = \"compute.googleapis.com/instance/cpu/utilization\""
+    },
+    "tool": "metrics"
+  },
+  "is_error": true,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_monitoring_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.metrics by ledger on gcp-prod (monitoring:timeSeries.list): failed in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [
+        [
+          "filter",
+          "metric.type = \"compute.googleapis.com/instance/cpu/utilization\""
+        ],
+        [
+          "interval.startTime",
+          "2026-10-27T11:00:00Z"
+        ],
+        [
+          "interval.endTime",
+          "2026-10-27T12:00:00Z"
+        ],
+        [
+          "aggregation.alignmentPeriod",
+          "60s"
+        ],
+        [
+          "aggregation.perSeriesAligner",
+          "ALIGN_MEAN"
+        ],
+        [
+          "view",
+          "FULL"
+        ],
+        [
+          "pageSize",
+          "2400"
+        ]
+      ],
+      "url": "https://monitoring.googleapis.com/v3/projects/my-project-1234/timeSeries"
+    }
+  ],
+  "tokens_minted": 1
+}

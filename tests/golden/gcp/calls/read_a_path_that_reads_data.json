@@ -1,0 +1,26 @@
+{
+  "answer": "compute secrets/db-password/versions/1:ACCESS reads data, not configuration; no permission in the room allows it",
+  "call": {
+    "arguments": {
+      "path": "secrets/db-password/versions/1:ACCESS",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "compute secrets/db-password/versions/1:ACCESS reads data, not configuration; no permission in the room allows it",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

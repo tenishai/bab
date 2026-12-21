@@ -1,0 +1,29 @@
+{
+  "answer": "the query key project is set by the room on storage and a call cannot change it",
+  "call": {
+    "arguments": {
+      "path": "b",
+      "query": {
+        "project": "my-project-9999"
+      },
+      "service": "storage"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (storage): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "the query key project is set by the room on storage and a call cannot change it",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

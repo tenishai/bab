@@ -1,0 +1,45 @@
+{
+  "answer": "{\"project\": \"my-project-1234\", \"from\": \"2026-10-27T11:00:00Z\", \"to\": \"2026-10-27T12:00:00Z\", \"minutes\": 60, \"entries\": [{\"timestamp\": \"2026-10-27T11:59:00Z\", \"severity\": \"ERROR\", \"log\": \"run.googleapis.com/stderr\", \"resource_type\": \"cloud_run_revision\", \"resource_labels\": {\"service_name\": \"web\"}, \"labels\": {\"instanceId\": \"abc\"}, \"text\": \"boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom boom \"}, {\"timestamp\": \"2026-10-27T11:58:00Z\", \"severity\": \"INFO\", \"log\": \"cloudaudit.googleapis.com/activity\", \"resource_type\": \"gce_instance\", \"resource_labels\": {}, \"labels\": {}, \"text\": \"{\\\"methodName\\\":\\\"v1.compute.instances.start\\\",\\\"status\\\":{}}\"}, {\"timestamp\": \"2026-10-27T11:57:00Z\", \"severity\": null, \"log\": \"stdout\", \"resource_type\": null, \"resource_labels\": {}, \"labels\": {}, \"text\": \"{\\\"message\\\":\\\"ready\\\",\\\"n\\\":1}\"}, {\"timestamp\": \"2026-10-27T11:56:00Z\", \"severity\": null, \"log\": \"empty\", \"resource_type\": null, \"resource_labels\": {}, \"labels\": {}, \"text\": \"\"}], \"count\": 4, \"nextPageToken\": \"more\"}",
+  "call": {
+    "arguments": {},
+    "tool": "logs"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_compute_read",
+        "gcp_logging_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.logs by ledger on gcp-prod (logging:entries.list): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": {
+        "filter": "timestamp >= \"2026-10-27T11:00:00Z\" AND timestamp <= \"2026-10-27T12:00:00Z\"",
+        "orderBy": "timestamp desc",
+        "pageSize": 50,
+        "resourceNames": [
+          "projects/my-project-1234"
+        ]
+      },
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "content-type": "application/json",
+        "user-agent": "bab-tools"
+      },
+      "method": "POST",
+      "query": [],
+      "url": "https://logging.googleapis.com/v2/entries:list"
+    }
+  ],
+  "tokens_minted": 1
+}

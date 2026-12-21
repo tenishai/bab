@@ -1,0 +1,17 @@
+{
+  "answer": "from must be in the past; it is 2026-10-27T12:00:00Z now",
+  "call": {
+    "arguments": {
+      "from": "2026-10-28T00:00:00Z"
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

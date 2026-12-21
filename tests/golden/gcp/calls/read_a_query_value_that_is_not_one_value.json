@@ -1,0 +1,23 @@
+{
+  "answer": "query.fields must be text, a number, true or false, or a list of them",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "query": {
+        "fields": {
+          "a": 1
+        }
+      },
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

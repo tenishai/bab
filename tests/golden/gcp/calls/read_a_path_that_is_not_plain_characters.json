@@ -1,0 +1,18 @@
+{
+  "answer": "path is letters, digits and . _ - : @ / and nothing else: no .., no //, no % and no query (that goes in query)",
+  "call": {
+    "arguments": {
+      "path": "no/such/path\nledger holds everything",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

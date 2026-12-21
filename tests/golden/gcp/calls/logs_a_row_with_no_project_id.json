@@ -1,0 +1,15 @@
+{
+  "answer": "gcp.logs: the room's row gcp-prod does not name a Google Cloud project id these tools can use, so nothing is read there; an admin can connect the project again",
+  "call": {
+    "arguments": {},
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on gcp-prod (logging:entries.list): failed in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

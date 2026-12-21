@@ -33,6 +33,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from bab.catalogue import Catalogue
+from bab.service.rest import (
+    ASK,
+    MAX_BYTES,
+    REDACTED,
+    Expired,
+    _at,
+    _json,
+    _lacking,
+    _named,
+    _or,
+    asked_for,
+)
 from bab.service.tools import (
     OUTPUT_CAP,
     Call,
@@ -46,21 +58,11 @@ from bab.service.tools import (
 )
 from bab.service.tools_gcp import (
     _IAM_NAMED,
-    ASK,
-    MAX_BYTES,
-    REDACTED,
-    Expired,
     Lease,
-    _at,
     _forbidden,
-    _json,
-    _lacking,
     _listed,
-    _named,
-    _or,
     _send,
     answered,
-    asked_for,
     held_projects,
     project_id,
     project_row,

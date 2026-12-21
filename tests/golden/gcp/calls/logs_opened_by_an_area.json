@@ -1,0 +1,44 @@
+{
+  "answer": "{\"project\": \"my-project-1234\", \"from\": \"2026-10-27T11:00:00Z\", \"to\": \"2026-10-27T12:00:00Z\", \"minutes\": 60, \"entries\": [], \"count\": 0}",
+  "call": {
+    "arguments": {},
+    "tool": "logs"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_area_observability_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.logs by ledger on gcp-prod (logging:entries.list): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": {
+        "filter": "timestamp >= \"2026-10-27T11:00:00Z\" AND timestamp <= \"2026-10-27T12:00:00Z\"",
+        "orderBy": "timestamp desc",
+        "pageSize": 50,
+        "resourceNames": [
+          "projects/my-project-1234"
+        ]
+      },
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "content-type": "application/json",
+        "user-agent": "bab-tools"
+      },
+      "method": "POST",
+      "query": [],
+      "url": "https://logging.googleapis.com/v2/entries:list"
+    }
+  ],
+  "tokens_minted": 1
+}

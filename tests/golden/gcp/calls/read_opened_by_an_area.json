@@ -1,0 +1,39 @@
+{
+  "answer": "{}",
+  "call": {
+    "arguments": {
+      "path": "locations/-/services",
+      "service": "run"
+    },
+    "tool": "read"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_area_compute_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (run:GET locations/*/services): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [],
+      "url": "https://run.googleapis.com/v2/projects/my-project-1234/locations/-/services"
+    }
+  ],
+  "tokens_minted": 1
+}

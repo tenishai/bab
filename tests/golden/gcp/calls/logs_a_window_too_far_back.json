@@ -1,0 +1,17 @@
+{
+  "answer": "a window starts at most 30 days back, which is as long as Google keeps these; the earliest from is 2026-09-27T12:00:00Z",
+  "call": {
+    "arguments": {
+      "from": "2026-09-01T00:00:00Z"
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

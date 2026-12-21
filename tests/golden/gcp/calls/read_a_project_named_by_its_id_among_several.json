@@ -1,0 +1,40 @@
+{
+  "answer": "{}",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "project": "my-project-5678",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-dev",
+      "tools",
+      [
+        "gcp_compute_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-dev (compute:GET zones): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [],
+      "url": "https://compute.googleapis.com/compute/v1/projects/my-project-5678/zones"
+    }
+  ],
+  "tokens_minted": 1
+}

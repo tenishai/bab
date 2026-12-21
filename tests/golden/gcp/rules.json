@@ -1,0 +1,1063 @@
+[
+  {
+    "opens": [
+      {
+        "allow": [
+          "aggregated/*",
+          "global/*",
+          "global/*/*",
+          "global/images/family/*",
+          "global/networks/*/getEffectiveFirewalls",
+          "zones",
+          "zones/*",
+          "zones/*/*",
+          "zones/*/*/*",
+          "regions",
+          "regions/*",
+          "regions/*/*",
+          "regions/*/*/*",
+          "regions/*/routers/*/getRouterStatus"
+        ],
+        "base": "https://compute.googleapis.com/compute/v1/projects/{project}",
+        "deny": [
+          "zones/*/instances/*/serialPort",
+          "zones/*/instances/*/screenshot",
+          "zones/*/instances/*/getGuestAttributes"
+        ],
+        "examples": [
+          {
+            "about": "Instances in every zone. Add a filter such as status = \"RUNNING\".",
+            "path": "aggregated/instances",
+            "query": {
+              "fields": "items/*/instances(name,zone,machineType,status,networkInterfaces(networkIP,network,accessConfigs/natIP),labels),nextPageToken",
+              "maxResults": 100
+            }
+          },
+          {
+            "about": "VPC networks: mode, peerings, how many subnetworks.",
+            "path": "global/networks",
+            "query": {
+              "fields": "items(name,autoCreateSubnetworks,subnetworks,mtu,peerings/name),nextPageToken"
+            }
+          },
+          {
+            "about": "Subnetworks in every region: ranges and private Google access.",
+            "path": "aggregated/subnetworks",
+            "query": {
+              "fields": "items/*/subnetworks(name,region,network,ipCidrRange,secondaryIpRanges/ipCidrRange,privateIpGoogleAccess,purpose),nextPageToken"
+            }
+          },
+          {
+            "about": "Firewall rules. Add a filter such as direction = \"INGRESS\".",
+            "path": "global/firewalls",
+            "query": {
+              "fields": "items(name,network,direction,priority,disabled,sourceRanges,destinationRanges,targetTags,allowed,denied),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "metadata.items",
+          "properties.metadata",
+          "sharedsecret",
+          "sharedsecrethash",
+          "privatekey",
+          "rawkey",
+          "rsaencryptedkey",
+          "md5authenticationkeys.key",
+          "pairingkey"
+        ],
+        "service": "compute",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_compute_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations/*/clusters",
+          "locations/*/clusters/*",
+          "locations/*/clusters/*/nodePools",
+          "locations/*/clusters/*/nodePools/*",
+          "locations/*/operations",
+          "locations/*/operations/*",
+          "locations/*/serverConfig"
+        ],
+        "base": "https://container.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Clusters in every location, with their node pools.",
+            "path": "locations/-/clusters",
+            "query": {
+              "fields": "clusters(name,location,status,currentMasterVersion,currentNodeCount,network,subnetwork,privateClusterConfig/enablePrivateNodes,autopilot/enabled,releaseChannel/channel,nodePools(name,version,status,initialNodeCount,config(machineType,spot,preemptible),autoscaling,locations)),missingZones"
+            }
+          },
+          {
+            "about": "One cluster in detail: name its region or zone and the cluster.",
+            "path": "locations/us-central1/clusters/my-cluster",
+            "query": {
+              "fields": "name,location,status,currentMasterVersion,endpoint,clusterIpv4Cidr,servicesIpv4Cidr,masterAuthorizedNetworksConfig/cidrBlocks/cidrBlock,workloadIdentityConfig/workloadPool,addonsConfig,maintenancePolicy/window,resourceLabels,createTime"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "masterauth"
+        ],
+        "service": "container",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_gke_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations/*/services",
+          "locations/*/services/*",
+          "locations/*/services/*/revisions",
+          "locations/*/services/*/revisions/*",
+          "locations/*/jobs",
+          "locations/*/jobs/*",
+          "locations/*/jobs/*/executions",
+          "locations/*/jobs/*/executions/*",
+          "locations/*/jobs/*/executions/*/tasks",
+          "locations/*/jobs/*/executions/*/tasks/*",
+          "locations/*/operations",
+          "locations/*/operations/*"
+        ],
+        "base": "https://run.googleapis.com/v2/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Services in every region; name a region in place of - for one.",
+            "path": "locations/-/services",
+            "query": {
+              "fields": "services(name,uri,ingress,conditions(type,state),latestReadyRevision,template(containers/image,serviceAccount,scaling),traffic,updateTime),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "env.value"
+        ],
+        "service": "run",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_run_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations",
+          "locations/*/functions",
+          "locations/*/functions/*",
+          "locations/*/operations",
+          "locations/*/operations/*",
+          "locations/*/runtimes"
+        ],
+        "base": "https://cloudfunctions.googleapis.com/v2/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Functions in every location; name a location in place of - for one.",
+            "path": "locations/-/functions",
+            "query": {
+              "fields": "functions(name,state,environment,buildConfig(runtime,entryPoint),serviceConfig(uri,availableMemory,timeoutSeconds,serviceAccountEmail,ingressSettings),eventTrigger/eventType,updateTime),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "environmentvariables"
+        ],
+        "service": "cloudfunctions",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_functions_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "b"
+        ],
+        "base": "https://storage.googleapis.com/storage/v1",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Buckets of the project. Add prefix for the ones whose name starts with it.",
+            "path": "b",
+            "query": {
+              "fields": "items(name,location,locationType,storageClass,iamConfiguration(uniformBucketLevelAccess/enabled,publicAccessPrevention),versioning/enabled,lifecycle/rule,retentionPolicy,labels,timeCreated),nextPageToken"
+            }
+          },
+          {
+            "about": "One bucket's full configuration: its name as prefix.",
+            "path": "b",
+            "query": {
+              "fields": "items(name,location,storageClass,iamConfiguration,versioning,lifecycle,retentionPolicy,encryption,logging,cors,website,softDeletePolicy,labels)",
+              "prefix": "my-bucket"
+            }
+          }
+        ],
+        "post": [],
+        "query": [
+          [
+            "project",
+            "{project}"
+          ]
+        ],
+        "redact": [],
+        "service": "storage",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_storage_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations",
+          "locations/*/repositories",
+          "locations/*/repositories/*",
+          "locations/*/repositories/*/dockerImages",
+          "locations/*/repositories/*/packages",
+          "locations/*/repositories/*/packages/*",
+          "locations/*/repositories/*/packages/*/versions",
+          "locations/*/repositories/*/packages/*/tags"
+        ],
+        "base": "https://artifactregistry.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Repositories in every location; name a location in place of - for one.",
+            "path": "locations/-/repositories",
+            "query": {
+              "fields": "repositories(name,format,mode,description,sizeBytes,cleanupPolicies,dockerConfig/immutableTags,updateTime),nextPageToken"
+            }
+          },
+          {
+            "about": "The images of one Docker repository.",
+            "path": "locations/us-central1/repositories/my-repository/dockerImages",
+            "query": {
+              "fields": "dockerImages(uri,tags,imageSizeBytes,uploadTime),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "artifactregistry",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_artifactregistry_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "instances",
+          "instances/*",
+          "instances/*/databases",
+          "instances/*/databases/*",
+          "instances/*/backupRuns",
+          "instances/*/backupRuns/*",
+          "operations",
+          "operations/*",
+          "tiers"
+        ],
+        "base": "https://sqladmin.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Instances: engine, tier, state, addresses, backups.",
+            "path": "instances",
+            "query": {
+              "fields": "items(name,databaseVersion,region,state,settings(tier,availabilityType,dataDiskSizeGb,ipConfiguration/privateNetwork,backupConfiguration/enabled,deletionProtectionEnabled,userLabels),ipAddresses),nextPageToken"
+            }
+          },
+          {
+            "about": "The backups of one instance.",
+            "path": "instances/my-instance/backupRuns",
+            "query": {
+              "fields": "items(id,status,type,startTime,endTime,error),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "password",
+          "clientkey",
+          "privatekey"
+        ],
+        "service": "sqladmin",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_sql_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "datasets",
+          "datasets/*",
+          "datasets/*/tables",
+          "datasets/*/tables/*",
+          "datasets/*/routines",
+          "datasets/*/routines/*",
+          "datasets/*/models",
+          "datasets/*/models/*",
+          "jobs",
+          "jobs/*"
+        ],
+        "base": "https://bigquery.googleapis.com/bigquery/v2/projects/{project}",
+        "deny": [
+          "**/data",
+          "queries",
+          "queries/**"
+        ],
+        "examples": [
+          {
+            "about": "Datasets of the project.",
+            "path": "datasets",
+            "query": {
+              "fields": "datasets(datasetReference/datasetId,location,friendlyName,labels),nextPageToken"
+            }
+          },
+          {
+            "about": "The tables of one dataset. One table (datasets/my_dataset/tables/my_table) adds its schema.",
+            "path": "datasets/my_dataset/tables",
+            "query": {
+              "fields": "tables(tableReference/tableId,type,creationTime,expirationTime,labels),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "bigquery",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_bigquery_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "instanceConfigs",
+          "instanceConfigs/*",
+          "instances",
+          "instances/*",
+          "instances/*/databases",
+          "instances/*/databases/*",
+          "instances/*/backups",
+          "instances/*/backups/*"
+        ],
+        "base": "https://spanner.googleapis.com/v1/projects/{project}",
+        "deny": [
+          "**/sessions",
+          "**/sessions/**"
+        ],
+        "examples": [
+          {
+            "about": "Instances: configuration, size, state.",
+            "path": "instances",
+            "query": {
+              "fields": "instances(name,displayName,config,nodeCount,processingUnits,state,edition,labels),nextPageToken"
+            }
+          },
+          {
+            "about": "The databases of one instance.",
+            "path": "instances/my-instance/databases",
+            "query": {
+              "fields": "databases(name,state,createTime,databaseDialect),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "spanner",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_spanner_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations",
+          "locations/*/instances",
+          "locations/*/instances/*",
+          "locations/*/clusters",
+          "locations/*/clusters/*",
+          "locations/*/operations",
+          "locations/*/operations/*"
+        ],
+        "base": "https://redis.googleapis.com/v1/projects/{project}",
+        "deny": [
+          "**/authString"
+        ],
+        "examples": [
+          {
+            "about": "Instances in every location; name a location in place of - for one.",
+            "path": "locations/-/instances",
+            "query": {
+              "fields": "instances(name,locationId,tier,memorySizeGb,redisVersion,state,host,port,readEndpoint,authorizedNetwork,connectMode,authEnabled,transitEncryptionMode,labels),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "redis",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_memorystore_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "managedZones",
+          "managedZones/*",
+          "managedZones/*/rrsets",
+          "managedZones/*/rrsets/*/*",
+          "managedZones/*/changes",
+          "managedZones/*/changes/*",
+          "policies",
+          "policies/*",
+          "responsePolicies",
+          "responsePolicies/*",
+          "responsePolicies/*/rules"
+        ],
+        "base": "https://dns.googleapis.com/dns/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Managed zones: DNS name, visibility, name servers, DNSSEC.",
+            "path": "managedZones",
+            "query": {
+              "fields": "managedZones(name,dnsName,visibility,nameServers,dnssecConfig/state,privateVisibilityConfig/networks/networkUrl,description),nextPageToken"
+            }
+          },
+          {
+            "about": "The records of one zone. Add name and type for one record set.",
+            "path": "managedZones/my-zone/rrsets",
+            "query": {
+              "fields": "rrsets(name,type,ttl,rrdatas),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "dns",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_dns_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations/*/connectivityTests",
+          "locations/*/connectivityTests/*",
+          "locations/*/vpcFlowLogsConfigs",
+          "locations/*/vpcFlowLogsConfigs/*"
+        ],
+        "base": "https://networkmanagement.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Connectivity tests: source, destination, last result.",
+            "path": "locations/global/connectivityTests",
+            "query": {
+              "fields": "resources(name,protocol,source,destination,reachabilityDetails(result,verifyTime),updateTime),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "networkmanagement",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_network_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "serviceAccounts",
+          "serviceAccounts/*",
+          "roles",
+          "roles/*",
+          "locations/global/workloadIdentityPools",
+          "locations/global/workloadIdentityPools/*",
+          "locations/global/workloadIdentityPools/*/providers",
+          "locations/global/workloadIdentityPools/*/providers/*"
+        ],
+        "base": "https://iam.googleapis.com/v1/projects/{project}",
+        "deny": [
+          "**/keys",
+          "**/keys/**"
+        ],
+        "examples": [
+          {
+            "about": "Service accounts of the project. Never their keys.",
+            "path": "serviceAccounts",
+            "query": {
+              "fields": "accounts(email,displayName,description,disabled,uniqueId),nextPageToken"
+            }
+          },
+          {
+            "about": "Custom roles defined in the project, with the permissions each includes.",
+            "path": "roles",
+            "query": {
+              "fields": "roles(name,title,stage,description,deleted,includedPermissions),nextPageToken",
+              "view": "FULL"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "iam",
+        "tools": []
+      },
+      {
+        "allow": [],
+        "base": "https://cloudresourcemanager.googleapis.com/v3",
+        "deny": [],
+        "examples": [
+          {
+            "about": "The project's own IAM policy: each role and its members. What a folder or organization above grants is not in it.",
+            "path": "projects/{project}:getIamPolicy",
+            "query": {
+              "fields": "bindings(role,members,condition/expression)"
+            }
+          }
+        ],
+        "post": [
+          [
+            "projects/{project}:getIamPolicy",
+            {
+              "options": {
+                "requestedPolicyVersion": 3
+              }
+            }
+          ]
+        ],
+        "query": [],
+        "redact": [],
+        "service": "cloudresourcemanager",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_iam_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "locations",
+          "locations/*/keyRings",
+          "locations/*/keyRings/*",
+          "locations/*/keyRings/*/cryptoKeys",
+          "locations/*/keyRings/*/cryptoKeys/*",
+          "locations/*/keyRings/*/cryptoKeys/*/cryptoKeyVersions",
+          "locations/*/keyRings/*/cryptoKeys/*/cryptoKeyVersions/*",
+          "locations/*/keyRings/*/importJobs",
+          "locations/*/keyRings/*/importJobs/*"
+        ],
+        "base": "https://cloudkms.googleapis.com/v1/projects/{project}",
+        "deny": [
+          "**/publicKey"
+        ],
+        "examples": [
+          {
+            "about": "Key rings in one location (a region, global, us, eu or asia).",
+            "path": "locations/us-central1/keyRings",
+            "query": {
+              "fields": "keyRings(name,createTime),nextPageToken"
+            }
+          },
+          {
+            "about": "The keys of one key ring: purpose, algorithm, primary version, rotation.",
+            "path": "locations/us-central1/keyRings/my-key-ring/cryptoKeys",
+            "query": {
+              "fields": "cryptoKeys(name,purpose,versionTemplate(algorithm,protectionLevel),primary(name,state),rotationPeriod,nextRotationTime,createTime,labels),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "cloudkms",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_kms_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "secrets",
+          "secrets/*",
+          "secrets/*/versions",
+          "secrets/*/versions/*"
+        ],
+        "base": "https://secretmanager.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Secrets: names, labels, replication, rotation. Never a value.",
+            "path": "secrets",
+            "query": {
+              "fields": "secrets(name,createTime,labels,replication,rotation,expireTime),nextPageToken"
+            }
+          },
+          {
+            "about": "The versions of one secret: number, state, created.",
+            "path": "secrets/my-secret/versions",
+            "query": {
+              "fields": "versions(name,state,createTime,destroyTime),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "secretmanager",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_secretmanager_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "sources",
+          "sources/*/findings",
+          "sources/*/locations/*/findings"
+        ],
+        "base": "https://securitycenter.googleapis.com/v2/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Active findings that are not muted, newest first. Change the filter for others.",
+            "path": "sources/-/findings",
+            "query": {
+              "fields": "listFindingsResults(finding(name,category,severity,state,findingClass,resourceName,description,eventTime,createTime,externalUri),resource/type),nextPageToken",
+              "filter": "state=\"ACTIVE\" AND NOT mute=\"MUTED\"",
+              "orderBy": "eventTime desc",
+              "pageSize": 100
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "securitycenter",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_securitycenter_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "projects/{project}:searchAllResources",
+          "projects/{project}:searchAllIamPolicies"
+        ],
+        "base": "https://cloudasset.googleapis.com/v1",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Search the project's resources: a query such as name:web, labels.env:prod or state:RUNNING, and assetTypes to narrow.",
+            "path": "projects/{project}:searchAllResources",
+            "query": {
+              "assetTypes": [
+                "compute.googleapis.com/Instance"
+              ],
+              "fields": "results(name,assetType,displayName,location,state,description,parentFullResourceName,labels,createTime,updateTime),nextPageToken",
+              "pageSize": 100,
+              "query": "name:web"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "versionedresources"
+        ],
+        "service": "cloudasset",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_asset_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "logs",
+          "sinks",
+          "sinks/*",
+          "exclusions",
+          "exclusions/*",
+          "metrics",
+          "metrics/*",
+          "locations/*/buckets",
+          "locations/*/buckets/*",
+          "locations/*/buckets/*/views",
+          "locations/*/buckets/*/views/*"
+        ],
+        "base": "https://logging.googleapis.com/v2/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "The names of the logs the project has.",
+            "path": "logs",
+            "query": {
+              "pageSize": 200
+            }
+          },
+          {
+            "about": "Sinks: where logs are routed, and by which filter.",
+            "path": "sinks",
+            "query": {
+              "fields": "sinks(name,destination,filter,disabled),nextPageToken"
+            }
+          },
+          {
+            "about": "Log buckets in every location, with their retention.",
+            "path": "locations/-/buckets",
+            "query": {
+              "fields": "buckets(name,retentionDays,locked,lifecycleState),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "logging",
+        "tools": [
+          "logs"
+        ]
+      }
+    ],
+    "permission": "gcp_logging_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "metricDescriptors",
+          "metricDescriptors/**",
+          "monitoredResourceDescriptors",
+          "monitoredResourceDescriptors/*",
+          "alertPolicies",
+          "alertPolicies/*",
+          "notificationChannels",
+          "notificationChannels/*",
+          "notificationChannelDescriptors",
+          "groups",
+          "groups/*",
+          "groups/*/members",
+          "uptimeCheckConfigs",
+          "uptimeCheckConfigs/*",
+          "services",
+          "services/*",
+          "services/*/serviceLevelObjectives",
+          "services/*/serviceLevelObjectives/*",
+          "snoozes",
+          "snoozes/*"
+        ],
+        "base": "https://monitoring.googleapis.com/v3/projects/{project}",
+        "deny": [
+          "timeSeries",
+          "timeSeries/**"
+        ],
+        "examples": [
+          {
+            "about": "Metric types whose name starts with a prefix: type, kind, unit, label keys.",
+            "path": "metricDescriptors",
+            "query": {
+              "fields": "metricDescriptors(type,metricKind,valueType,unit,description,labels/key),nextPageToken",
+              "filter": "metric.type = starts_with(\"compute.googleapis.com/instance/\")",
+              "pageSize": 100
+            }
+          },
+          {
+            "about": "Alert policies: each condition's filter or query, comparison, threshold and duration.",
+            "path": "alertPolicies",
+            "query": {
+              "fields": "alertPolicies(name,displayName,enabled,severity,combiner,conditions,notificationChannels,userLabels),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "labels.auth_token",
+          "labels.password",
+          "labels.service_key",
+          "password",
+          "httpcheck.headers"
+        ],
+        "service": "monitoring",
+        "tools": [
+          "metrics"
+        ]
+      },
+      {
+        "allow": [
+          "dashboards",
+          "dashboards/*"
+        ],
+        "base": "https://monitoring.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Dashboards of the project.",
+            "path": "dashboards",
+            "query": {
+              "fields": "dashboards(name,displayName),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "monitoring",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_monitoring_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "groupStats",
+          "events",
+          "groups/*"
+        ],
+        "base": "https://clouderrorreporting.googleapis.com/v1beta1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "The top error groups over a period, with a trend. timedCountDuration goes with the period: 300s for PERIOD_1_HOUR, 900s for PERIOD_6_HOURS, 3600s for PERIOD_1_DAY, 21600s for PERIOD_1_WEEK, 86400s for PERIOD_30_DAYS. order is COUNT_DESC, LAST_SEEN_DESC, CREATED_DESC or AFFECTED_USERS_DESC. Add serviceFilter.service for one service. A group shows one message for all its variants, and the last trend bucket is partial.",
+            "path": "groupStats",
+            "query": {
+              "fields": "errorGroupStats(group(groupId,resolutionStatus),count,affectedUsersCount,firstSeenTime,lastSeenTime,affectedServices,numAffectedServices,representative(message,eventTime,context/reportLocation),timedCounts/count),nextPageToken,timeRangeBegin",
+              "order": "COUNT_DESC",
+              "pageSize": 10,
+              "timeRange.period": "PERIOD_1_DAY",
+              "timedCountDuration": "3600s"
+            }
+          },
+          {
+            "about": "Recent events of one group (a groupId from groupStats), newest first. An older group looks empty in a short period: try PERIOD_1_WEEK or PERIOD_30_DAYS.",
+            "path": "events",
+            "query": {
+              "fields": "errorEvents(eventTime,serviceContext,message),nextPageToken",
+              "groupId": "the-group-id",
+              "pageSize": 10,
+              "timeRange.period": "PERIOD_1_DAY"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "clouderrorreporting",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_errorreporting_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "topics",
+          "topics/*",
+          "topics/*/subscriptions",
+          "topics/*/snapshots",
+          "subscriptions",
+          "subscriptions/*",
+          "snapshots",
+          "snapshots/*",
+          "schemas",
+          "schemas/*"
+        ],
+        "base": "https://pubsub.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Topics: retention, encryption key, schema. Never messages.",
+            "path": "topics",
+            "query": {
+              "fields": "topics(name,messageRetentionDuration,kmsKeyName,schemaSettings/schema,state,labels),nextPageToken"
+            }
+          },
+          {
+            "about": "Subscriptions: topic, how they deliver, deadlines, dead-letter topic, state.",
+            "path": "subscriptions",
+            "query": {
+              "fields": "subscriptions(name,topic,pushConfig/oidcToken/serviceAccountEmail,bigqueryConfig/table,cloudStorageConfig/bucket,ackDeadlineSeconds,messageRetentionDuration,retainAckedMessages,filter,deadLetterPolicy/deadLetterTopic,enableMessageOrdering,enableExactlyOnceDelivery,state,detached,labels),nextPageToken"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "pushendpoint"
+        ],
+        "service": "pubsub",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_pubsub_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "jobs",
+          "jobs:aggregated",
+          "jobs/*",
+          "jobs/*/metrics",
+          "jobs/*/messages",
+          "locations/*/jobs",
+          "locations/*/jobs/*",
+          "locations/*/jobs/*/metrics",
+          "locations/*/jobs/*/messages"
+        ],
+        "base": "https://dataflow.googleapis.com/v1b3/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Jobs in every region. filter is ALL, ACTIVE or TERMINATED. One region: locations/us-central1/jobs.",
+            "path": "jobs:aggregated",
+            "query": {
+              "fields": "jobs(id,name,type,currentState,currentStateTime,createTime,location,labels),nextPageToken",
+              "filter": "ACTIVE"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [
+          "sdkpipelineoptions",
+          "displaydata",
+          "workerpools.metadata"
+        ],
+        "service": "dataflow",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_dataflow_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "projects/{project}"
+        ],
+        "base": "https://cloudresourcemanager.googleapis.com/v3",
+        "deny": [],
+        "examples": [
+          {
+            "about": "The project itself: number, display name, state, parent folder or organization, labels.",
+            "path": "projects/{project}",
+            "query": {
+              "fields": "name,projectId,displayName,state,parent,labels,createTime"
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "cloudresourcemanager",
+        "tools": []
+      },
+      {
+        "allow": [
+          "services",
+          "services/*"
+        ],
+        "base": "https://serviceusage.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "The Google APIs and services enabled in the project.",
+            "path": "services",
+            "query": {
+              "fields": "services(config(name,title)),nextPageToken",
+              "filter": "state:ENABLED",
+              "pageSize": 200
+            }
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "serviceusage",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_resourcemanager_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [
+          "billingInfo"
+        ],
+        "base": "https://cloudbilling.googleapis.com/v1/projects/{project}",
+        "deny": [],
+        "examples": [
+          {
+            "about": "Whether billing is on for the project, and the billing account it is linked to.",
+            "path": "billingInfo",
+            "query": {}
+          }
+        ],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "cloudbilling",
+        "tools": []
+      }
+    ],
+    "permission": "gcp_billing_read"
+  }
+]

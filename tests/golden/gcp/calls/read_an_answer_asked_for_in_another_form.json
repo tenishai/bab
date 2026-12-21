@@ -1,0 +1,29 @@
+{
+  "answer": "alt=media asks Google for something other than JSON; no permission in the room allows it",
+  "call": {
+    "arguments": {
+      "path": "zones",
+      "query": {
+        "ALT": "media"
+      },
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "alt=media asks Google for something other than JSON; no permission in the room allows it",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}

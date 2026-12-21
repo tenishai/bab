@@ -1,0 +1,76 @@
+{
+  "answer": "{\"project\": \"my-project-1234\", \"from\": \"2026-10-26T12:00:00Z\", \"to\": \"2026-10-27T12:00:00Z\", \"minutes\": 1440, \"step_seconds\": 720, \"series\": [{\"metric\": \"compute.googleapis.com/instance/cpu/utilization\", \"metric_labels\": {\"instance_name\": \"web-1\"}, \"resource_type\": \"gce_instance\", \"resource_labels\": {\"zone\": \"us-central1-a\"}, \"kind\": \"GAUGE\", \"value_type\": \"DOUBLE\", \"unit\": \"10^2.%\", \"points\": [{\"time\": \"2026-10-27T12:00:00Z\", \"value\": 0.25}, {\"time\": \"2026-10-27T11:59:00Z\", \"value\": 7}, {\"time\": \"2026-10-27T11:58:00Z\", \"value\": {\"count\": \"3\", \"mean\": 1.5}}, {\"time\": \"2026-10-27T11:57:00Z\", \"value\": true}, {\"time\": \"2026-10-27T11:56:00Z\", \"value\": \"up\"}]}], \"count\": 1, \"more_series\": true, \"nextPageToken\": \"more\"}",
+  "call": {
+    "arguments": {
+      "aligner": "align_max",
+      "filter": "metric.type = \"compute.googleapis.com/instance/cpu/utilization\"",
+      "limit": 1,
+      "minutes": 100000,
+      "page_token": "more",
+      "step_seconds": 5
+    },
+    "tool": "metrics"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_monitoring_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.metrics by ledger on gcp-prod (monitoring:timeSeries.list): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [
+        [
+          "filter",
+          "metric.type = \"compute.googleapis.com/instance/cpu/utilization\""
+        ],
+        [
+          "interval.startTime",
+          "2026-10-26T12:00:00Z"
+        ],
+        [
+          "interval.endTime",
+          "2026-10-27T12:00:00Z"
+        ],
+        [
+          "aggregation.alignmentPeriod",
+          "720s"
+        ],
+        [
+          "aggregation.perSeriesAligner",
+          "ALIGN_MAX"
+        ],
+        [
+          "view",
+          "FULL"
+        ],
+        [
+          "pageSize",
+          "120"
+        ],
+        [
+          "pageToken",
+          "more"
+        ]
+      ],
+      "url": "https://monitoring.googleapis.com/v3/projects/my-project-1234/timeSeries"
+    }
+  ],
+  "tokens_minted": 1
+}

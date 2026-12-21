@@ -1,0 +1,17 @@
+{
+  "answer": "filter must be one complete Logging query on one line: balanced parentheses and quotes, no comments",
+  "call": {
+    "arguments": {
+      "filter": "severity>=ERROR) OR (timestamp >= \"2020-01-01T00:00:00Z\""
+    },
+    "tool": "logs"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.logs by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

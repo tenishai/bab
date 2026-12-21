@@ -1,0 +1,18 @@
+{
+  "answer": "aligner must be one of ALIGN_MEAN, ALIGN_MAX, ALIGN_MIN, ALIGN_SUM, ALIGN_RATE, ALIGN_DELTA, ALIGN_COUNT, ALIGN_PERCENTILE_50, ALIGN_PERCENTILE_95, ALIGN_PERCENTILE_99",
+  "call": {
+    "arguments": {
+      "aligner": "ALIGN_NONE",
+      "filter": "metric.type = \"compute.googleapis.com/instance/cpu/utilization\""
+    },
+    "tool": "metrics"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.metrics by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

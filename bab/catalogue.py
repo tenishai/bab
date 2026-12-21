@@ -72,6 +72,10 @@ class Vendor:
     kind: str = "service"
     label: str = ""
     account: str = ""  # cloud only: "account" | "project" | "subscription"
+    # What the vendor's API is like, for a toolset that is built from the catalogue
+    # (bab/service/rest.py): the mapping under `vendors.<name>.rest`, kept as it was
+    # written. Nothing in this module reads it, and no route shows it.
+    rest: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -200,7 +204,11 @@ class Catalogue:
             kind = str(spec.get("kind", "service"))
             if kind not in VENDOR_KINDS:
                 raise CatalogueError(f"vendor {vname!r}: kind must be one of {VENDOR_KINDS}, got {kind!r}")
-            vendors.append(Vendor(str(vname), kind, str(spec.get("label") or vname), str(spec.get("account") or "")))
+            rest = spec.get("rest") or {}
+            if not isinstance(rest, dict):
+                raise CatalogueError(f"vendor {vname!r}: rest must be a mapping")
+            vendors.append(Vendor(str(vname), kind, str(spec.get("label") or vname), str(spec.get("account") or ""),
+                                  dict(rest)))
         log.debug("catalogue: %d levels, %d actions, %d vendors", len(resources), len(actions), len(vendors))
         return cls(resources, tuple(actions), tuple(tiers), tuple(vendors))
 

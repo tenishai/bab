@@ -1,0 +1,17 @@
+{
+  "answer": "path is the part of the address after the service's base, e.g. aggregated/instances; gcp.projects lists the paths you can read",
+  "call": {
+    "arguments": {
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on - (-): invalid in <n>ms"
+  ],
+  "refused": [],
+  "sent": [],
+  "tokens_minted": 0
+}

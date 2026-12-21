@@ -1,0 +1,51 @@
+{
+  "answer": "{\"items\": [{\"name\": \"logs-2026\"}]}",
+  "call": {
+    "arguments": {
+      "path": "b",
+      "query": {
+        "prefix": "logs-"
+      },
+      "service": "storage"
+    },
+    "tool": "read"
+  },
+  "is_error": false,
+  "leases": [
+    [
+      "ledger",
+      "gcp-prod",
+      "tools",
+      [
+        "gcp_storage_read"
+      ]
+    ]
+  ],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (storage:GET b): ok in <n>ms"
+  ],
+  "refused": [],
+  "sent": [
+    {
+      "body": null,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "Bearer ya29.leased-1",
+        "user-agent": "bab-tools"
+      },
+      "method": "GET",
+      "query": [
+        [
+          "prefix",
+          "logs-"
+        ],
+        [
+          "project",
+          "my-project-1234"
+        ]
+      ],
+      "url": "https://storage.googleapis.com/storage/v1/b"
+    }
+  ],
+  "tokens_minted": 1
+}

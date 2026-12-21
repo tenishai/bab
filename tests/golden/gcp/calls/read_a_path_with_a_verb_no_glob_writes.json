@@ -1,0 +1,26 @@
+{
+  "answer": "none of the permissions you hold on gcp-prod (gcp_compute_read) opens zones/us-central1-a/instances/web-1:setLabels on compute; gcp.projects lists the paths they open",
+  "call": {
+    "arguments": {
+      "path": "zones/us-central1-a/instances/web-1:setLabels",
+      "service": "compute"
+    },
+    "tool": "read"
+  },
+  "is_error": true,
+  "leases": [],
+  "log": [
+    "tool gcp.read by ledger on gcp-prod (compute): refused in <n>ms"
+  ],
+  "refused": [
+    {
+      "agent": "ledger",
+      "integration": "gcp-prod",
+      "reason": "none of the permissions you hold on gcp-prod (gcp_compute_read) opens zones/us-central1-a/instances/web-1:setLabels on compute; gcp.projects lists the paths they open",
+      "tool": "read",
+      "toolset": "gcp"
+    }
+  ],
+  "sent": [],
+  "tokens_minted": 0
+}
