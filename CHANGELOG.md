@@ -6,6 +6,50 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The service serves tools of its own, and AWS is the first.** bab mints every cloud
+  credential, so a tool that runs inside bab takes the agent's lease in process and the
+  credential stays in the service. `BAB_TOOLS` names the toolsets that are on, comma
+  separated, none by default; `aws` is the one there is. Each is an MCP server at
+  `POST /tools/{toolset}`: one JSON-RPC message a POST, answered as JSON, with no session
+  and no stream. It answers `initialize`, `ping`, `tools/list` and `tools/call`, takes a
+  `notifications/*` message with 202, and answers any other method with -32601. GET and
+  DELETE are 405. Every method needs the agent's own token as a gateway forwards it, the
+  way a carried call does (`BAB_PROXY_TOKEN_AUDIENCE`): 401 without one, 501 while no
+  audience is set, 404 for a toolset that is not on. The gateway in front says which agent
+  sees which tool.
+  A tool's lease is the lease `POST /leases` gives: the same grant checks, the same cached
+  credential, the same ledger row, marked `via: "tools"`. A lease a tool took is used
+  again by the same agent on the same integration for 5 seconds. What a tool will not do
+  for the agent is a normal result, `isError: true` with one sentence the model reads, and
+  one `tool.refused` event `{agent, toolset, tool, integration, reason}` for the room's
+  audit. Each call writes one log line (agent, toolset, tool, integration, operation,
+  outcome, milliseconds) and never an argument or an answer. An answer longer than 80,000
+  characters is cut, with a note.
+  Tool calls run on a thread pool of their own, `BAB_TOOLS_WORKERS` threads (default 8),
+  so the health route keeps answering while a vendor is slow. A call that finds every
+  thread taken is answered at once with a result that says the service is busy.
+  `GET /tools/cards` (console) lists the toolsets that are on as
+  `{"cards": [{name, path, card}]}`, each card `{handler, description, required_scope,
+  labels, tools: [{name, description, permissions, risk}]}`.
+- **AWS as tools: `whoami`, `call`, `operations`, `cloudtrail_lake_query`.** `call` runs
+  one AWS API action on an account the agent holds, on the agent's own session, which the
+  minter has narrowed to the agent's permissions there. Three things are settled before
+  AWS and answered in a sentence: an action on the minter's data deny list
+  (`DATA_PLANE_DENY`), an action that returns a credential, and an action that is not a
+  read when the lease holds no permission above the read tier (the catalogue's tier
+  decides). A session is used only when a session policy narrows it: when none of the
+  permissions held lists IAM actions (`extra.iam`), no session is asked for. `account` is
+  the integration's id or the 12-digit AWS account id, and may be left out by an agent
+  that holds one account. `whoami` with no account lists every account the agent holds
+  with its id, name and permissions; with one, it adds the role and session name its
+  calls show up as. `operations` lists a service's actions or one action's parameters
+  from the SDK's own model, with no lease. `cloudtrail_lake_query` starts one SELECT,
+  waits up to 45 seconds and returns up to 200 rows. A session AWS says has ended is
+  dropped and asked for once more. With `aws` in `BAB_TOOLS` and botocore not installed
+  (the `[aws]` extra), the service stops at start with one line.
+
 ## [0.4.40] - 2026-12-21
 
 ### Added

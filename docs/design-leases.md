@@ -369,6 +369,31 @@ closed). Leases already held keep working until they expire, which is the
 only buffer and is bounded by the lease length. This answers issue #8,
 question 4: on the tool path, deny.
 
+## Tools bab serves itself
+
+bab mints every cloud credential, so a cloud's tools can run inside bab: the
+tool takes the agent's lease in process, calls the vendor, and answers the
+agent. The credential stays in the service. A gateway in front forwards the
+agent's own token and says which agent sees which tool.
+
+| setting | what it does |
+|---|---|
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. `aws` is the one there is |
+| `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
+| `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
+
+Each toolset is an MCP server at `POST /tools/<name>` (`/tools/aws`), one
+JSON-RPC message a POST, with no session. `GET /tools/cards` lists the
+toolsets that are on for the console. A tool's lease is the lease
+`POST /leases` gives, and its ledger row carries `via: tools`. What a tool
+will not do for an agent is a tool result with one sentence, and a
+`tool.refused` event in the ledger.
+
+The `aws` toolset has four tools: `whoami`, `call` (one AWS API action on an
+account the agent holds), `operations` (a service's actions and their
+parameters, from the SDK) and `cloudtrail_lake_query`. It needs botocore, the
+`[aws]` extra.
+
 ## Ledger and audit
 
 Postgres tables in bab's own database (next to OpenFGA's, on the room's

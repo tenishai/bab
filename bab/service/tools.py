@@ -1,0 +1,362 @@
+"""bab's own tools: a vendor's API as an MCP server that bab serves itself.
+
+bab mints every credential, so a tool that runs here takes its lease in process and
+the credential stays in this process: the tool calls the vendor and answers the agent.
+A gateway in front forwards the agent's own token, as it does for a carried call, and
+says which agent may see which tool.
+
+A toolset is declared once (`Toolset`, `Tool`). `tools/list`, the cards the room reads
+and the tests all read that one declaration. `mount` puts the toolsets a service was
+started with on `POST /tools/{toolset}` and lists them on `GET /tools/cards`.
+"""
+
+import asyncio
+import importlib
+import json
+import logging
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Request as HttpRequest
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, Response
+
+from bab.catalogue import Catalogue
+from bab.door import rfc3339
+from bab.service.app import LeaseBody, _field, _said_once, _SaidTwice, child_key, mcp_error
+from bab.service.identity import Caller, IdentityError
+from bab.service.ledger import Integration, Ledger
+
+log = logging.getLogger(__name__)
+
+# The toolsets bab has, by the name `BAB_TOOLS` turns one on with, and the module each lives
+# in. A module is imported only when its toolset is on, so what it needs (botocore for aws)
+# is needed only then.
+OWN = {"aws": "bab.service.tools_aws"}
+# The MCP versions this server speaks, newest first. `initialize` echoes the caller's when
+# it is one of these and answers the newest otherwise.
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+# One answer is at most this many characters; past it the head is returned with a note.
+OUTPUT_CAP = 80_000
+# A lease a tool took is used again for this long by the same agent on the same
+# integration, so a burst of calls is one grant check and not one per call.
+RECHECK_SECONDS = 5.0
+DEFAULT_WORKERS = 8
+REASON_MAX = 300
+BUSY = "the permission service is busy with other tool calls; try again in a moment"
+ANY = ("*",)
+
+
+class ToolError(Exception):
+    """A tool's own answer that is not a result: one sentence the model reads."""
+
+    outcome = "failed"
+
+    def __init__(self, said: str, outcome: str | None = None):
+        super().__init__(said)
+        if outcome:
+            self.outcome = outcome
+
+
+class Refused(ToolError):
+    """The agent may not do this: it does not hold it, or no permission allows it.
+    The one kind of answer the ledger records (`tool.refused`)."""
+
+    outcome = "refused"
+
+
+class Invalid(ToolError):
+    """The call cannot be read: a missing or misspelled argument."""
+
+    outcome = "invalid"
+
+
+class Failed(ToolError):
+    """The vendor refused the call or could not be reached."""
+
+
+class ToolsetError(ValueError):
+    """A toolset that was asked for cannot be served."""
+
+
+@dataclass
+class Call:
+    """What a tool's `run` is handed. `lease(integration, fresh=False)` is the agent's own
+    lease, taken in process, and `held(vendor)` the vendor's rows the agent holds a grant on.
+    A tool says which integration and which operation the call was for by setting the two
+    fields; they go in the log line and nowhere else."""
+
+    agent: str
+    arguments: dict
+    catalogue: Catalogue
+    lease: Callable[..., dict]
+    held: Callable[[str], list[dict]]
+    integration: str | None = None
+    operation: str | None = None
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    input_schema: dict
+    run: Callable[[Call], Any]
+    permissions: tuple[str, ...] = ANY  # ("*",) = any of the vendor's permissions opens it
+    risk: str = "low"
+    scope: str | None = None  # None = the toolset's
+
+
+@dataclass(frozen=True)
+class Toolset:
+    name: str
+    vendor: str
+    scope: str
+    description: str
+    tools: tuple[Tool, ...]
+
+    def tool(self, name: str) -> Tool | None:
+        return next((t for t in self.tools if t.name == name), None)
+
+    def listed(self) -> list[dict]:
+        """`tools/list`."""
+        return [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in self.tools]
+
+    def card(self) -> dict:
+        """What the room reads to know the toolset: its tools, what opens each, how much
+        each can change."""
+        return {"handler": self.name, "description": self.description, "required_scope": self.scope,
+                "labels": {"vendor": self.vendor},
+                "tools": [{"name": t.name, "description": t.description, "permissions": list(t.permissions),
+                           "risk": t.risk,
+                           **({"required_scope": t.scope} if t.scope and t.scope != self.scope else {})}
+                          for t in self.tools]}
+
+
+def named(raw: str) -> tuple[str, ...]:
+    """The toolset names in a `BAB_TOOLS` value: comma separated, each once, in order."""
+    return tuple(dict.fromkeys(n.strip().lower() for n in raw.split(",") if n.strip()))
+
+
+def load(names) -> tuple[Toolset, ...]:
+    """The toolsets named, each imported and asked whether it can run here (`ready`).
+    One that is not bab's, or that lacks what it needs, is a `ToolsetError` with one line."""
+    found = []
+    for name in names:
+        if name not in OWN:
+            raise ToolsetError(f"BAB_TOOLS names {name!r}; the toolsets bab has are: {', '.join(sorted(OWN))}")
+        module = importlib.import_module(OWN[name])
+        ready = getattr(module, "ready", None)
+        if ready is not None:
+            ready()
+        found.append(module.TOOLSET)
+    return tuple(found)
+
+
+def bounded(text: str, cap: int = OUTPUT_CAP) -> str:
+    """An answer as it is, or its head and a note when it is too long for one turn."""
+    if len(text) <= cap:
+        return text
+    return json.dumps({"truncated": True, "characters": len(text), "head": text[:cap],
+                       "note": "the answer was too long and was cut; narrow the call, or page through it"})
+
+
+def lease_refusal(agent: str, integration: str, exc: HTTPException) -> str:
+    """A lease that was not given, as one sentence, the way the lease route a gateway asks
+    words it."""
+    detail = exc.detail
+    if isinstance(detail, str):
+        return detail
+    detail = detail if isinstance(detail, dict) else {}
+    waiting = ", ".join(detail.get("waiting_for_approval") or [])
+    if waiting:
+        return f"{agent} is waiting for approval of {waiting} on {integration}"
+    refused = ", ".join(detail.get("refused") or [])
+    if refused:
+        return f"{agent} does not hold {refused} on {integration}"
+    return f"{agent} holds nothing on {integration}"
+
+
+def _result(request_id, text: str, is_error: bool) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id,
+            "result": {"content": [{"type": "text", "text": text}], "isError": is_error}}
+
+
+def _rpc_error(request_id, code: int, said: str) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": said}}
+
+
+def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callable[[str], str] | None,
+          console: Callable[..., Caller], lease_for: Callable[..., dict], forget_live: Callable[[Any], None],
+          ledger: Ledger, cat: Catalogue, now: Callable[[], Any], workers: int = DEFAULT_WORKERS) -> None:
+    """Serve `toolsets` on `app`. `proxied_agent` is how a forwarded token becomes an agent
+    (None: no audience is set for such tokens, and every call answers 501); `lease_for` and
+    `forget_live` are the service's own, so a tool's lease is the lease any other caller
+    gets, with its ledger row marked `via: tools`."""
+    on = {t.name: t for t in toolsets}
+    if on and proxied_agent is None:
+        log.warning("BAB_TOOLS names %s and BAB_PROXY_TOKEN_AUDIENCE is not set: the tools answer 501", ", ".join(on))
+    workers = max(1, workers)
+    # Tool calls run on threads of their own, never the server's shared pool: a vendor that
+    # answers slowly then holds only these, and the health route keeps answering. `slots`
+    # counts the calls in flight; with none free a call is answered at once, not queued.
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bab-tools")
+    slots = threading.BoundedSemaphore(workers)
+    recent: dict[tuple[str, str], tuple[float, dict]] = {}
+    recent_lock = threading.Lock()
+
+    def held(agent: str, vendor: str) -> list[dict]:
+        """The vendor's rows `agent` holds an active grant on, read from the ledger the way
+        a lease reads them: each with its id, name, kind, the key that names it among its
+        organization's accounts, the catalogue permissions held, and the ones that wait
+        for a person's yes each time."""
+        cutoff = rfc3339(now())
+        names: dict[str, tuple[list[str], list[str]]] = {}
+        with ledger.session() as s:
+            for g in ledger.active_grants(s, agent):
+                if cat.action(g.permission) is None or (g.expires_at and g.expires_at <= cutoff):
+                    continue
+                names.setdefault(g.integration, ([], []))[1 if g.gated else 0].append(g.permission)
+            rows = []
+            for iid in sorted(names):
+                integ = s.get(Integration, iid)
+                if integ is None or integ.vendor != vendor:
+                    continue
+                spec = integ.spec or {}
+                rows.append({"id": iid, "name": str(spec.get("name") or iid), "kind": integ.kind,
+                             "key": child_key(spec), "permissions": names[iid][0], "waiting": names[iid][1]})
+        return rows
+
+    def lease(call: Call, integration: str, fresh: bool = False) -> dict:
+        """The agent's lease on `integration`, everything it holds there. `fresh` is for a
+        credential the vendor said has ended: what is cached for it is dropped, here and in
+        the service, and the lease is asked for again."""
+        key = (call.agent, integration)
+        call.integration = integration
+        at = time.monotonic()
+        with recent_lock:
+            for old in [k for k, (taken, _) in recent.items() if at - taken >= RECHECK_SECONDS]:
+                recent.pop(old, None)
+            hit = recent.pop(key, None) if fresh else recent.get(key)
+        if fresh:
+            forget_live([key])
+        elif hit is not None:
+            return hit[1]
+        try:
+            got = lease_for(call.agent, LeaseBody(integration=integration), "tools")
+        except HTTPException as exc:
+            said = lease_refusal(call.agent, integration, exc)
+            raise (Failed if exc.status_code >= 500 else Refused)(said) from None
+        call.integration = got["integration"]
+        with recent_lock:
+            recent[key] = (at, got)
+        return got
+
+    def run(toolset: Toolset, tool: Tool, agent: str, arguments: dict) -> tuple[str, bool]:
+        """One tool call, start to answer, on a thread of the tools' own. Writes the one
+        log line a call gets: who, what, on which integration, how it ended, how long it
+        took. Never an argument, a parameter or an answer."""
+        started = time.monotonic()
+        call = Call(agent=agent, arguments=arguments, catalogue=cat,
+                    lease=lambda integration, fresh=False: lease(call, integration, fresh),
+                    held=lambda vendor: held(agent, vendor))
+        try:
+            value = tool.run(call)
+            text, failed, outcome = bounded(value if isinstance(value, str) else json.dumps(value)), False, "ok"
+        except ToolError as exc:
+            text, failed, outcome = str(exc), True, exc.outcome
+            if isinstance(exc, Refused):
+                with ledger.session() as s:
+                    ledger.event(s, now(), "tool.refused", agent, agent=agent, toolset=toolset.name, tool=tool.name,
+                                 integration=call.integration, reason=text[:REASON_MAX])
+                    s.commit()
+        except Exception as exc:  # noqa: BLE001 - the model gets a sentence, and what went wrong may carry a parameter
+            said = f"{toolset.name}.{tool.name} failed: {exc.__class__.__name__}"
+            text, failed, outcome = said, True, f"error {exc.__class__.__name__}"
+        log.info("tool %s.%s by %s on %s (%s): %s in %dms", toolset.name, tool.name, agent,
+                 call.integration or "-", call.operation or "-", outcome, (time.monotonic() - started) * 1000)
+        return text, failed
+
+    async def call_tool(toolset: Toolset, agent: str, request_id, params) -> dict:
+        name = _field(params, "name") if isinstance(params, dict) else None
+        tool = toolset.tool(name) if isinstance(name, str) else None
+        if tool is None:
+            return _rpc_error(request_id, -32602, f"{toolset.name} has no tool {str(name)[:64]!r}")
+        arguments = _field(params, "arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return _rpc_error(request_id, -32602, "arguments is an object")
+        if not slots.acquire(blocking=False):
+            log.info("tool %s.%s by %s on - (-): busy in 0ms", toolset.name, tool.name, agent)
+            return _result(request_id, BUSY, True)
+
+        def work() -> tuple[str, bool]:
+            try:
+                return run(toolset, tool, agent, arguments)
+            finally:
+                slots.release()
+
+        try:
+            answer = asyncio.get_running_loop().run_in_executor(pool, work)
+        except RuntimeError:
+            slots.release()
+            raise
+        text, failed = await answer
+        return _result(request_id, text, failed)
+
+    @app.get("/tools/cards")
+    def tool_cards(_: Annotated[Caller, Depends(console)]):
+        """The toolsets that are on, as the room reads them: where each is served and its card."""
+        served = on if proxied_agent is not None else {}
+        return {"cards": [{"name": t.name, "path": f"/tools/{t.name}", "card": t.card()} for t in served.values()]}
+
+    @app.api_route("/tools/{toolset}", methods=["GET", "POST", "DELETE"])
+    async def own_tools(toolset: str, request: HttpRequest, authorization: str = Header(default="")):
+        """One toolset as an MCP server: one JSON-RPC message a POST, answered as JSON. It
+        keeps no session and opens no stream, so GET and DELETE are 405. Every method needs
+        the agent's forwarded token, `tools/list` included."""
+        if request.method != "POST":
+            return JSONResponse(status_code=405, headers={"Allow": "POST"},
+                                content=mcp_error(None, "this server takes POST and keeps no session"))
+        if proxied_agent is None:
+            return JSONResponse(status_code=501, content=mcp_error(
+                None, "this service is not set up to serve its own tools (BAB_PROXY_TOKEN_AUDIENCE)"))
+        try:
+            agent = await run_in_threadpool(proxied_agent, authorization)
+        except IdentityError as exc:
+            return JSONResponse(status_code=401, content=mcp_error(None, str(exc)))
+        served = on.get(toolset)
+        if served is None:
+            return JSONResponse(status_code=404, content=mcp_error(None, f"no toolset {toolset[:32]!r} is served here"))
+        try:
+            message = json.loads(await request.body(), object_pairs_hook=_said_once)
+            if not isinstance(message, dict):
+                return JSONResponse(status_code=400, content=_rpc_error(None, -32600, "one JSON-RPC message a POST"))
+            method, request_id, params = _field(message, "method"), _field(message, "id"), _field(message, "params")
+        except (_SaidTwice, RecursionError, ValueError):
+            return JSONResponse(status_code=400, content=_rpc_error(None, -32700, "the body is not JSON this server reads"))
+        asks = isinstance(request_id, (str, int, float)) and not isinstance(request_id, bool)
+        if not isinstance(method, str) or method.startswith("notifications/") or not asks:
+            # A notification, or an answer to something this server never asked: taken, not answered.
+            return Response(status_code=202)
+        try:
+            if method == "initialize":
+                asked = _field(params, "protocolversion") if isinstance(params, dict) else None
+                return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {
+                    "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": f"bab-{served.name}", "version": app.version}}})
+            if method == "ping":
+                return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            if method == "tools/list":
+                return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {"tools": served.listed()}})
+            if method == "tools/call":
+                return JSONResponse(await call_tool(served, agent, request_id, params))
+        except _SaidTwice:
+            return JSONResponse(status_code=400, content=_rpc_error(request_id, -32600, "a field is named more than once"))
+        return JSONResponse(_rpc_error(request_id, -32601, f"this server has no method {method[:64]!r}"))
