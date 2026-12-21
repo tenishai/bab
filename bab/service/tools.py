@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 # The toolsets bab has, by the name `BAB_TOOLS` turns one on with, and the module each lives
 # in. A module is imported only when its toolset is on, so what it needs (botocore for aws)
 # is needed only then.
-OWN = {"aws": "bab.service.tools_aws"}
+OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp"}
 # The MCP versions this server speaks, newest first. `initialize` echoes the caller's when
 # it is one of these and answers the newest otherwise.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -142,9 +142,11 @@ def named(raw: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(n.strip().lower() for n in raw.split(",") if n.strip()))
 
 
-def load(names) -> tuple[Toolset, ...]:
-    """The toolsets named, each imported and asked whether it can run here (`ready`).
-    One that is not bab's, or that lacks what it needs, is a `ToolsetError` with one line."""
+def load(names, cat: Catalogue | None = None) -> tuple[Toolset, ...]:
+    """The toolsets named, each imported and asked whether it can run here (`ready`), with
+    the catalogue the service was started on when there is one. One that is not bab's, or
+    that lacks what it needs (a package, or what the catalogue has to say for it), is a
+    `ToolsetError` with one line."""
     found = []
     for name in names:
         if name not in OWN:
@@ -152,7 +154,7 @@ def load(names) -> tuple[Toolset, ...]:
         module = importlib.import_module(OWN[name])
         ready = getattr(module, "ready", None)
         if ready is not None:
-            ready()
+            ready(cat)
         found.append(module.TOOLSET)
     return tuple(found)
 

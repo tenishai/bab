@@ -8,7 +8,9 @@
 # service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
 # `vendor` names the family; `group` is the vendor's own section; `extra` carries what a
-# minter needs (aws: IAM actions; gcp: roles; azure: role definitions). Read permissions
+# minter needs (aws: IAM actions; gcp: roles; azure: role definitions), and for gcp what
+# each permission opens to bab's own tools (`rest`, described where the gcp permissions
+# start). Read permissions
 # on a cloud are the service's Describe/Get/List surface; the AWS minter adds a standing
 # Deny for data-plane reads (object bodies, secret values, parameter values, table items,
 # queue messages) whatever a permission lists, so "read" here means configuration and
@@ -130,32 +132,533 @@ actions:
   - {name: aws_ec2_stop_instances, tier: destroy, vendor: aws, group: Compute, description: "Stop EC2 instances",
      extra: {iam: ["ec2:StopInstances"]}}
 
-  # ---- gcp: one read permission per service (a viewer role the minter binds for the lease) ----
-  - {name: gcp_compute_read, tier: read, vendor: gcp, group: Compute, description: "Compute Engine: instances, disks, networks, firewalls", extra: {roles: ["roles/compute.viewer"]}}
-  - {name: gcp_gke_read, tier: read, vendor: gcp, group: Compute, description: "GKE clusters and node pools", extra: {roles: ["roles/container.viewer"]}}
-  - {name: gcp_run_read, tier: read, vendor: gcp, group: Compute, description: "Cloud Run services and revisions", extra: {roles: ["roles/run.viewer"]}}
-  - {name: gcp_functions_read, tier: read, vendor: gcp, group: Compute, description: "Cloud Functions", extra: {roles: ["roles/cloudfunctions.viewer"]}}
-  - {name: gcp_storage_read, tier: read, vendor: gcp, group: Storage, description: "Cloud Storage buckets and their configuration (not object contents)", extra: {roles: ["roles/storage.bucketViewer"]}}
-  - {name: gcp_artifactregistry_read, tier: read, vendor: gcp, group: Storage, description: "Artifact Registry repositories and images", extra: {roles: ["roles/artifactregistry.reader"]}}
-  - {name: gcp_sql_read, tier: read, vendor: gcp, group: Database, description: "Cloud SQL instances, databases and backups", extra: {roles: ["roles/cloudsql.viewer"]}}
-  - {name: gcp_bigquery_read, tier: read, vendor: gcp, group: Database, description: "BigQuery datasets, tables and jobs (metadata, not rows)", extra: {roles: ["roles/bigquery.metadataViewer", "roles/bigquery.resourceViewer"]}}
-  - {name: gcp_spanner_read, tier: read, vendor: gcp, group: Database, description: "Spanner instances and databases", extra: {roles: ["roles/spanner.viewer"]}}
-  - {name: gcp_memorystore_read, tier: read, vendor: gcp, group: Database, description: "Memorystore Redis instances", extra: {roles: ["roles/redis.viewer"]}}
-  - {name: gcp_dns_read, tier: read, vendor: gcp, group: Networking, description: "Cloud DNS zones and records", extra: {roles: ["roles/dns.reader"]}}
-  - {name: gcp_network_read, tier: read, vendor: gcp, group: Networking, description: "Network Management connectivity tests and topology", extra: {roles: ["roles/networkmanagement.viewer"]}}
-  - {name: gcp_iam_read, tier: read, vendor: gcp, group: Security, description: "IAM policies, roles and service accounts", extra: {roles: ["roles/iam.securityReviewer"]}}
-  - {name: gcp_kms_read, tier: read, vendor: gcp, group: Security, description: "Cloud KMS key rings and keys (never decrypt)", extra: {roles: ["roles/cloudkms.viewer"]}}
-  - {name: gcp_secretmanager_read, tier: read, vendor: gcp, group: Security, description: "Secret Manager: secrets and versions metadata (never values)", extra: {roles: ["roles/secretmanager.viewer"]}}
-  - {name: gcp_securitycenter_read, tier: read, vendor: gcp, group: Security, description: "Security Command Center findings", extra: {roles: ["roles/securitycenter.findingsViewer"]}}
-  - {name: gcp_asset_read, tier: read, vendor: gcp, group: Security, description: "Cloud Asset Inventory", extra: {roles: ["roles/cloudasset.viewer"]}}
-  - {name: gcp_logging_read, tier: read, vendor: gcp, group: Observability, description: "Cloud Logging entries, sinks and buckets", extra: {roles: ["roles/logging.viewer"]}}
-  - {name: gcp_monitoring_read, tier: read, vendor: gcp, group: Observability, description: "Cloud Monitoring metrics, alerts and dashboards", extra: {roles: ["roles/monitoring.viewer"]}}
-  - {name: gcp_errorreporting_read, tier: read, vendor: gcp, group: Observability, description: "Cloud Error Reporting: error groups and their events", extra: {roles: ["roles/errorreporting.viewer"]}}
-  - {name: gcp_pubsub_read, tier: read, vendor: gcp, group: Messaging, description: "Pub/Sub topics and subscriptions (not messages)", extra: {roles: ["roles/pubsub.viewer"]}}
-  - {name: gcp_dataflow_read, tier: read, vendor: gcp, group: Analytics, description: "Dataflow jobs", extra: {roles: ["roles/dataflow.viewer"]}}
-  - {name: gcp_resourcemanager_read, tier: read, vendor: gcp, group: Management, description: "Projects, folders and enabled services", extra: {roles: ["roles/browser", "roles/serviceusage.serviceUsageViewer"]}}
-  - {name: gcp_billing_read, tier: read, vendor: gcp, group: Billing, description: "Billing accounts and budgets", extra: {roles: ["roles/billing.viewer"]}}
+  # ---- gcp: one read permission per service. `roles` is the viewer role an admin grants the
+  # identity behind the connection; a lease is a token for that identity, the same whichever
+  # of these an agent holds. `rest` is what a permission opens to bab's own Google Cloud tools
+  # (`BAB_TOOLS=gcp`), and the only thing that narrows a call there. One entry for each API:
+  #   service   the short name an agent passes
+  #   base      the address, https on a googleapis.com host; `{project}` is the project of the call
+  #   allow     the paths under base that may be read: `*` is one path segment with no colon in it,
+  #             `**` is anything, `{project}` the project
+  #   deny      paths that are not read, whatever allow says
+  #   redact    keys whose values are left out of an answer: the end of a dotted key path, any case
+  #   query     query parameters the tool sets itself, which a call cannot change
+  #   post      a read Google spells as a POST: the path, and the one body it is sent with
+  #   tools     the toolset's own tools the permission opens (logs, metrics)
+  #   examples  calls worth knowing: a path, the `fields` that trim its answer, any other `query`
+  # Every entry holds its calls to the project: `{project}` is in base, in every path or in a
+  # query value. What cannot be held to one project (a bucket by its name, a billing account, a
+  # folder) is not opened. ----
+  - name: gcp_compute_read
+    tier: read
+    vendor: gcp
+    group: Compute
+    description: "Compute Engine: instances, disks, networks, firewalls"
+    extra:
+      roles: ["roles/compute.viewer"]
+      rest:
+        - service: compute
+          base: "https://compute.googleapis.com/compute/v1/projects/{project}"
+          allow: ["aggregated/*", "global/*", "global/*/*", "global/images/family/*",
+                  "global/networks/*/getEffectiveFirewalls", "zones", "zones/*", "zones/*/*", "zones/*/*/*",
+                  "regions", "regions/*", "regions/*/*", "regions/*/*/*", "regions/*/routers/*/getRouterStatus"]
+          deny: ["zones/*/instances/*/serialPort", "zones/*/instances/*/screenshot",
+                 "zones/*/instances/*/getGuestAttributes"]
+          redact: ["metadata.items", "properties.metadata", "sharedSecret", "sharedSecretHash", "privateKey",
+                   "rawKey", "rsaEncryptedKey", "md5AuthenticationKeys.key", "pairingKey"]
+          examples:
+            - about: "Instances in every zone. Add a filter such as status = \"RUNNING\"."
+              path: "aggregated/instances"
+              fields: "items/*/instances(name,zone,machineType,status,networkInterfaces(networkIP,network,accessConfigs/natIP),labels),nextPageToken"
+              query: {maxResults: 100}
+            - about: "VPC networks: mode, peerings, how many subnetworks."
+              path: "global/networks"
+              fields: "items(name,autoCreateSubnetworks,subnetworks,mtu,peerings/name),nextPageToken"
+            - about: "Subnetworks in every region: ranges and private Google access."
+              path: "aggregated/subnetworks"
+              fields: "items/*/subnetworks(name,region,network,ipCidrRange,secondaryIpRanges/ipCidrRange,privateIpGoogleAccess,purpose),nextPageToken"
+            - about: "Firewall rules. Add a filter such as direction = \"INGRESS\"."
+              path: "global/firewalls"
+              fields: "items(name,network,direction,priority,disabled,sourceRanges,destinationRanges,targetTags,allowed,denied),nextPageToken"
+  - name: gcp_gke_read
+    tier: read
+    vendor: gcp
+    group: Compute
+    description: "GKE clusters and node pools"
+    extra:
+      roles: ["roles/container.viewer"]
+      rest:
+        - service: container
+          base: "https://container.googleapis.com/v1/projects/{project}"
+          allow: ["locations/*/clusters", "locations/*/clusters/*", "locations/*/clusters/*/nodePools",
+                  "locations/*/clusters/*/nodePools/*", "locations/*/operations", "locations/*/operations/*",
+                  "locations/*/serverConfig"]
+          redact: ["masterAuth"]
+          examples:
+            - about: "Clusters in every location, with their node pools."
+              path: "locations/-/clusters"
+              fields: "clusters(name,location,status,currentMasterVersion,currentNodeCount,network,subnetwork,privateClusterConfig/enablePrivateNodes,autopilot/enabled,releaseChannel/channel,nodePools(name,version,status,initialNodeCount,config(machineType,spot,preemptible),autoscaling,locations)),missingZones"
+            - about: "One cluster in detail: name its region or zone and the cluster."
+              path: "locations/us-central1/clusters/my-cluster"
+              fields: "name,location,status,currentMasterVersion,endpoint,clusterIpv4Cidr,servicesIpv4Cidr,masterAuthorizedNetworksConfig/cidrBlocks/cidrBlock,workloadIdentityConfig/workloadPool,addonsConfig,maintenancePolicy/window,resourceLabels,createTime"
+  - name: gcp_run_read
+    tier: read
+    vendor: gcp
+    group: Compute
+    description: "Cloud Run services and revisions"
+    extra:
+      roles: ["roles/run.viewer"]
+      rest:
+        - service: run
+          base: "https://run.googleapis.com/v2/projects/{project}"
+          allow: ["locations/*/services", "locations/*/services/*", "locations/*/services/*/revisions",
+                  "locations/*/services/*/revisions/*", "locations/*/jobs", "locations/*/jobs/*",
+                  "locations/*/jobs/*/executions", "locations/*/jobs/*/executions/*",
+                  "locations/*/jobs/*/executions/*/tasks", "locations/*/jobs/*/executions/*/tasks/*",
+                  "locations/*/operations", "locations/*/operations/*"]
+          redact: ["env.value"]
+          examples:
+            - about: "Services in every region; name a region in place of - for one."
+              path: "locations/-/services"
+              fields: "services(name,uri,ingress,conditions(type,state),latestReadyRevision,template(containers/image,serviceAccount,scaling),traffic,updateTime),nextPageToken"
+  - name: gcp_functions_read
+    tier: read
+    vendor: gcp
+    group: Compute
+    description: "Cloud Functions"
+    extra:
+      roles: ["roles/cloudfunctions.viewer"]
+      rest:
+        - service: cloudfunctions
+          base: "https://cloudfunctions.googleapis.com/v2/projects/{project}"
+          allow: ["locations", "locations/*/functions", "locations/*/functions/*", "locations/*/operations",
+                  "locations/*/operations/*", "locations/*/runtimes"]
+          redact: ["environmentVariables"]
+          examples:
+            - about: "Functions in every location; name a location in place of - for one."
+              path: "locations/-/functions"
+              fields: "functions(name,state,environment,buildConfig(runtime,entryPoint),serviceConfig(uri,availableMemory,timeoutSeconds,serviceAccountEmail,ingressSettings),eventTrigger/eventType,updateTime),nextPageToken"
+  - name: gcp_storage_read
+    tier: read
+    vendor: gcp
+    group: Storage
+    description: "Cloud Storage buckets and their configuration (not object contents)"
+    extra:
+      roles: ["roles/storage.bucketViewer"]
+      rest:
+        # A bucket's own address names no project, so buckets are read as the project's list;
+        # `prefix` with a bucket's name answers that one bucket.
+        - service: storage
+          base: "https://storage.googleapis.com/storage/v1"
+          allow: ["b"]
+          query: {project: "{project}"}
+          examples:
+            - about: "Buckets of the project. Add prefix for the ones whose name starts with it."
+              path: "b"
+              fields: "items(name,location,locationType,storageClass,iamConfiguration(uniformBucketLevelAccess/enabled,publicAccessPrevention),versioning/enabled,lifecycle/rule,retentionPolicy,labels,timeCreated),nextPageToken"
+            - about: "One bucket's full configuration: its name as prefix."
+              path: "b"
+              fields: "items(name,location,storageClass,iamConfiguration,versioning,lifecycle,retentionPolicy,encryption,logging,cors,website,softDeletePolicy,labels)"
+              query: {prefix: my-bucket}
+  - name: gcp_artifactregistry_read
+    tier: read
+    vendor: gcp
+    group: Storage
+    description: "Artifact Registry repositories and images"
+    extra:
+      roles: ["roles/artifactregistry.reader"]
+      rest:
+        - service: artifactregistry
+          base: "https://artifactregistry.googleapis.com/v1/projects/{project}"
+          allow: ["locations", "locations/*/repositories", "locations/*/repositories/*",
+                  "locations/*/repositories/*/dockerImages", "locations/*/repositories/*/packages",
+                  "locations/*/repositories/*/packages/*", "locations/*/repositories/*/packages/*/versions",
+                  "locations/*/repositories/*/packages/*/tags"]
+          examples:
+            - about: "Repositories in every location; name a location in place of - for one."
+              path: "locations/-/repositories"
+              fields: "repositories(name,format,mode,description,sizeBytes,cleanupPolicies,dockerConfig/immutableTags,updateTime),nextPageToken"
+            - about: "The images of one Docker repository."
+              path: "locations/us-central1/repositories/my-repository/dockerImages"
+              fields: "dockerImages(uri,tags,imageSizeBytes,uploadTime),nextPageToken"
+  - name: gcp_sql_read
+    tier: read
+    vendor: gcp
+    group: Database
+    description: "Cloud SQL instances, databases and backups"
+    extra:
+      roles: ["roles/cloudsql.viewer"]
+      rest:
+        - service: sqladmin
+          base: "https://sqladmin.googleapis.com/v1/projects/{project}"
+          allow: ["instances", "instances/*", "instances/*/databases", "instances/*/databases/*",
+                  "instances/*/backupRuns", "instances/*/backupRuns/*", "operations", "operations/*", "tiers"]
+          redact: ["password", "clientKey", "privateKey"]
+          examples:
+            - about: "Instances: engine, tier, state, addresses, backups."
+              path: "instances"
+              fields: "items(name,databaseVersion,region,state,settings(tier,availabilityType,dataDiskSizeGb,ipConfiguration/privateNetwork,backupConfiguration/enabled,deletionProtectionEnabled,userLabels),ipAddresses),nextPageToken"
+            - about: "The backups of one instance."
+              path: "instances/my-instance/backupRuns"
+              fields: "items(id,status,type,startTime,endTime,error),nextPageToken"
+  - name: gcp_bigquery_read
+    tier: read
+    vendor: gcp
+    group: Database
+    description: "BigQuery datasets, tables and jobs (metadata, not rows)"
+    extra:
+      roles: ["roles/bigquery.metadataViewer", "roles/bigquery.resourceViewer"]
+      rest:
+        - service: bigquery
+          base: "https://bigquery.googleapis.com/bigquery/v2/projects/{project}"
+          allow: ["datasets", "datasets/*", "datasets/*/tables", "datasets/*/tables/*", "datasets/*/routines",
+                  "datasets/*/routines/*", "datasets/*/models", "datasets/*/models/*", "jobs", "jobs/*"]
+          deny: ["**/data", "queries", "queries/**"]
+          examples:
+            - about: "Datasets of the project."
+              path: "datasets"
+              fields: "datasets(datasetReference/datasetId,location,friendlyName,labels),nextPageToken"
+            - about: "The tables of one dataset. One table (datasets/my_dataset/tables/my_table) adds its schema."
+              path: "datasets/my_dataset/tables"
+              fields: "tables(tableReference/tableId,type,creationTime,expirationTime,labels),nextPageToken"
+  - name: gcp_spanner_read
+    tier: read
+    vendor: gcp
+    group: Database
+    description: "Spanner instances and databases"
+    extra:
+      roles: ["roles/spanner.viewer"]
+      rest:
+        - service: spanner
+          base: "https://spanner.googleapis.com/v1/projects/{project}"
+          allow: ["instanceConfigs", "instanceConfigs/*", "instances", "instances/*", "instances/*/databases",
+                  "instances/*/databases/*", "instances/*/backups", "instances/*/backups/*"]
+          deny: ["**/sessions", "**/sessions/**"]
+          examples:
+            - about: "Instances: configuration, size, state."
+              path: "instances"
+              fields: "instances(name,displayName,config,nodeCount,processingUnits,state,edition,labels),nextPageToken"
+            - about: "The databases of one instance."
+              path: "instances/my-instance/databases"
+              fields: "databases(name,state,createTime,databaseDialect),nextPageToken"
+  - name: gcp_memorystore_read
+    tier: read
+    vendor: gcp
+    group: Database
+    description: "Memorystore Redis instances"
+    extra:
+      roles: ["roles/redis.viewer"]
+      rest:
+        - service: redis
+          base: "https://redis.googleapis.com/v1/projects/{project}"
+          allow: ["locations", "locations/*/instances", "locations/*/instances/*", "locations/*/clusters",
+                  "locations/*/clusters/*", "locations/*/operations", "locations/*/operations/*"]
+          deny: ["**/authString"]
+          examples:
+            - about: "Instances in every location; name a location in place of - for one."
+              path: "locations/-/instances"
+              fields: "instances(name,locationId,tier,memorySizeGb,redisVersion,state,host,port,readEndpoint,authorizedNetwork,connectMode,authEnabled,transitEncryptionMode,labels),nextPageToken"
+  - name: gcp_dns_read
+    tier: read
+    vendor: gcp
+    group: Networking
+    description: "Cloud DNS zones and records"
+    extra:
+      roles: ["roles/dns.reader"]
+      rest:
+        - service: dns
+          base: "https://dns.googleapis.com/dns/v1/projects/{project}"
+          allow: ["managedZones", "managedZones/*", "managedZones/*/rrsets", "managedZones/*/rrsets/*/*",
+                  "managedZones/*/changes", "managedZones/*/changes/*", "policies", "policies/*",
+                  "responsePolicies", "responsePolicies/*", "responsePolicies/*/rules"]
+          examples:
+            - about: "Managed zones: DNS name, visibility, name servers, DNSSEC."
+              path: "managedZones"
+              fields: "managedZones(name,dnsName,visibility,nameServers,dnssecConfig/state,privateVisibilityConfig/networks/networkUrl,description),nextPageToken"
+            - about: "The records of one zone. Add name and type for one record set."
+              path: "managedZones/my-zone/rrsets"
+              fields: "rrsets(name,type,ttl,rrdatas),nextPageToken"
+  - name: gcp_network_read
+    tier: read
+    vendor: gcp
+    group: Networking
+    description: "Network Management connectivity tests and topology"
+    extra:
+      roles: ["roles/networkmanagement.viewer"]
+      rest:
+        - service: networkmanagement
+          base: "https://networkmanagement.googleapis.com/v1/projects/{project}"
+          allow: ["locations/*/connectivityTests", "locations/*/connectivityTests/*",
+                  "locations/*/vpcFlowLogsConfigs", "locations/*/vpcFlowLogsConfigs/*"]
+          examples:
+            - about: "Connectivity tests: source, destination, last result."
+              path: "locations/global/connectivityTests"
+              fields: "resources(name,protocol,source,destination,reachabilityDetails(result,verifyTime),updateTime),nextPageToken"
+  - name: gcp_iam_read
+    tier: read
+    vendor: gcp
+    group: Security
+    description: "IAM policies, roles and service accounts"
+    extra:
+      roles: ["roles/iam.securityReviewer"]
+      rest:
+        - service: iam
+          base: "https://iam.googleapis.com/v1/projects/{project}"
+          allow: ["serviceAccounts", "serviceAccounts/*", "roles", "roles/*",
+                  "locations/global/workloadIdentityPools", "locations/global/workloadIdentityPools/*",
+                  "locations/global/workloadIdentityPools/*/providers",
+                  "locations/global/workloadIdentityPools/*/providers/*"]
+          deny: ["**/keys", "**/keys/**"]
+          examples:
+            - about: "Service accounts of the project. Never their keys."
+              path: "serviceAccounts"
+              fields: "accounts(email,displayName,description,disabled,uniqueId),nextPageToken"
+            - about: "Custom roles defined in the project, with the permissions each includes."
+              path: "roles"
+              fields: "roles(name,title,stage,description,deleted,includedPermissions),nextPageToken"
+              query: {view: FULL}
+        # Who holds which role on the project. Google takes this read as a POST, so it is
+        # sent with the body written here and no other.
+        - service: cloudresourcemanager
+          base: "https://cloudresourcemanager.googleapis.com/v3"
+          post:
+            - path: "projects/{project}:getIamPolicy"
+              body: {options: {requestedPolicyVersion: 3}}
+          examples:
+            - about: "The project's own IAM policy: each role and its members. What a folder or organization above grants is not in it."
+              path: "projects/{project}:getIamPolicy"
+              fields: "bindings(role,members,condition/expression)"
+  - name: gcp_kms_read
+    tier: read
+    vendor: gcp
+    group: Security
+    description: "Cloud KMS key rings and keys (never decrypt)"
+    extra:
+      roles: ["roles/cloudkms.viewer"]
+      rest:
+        - service: cloudkms
+          base: "https://cloudkms.googleapis.com/v1/projects/{project}"
+          allow: ["locations", "locations/*/keyRings", "locations/*/keyRings/*",
+                  "locations/*/keyRings/*/cryptoKeys", "locations/*/keyRings/*/cryptoKeys/*",
+                  "locations/*/keyRings/*/cryptoKeys/*/cryptoKeyVersions",
+                  "locations/*/keyRings/*/cryptoKeys/*/cryptoKeyVersions/*",
+                  "locations/*/keyRings/*/importJobs", "locations/*/keyRings/*/importJobs/*"]
+          deny: ["**/publicKey"]
+          examples:
+            - about: "Key rings in one location (a region, global, us, eu or asia)."
+              path: "locations/us-central1/keyRings"
+              fields: "keyRings(name,createTime),nextPageToken"
+            - about: "The keys of one key ring: purpose, algorithm, primary version, rotation."
+              path: "locations/us-central1/keyRings/my-key-ring/cryptoKeys"
+              fields: "cryptoKeys(name,purpose,versionTemplate(algorithm,protectionLevel),primary(name,state),rotationPeriod,nextRotationTime,createTime,labels),nextPageToken"
+  - name: gcp_secretmanager_read
+    tier: read
+    vendor: gcp
+    group: Security
+    description: "Secret Manager: secrets and versions metadata (never values)"
+    extra:
+      roles: ["roles/secretmanager.viewer"]
+      rest:
+        - service: secretmanager
+          base: "https://secretmanager.googleapis.com/v1/projects/{project}"
+          allow: ["secrets", "secrets/*", "secrets/*/versions", "secrets/*/versions/*"]
+          examples:
+            - about: "Secrets: names, labels, replication, rotation. Never a value."
+              path: "secrets"
+              fields: "secrets(name,createTime,labels,replication,rotation,expireTime),nextPageToken"
+            - about: "The versions of one secret: number, state, created."
+              path: "secrets/my-secret/versions"
+              fields: "versions(name,state,createTime,destroyTime),nextPageToken"
+  - name: gcp_securitycenter_read
+    tier: read
+    vendor: gcp
+    group: Security
+    description: "Security Command Center findings"
+    extra:
+      roles: ["roles/securitycenter.findingsViewer"]
+      rest:
+        - service: securitycenter
+          base: "https://securitycenter.googleapis.com/v2/projects/{project}"
+          allow: ["sources", "sources/*/findings", "sources/*/locations/*/findings"]
+          examples:
+            - about: "Active findings that are not muted, newest first. Change the filter for others."
+              path: "sources/-/findings"
+              fields: "listFindingsResults(finding(name,category,severity,state,findingClass,resourceName,description,eventTime,createTime,externalUri),resource/type),nextPageToken"
+              query: {filter: "state=\"ACTIVE\" AND NOT mute=\"MUTED\"", orderBy: "eventTime desc", pageSize: 100}
+  - name: gcp_asset_read
+    tier: read
+    vendor: gcp
+    group: Security
+    description: "Cloud Asset Inventory"
+    extra:
+      roles: ["roles/cloudasset.viewer"]
+      rest:
+        - service: cloudasset
+          base: "https://cloudasset.googleapis.com/v1"
+          allow: ["projects/{project}:searchAllResources", "projects/{project}:searchAllIamPolicies"]
+          redact: ["versionedResources"]
+          examples:
+            - about: "Search the project's resources: a query such as name:web, labels.env:prod or state:RUNNING, and assetTypes to narrow."
+              path: "projects/{project}:searchAllResources"
+              fields: "results(name,assetType,displayName,location,state,description,parentFullResourceName,labels,createTime,updateTime),nextPageToken"
+              query: {query: "name:web", assetTypes: ["compute.googleapis.com/Instance"], pageSize: 100}
+  - name: gcp_logging_read
+    tier: read
+    vendor: gcp
+    group: Observability
+    description: "Cloud Logging entries, sinks and buckets"
+    extra:
+      roles: ["roles/logging.viewer"]
+      rest:
+        # The entries themselves are read with gcp.logs, inside a window.
+        - service: logging
+          base: "https://logging.googleapis.com/v2/projects/{project}"
+          allow: ["logs", "sinks", "sinks/*", "exclusions", "exclusions/*", "metrics", "metrics/*",
+                  "locations/*/buckets", "locations/*/buckets/*", "locations/*/buckets/*/views",
+                  "locations/*/buckets/*/views/*"]
+          tools: [logs]
+          examples:
+            - about: "The names of the logs the project has."
+              path: "logs"
+              query: {pageSize: 200}
+            - about: "Sinks: where logs are routed, and by which filter."
+              path: "sinks"
+              fields: "sinks(name,destination,filter,disabled),nextPageToken"
+            - about: "Log buckets in every location, with their retention."
+              path: "locations/-/buckets"
+              fields: "buckets(name,retentionDays,locked,lifecycleState),nextPageToken"
+  - name: gcp_monitoring_read
+    tier: read
+    vendor: gcp
+    group: Observability
+    description: "Cloud Monitoring metrics, alerts and dashboards"
+    extra:
+      roles: ["roles/monitoring.viewer"]
+      rest:
+        # The series themselves are read with gcp.metrics, inside a window.
+        - service: monitoring
+          base: "https://monitoring.googleapis.com/v3/projects/{project}"
+          allow: ["metricDescriptors", "metricDescriptors/**", "monitoredResourceDescriptors",
+                  "monitoredResourceDescriptors/*", "alertPolicies", "alertPolicies/*", "notificationChannels",
+                  "notificationChannels/*", "notificationChannelDescriptors", "groups", "groups/*",
+                  "groups/*/members", "uptimeCheckConfigs", "uptimeCheckConfigs/*", "services", "services/*",
+                  "services/*/serviceLevelObjectives", "services/*/serviceLevelObjectives/*", "snoozes", "snoozes/*"]
+          deny: ["timeSeries", "timeSeries/**"]
+          redact: ["labels.auth_token", "labels.password", "labels.service_key", "password", "httpCheck.headers"]
+          tools: [metrics]
+          examples:
+            - about: "Metric types whose name starts with a prefix: type, kind, unit, label keys."
+              path: "metricDescriptors"
+              fields: "metricDescriptors(type,metricKind,valueType,unit,description,labels/key),nextPageToken"
+              query: {filter: "metric.type = starts_with(\"compute.googleapis.com/instance/\")", pageSize: 100}
+            - about: "Alert policies: each condition's filter or query, comparison, threshold and duration."
+              path: "alertPolicies"
+              fields: "alertPolicies(name,displayName,enabled,severity,combiner,conditions,notificationChannels,userLabels),nextPageToken"
+        - service: monitoring
+          base: "https://monitoring.googleapis.com/v1/projects/{project}"
+          allow: ["dashboards", "dashboards/*"]
+          examples:
+            - about: "Dashboards of the project."
+              path: "dashboards"
+              fields: "dashboards(name,displayName),nextPageToken"
+  - name: gcp_errorreporting_read
+    tier: read
+    vendor: gcp
+    group: Observability
+    description: "Cloud Error Reporting: error groups and their events"
+    extra:
+      roles: ["roles/errorreporting.viewer"]
+      rest:
+        - service: clouderrorreporting
+          base: "https://clouderrorreporting.googleapis.com/v1beta1/projects/{project}"
+          allow: ["groupStats", "events", "groups/*"]
+          examples:
+            - about: "The top error groups over a period, with a trend. timedCountDuration goes with the period: 300s for PERIOD_1_HOUR, 900s for PERIOD_6_HOURS, 3600s for PERIOD_1_DAY, 21600s for PERIOD_1_WEEK, 86400s for PERIOD_30_DAYS. order is COUNT_DESC, LAST_SEEN_DESC, CREATED_DESC or AFFECTED_USERS_DESC. Add serviceFilter.service for one service. A group shows one message for all its variants, and the last trend bucket is partial."
+              path: "groupStats"
+              fields: "errorGroupStats(group(groupId,resolutionStatus),count,affectedUsersCount,firstSeenTime,lastSeenTime,affectedServices,numAffectedServices,representative(message,eventTime,context/reportLocation),timedCounts/count),nextPageToken,timeRangeBegin"
+              query: {"timeRange.period": PERIOD_1_DAY, timedCountDuration: 3600s, order: COUNT_DESC, pageSize: 10}
+            - about: "Recent events of one group (a groupId from groupStats), newest first. An older group looks empty in a short period: try PERIOD_1_WEEK or PERIOD_30_DAYS."
+              path: "events"
+              fields: "errorEvents(eventTime,serviceContext,message),nextPageToken"
+              query: {groupId: "the-group-id", "timeRange.period": PERIOD_1_DAY, pageSize: 10}
+  - name: gcp_pubsub_read
+    tier: read
+    vendor: gcp
+    group: Messaging
+    description: "Pub/Sub topics and subscriptions (not messages)"
+    extra:
+      roles: ["roles/pubsub.viewer"]
+      rest:
+        - service: pubsub
+          base: "https://pubsub.googleapis.com/v1/projects/{project}"
+          allow: ["topics", "topics/*", "topics/*/subscriptions", "topics/*/snapshots", "subscriptions",
+                  "subscriptions/*", "snapshots", "snapshots/*", "schemas", "schemas/*"]
+          # A push address can carry a token in its query, so it is left out whole.
+          redact: ["pushEndpoint"]
+          examples:
+            - about: "Topics: retention, encryption key, schema. Never messages."
+              path: "topics"
+              fields: "topics(name,messageRetentionDuration,kmsKeyName,schemaSettings/schema,state,labels),nextPageToken"
+            - about: "Subscriptions: topic, how they deliver, deadlines, dead-letter topic, state."
+              path: "subscriptions"
+              fields: "subscriptions(name,topic,pushConfig/oidcToken/serviceAccountEmail,bigqueryConfig/table,cloudStorageConfig/bucket,ackDeadlineSeconds,messageRetentionDuration,retainAckedMessages,filter,deadLetterPolicy/deadLetterTopic,enableMessageOrdering,enableExactlyOnceDelivery,state,detached,labels),nextPageToken"
+  - name: gcp_dataflow_read
+    tier: read
+    vendor: gcp
+    group: Analytics
+    description: "Dataflow jobs"
+    extra:
+      roles: ["roles/dataflow.viewer"]
+      rest:
+        - service: dataflow
+          base: "https://dataflow.googleapis.com/v1b3/projects/{project}"
+          allow: ["jobs", "jobs:aggregated", "jobs/*", "jobs/*/metrics", "jobs/*/messages", "locations/*/jobs",
+                  "locations/*/jobs/*", "locations/*/jobs/*/metrics", "locations/*/jobs/*/messages"]
+          redact: ["sdkPipelineOptions", "displayData", "workerPools.metadata"]
+          examples:
+            - about: "Jobs in every region. filter is ALL, ACTIVE or TERMINATED. One region: locations/us-central1/jobs."
+              path: "jobs:aggregated"
+              fields: "jobs(id,name,type,currentState,currentStateTime,createTime,location,labels),nextPageToken"
+              query: {filter: ACTIVE}
+  - name: gcp_resourcemanager_read
+    tier: read
+    vendor: gcp
+    group: Management
+    description: "Projects, folders and enabled services"
+    extra:
+      roles: ["roles/browser", "roles/serviceusage.serviceUsageViewer"]
+      rest:
+        - service: cloudresourcemanager
+          base: "https://cloudresourcemanager.googleapis.com/v3"
+          allow: ["projects/{project}"]
+          examples:
+            - about: "The project itself: number, display name, state, parent folder or organization, labels."
+              path: "projects/{project}"
+              fields: "name,projectId,displayName,state,parent,labels,createTime"
+        - service: serviceusage
+          base: "https://serviceusage.googleapis.com/v1/projects/{project}"
+          allow: ["services", "services/*"]
+          examples:
+            - about: "The Google APIs and services enabled in the project."
+              path: "services"
+              fields: "services(config(name,title)),nextPageToken"
+              query: {filter: "state:ENABLED", pageSize: 200}
+  - name: gcp_billing_read
+    tier: read
+    vendor: gcp
+    group: Billing
+    description: "Billing accounts and budgets"
+    extra:
+      roles: ["roles/billing.viewer"]
+      rest:
+        - service: cloudbilling
+          base: "https://cloudbilling.googleapis.com/v1/projects/{project}"
+          allow: ["billingInfo"]
+          examples:
+            - about: "Whether billing is on for the project, and the billing account it is linked to."
+              path: "billingInfo"
   # A project that also serves models: the one non-viewer role in the pack, so an agent may call them.
+  # It opens model calls, not a read: it has no `rest`, and bab's own Google Cloud tools open nothing for it.
   - {name: gcp_vertex_ai_user, tier: read, vendor: gcp, group: AI, label: "Use Vertex AI models", description: "Vertex AI: call the models and endpoints the project serves", extra: {roles: ["roles/aiplatform.user"]}}
 
   # ---- azure: one read permission per area (a built-in role the minter assigns for the lease) ----
