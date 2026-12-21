@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.41] - 2026-12-21
+
 ### Added
 
 - **The service serves tools of its own, and AWS is the first.** bab mints every cloud
