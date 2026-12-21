@@ -49,7 +49,11 @@ ONE = {"name": "my-cluster", "location": "us-central1", "status": "RUNNING",
        "fleet": {"project": "my-fleet-1234", "membership": MEMBERSHIP}}
 # A cluster that is in no fleet has no `fleet` at all.
 LOOSE = {"name": "other-cluster", "location": "us-central1-a", "status": "RUNNING"}
-NOT_HELD = f"is opened by {PERMISSION}, which you do not hold on gcp-prod; {ASK}"
+# The permission is no longer offered by its own name, so a refusal names what an owner can
+# ask for: the area that covers it, or the level that covers every read.
+NOT_HELD = f"is opened by Compute or Full read access, and you hold none of them on gcp-prod; {ASK}"
+# With no call there is no catalogue to read the levels from, and the permission is named.
+NOT_HELD_BY_NAME = f"is opened by {PERMISSION}, which you do not hold on gcp-prod; {ASK}"
 IDENTITY = "bab@my-project-1234.iam.gserviceaccount.com"
 
 
@@ -132,7 +136,8 @@ def test_the_wire_lists_the_six_tools_and_the_card_names_the_one_permission_that
         "handler": "k8s", "description": TOOLSET.description, "required_scope": "k8s:read", "labels": {"vendor": "gcp"}}
     # Not `*`: holding another Google Cloud permission opens none of these.
     assert [(t["name"], t["permissions"], t["risk"]) for t in card["card"]["tools"]] == [
-        (name, [PERMISSION], "low") for name in ("clusters", "get", "logs", "events", "describe", "resources")]
+        (name, [PERMISSION, "gcp_area_compute_read", "gcp_all_read"], "low")
+        for name in ("clusters", "get", "logs", "events", "describe", "resources")]
     assert one.rpc("tools/list", headers={}).status_code == 401
 
 
@@ -221,7 +226,7 @@ def test_a_read_finds_the_cluster_builds_its_gateway_address_and_asks_with_the_a
 
 def test_holding_other_google_cloud_permissions_opens_no_cluster_and_takes_no_lease(monkeypatch):
     r = holding(monkeypatch, ["gcp_compute_read", "gcp_gke_read", "gcp_logging_read"])
-    none = f"ledger holds {PERMISSION} on no Google Cloud project; {ASK}"
+    none = f"ledger holds Compute or Full read access on no Google Cloud project; {ASK}"
     assert r.call("clusters") == (False, {"projects": [], "note": none})
     ask = {"resource": "pods", "namespace": "web"}
     tried = [("get", ask), ("logs", {"namespace": "web", "pod": "web-1"}), ("events", {}),
@@ -241,7 +246,8 @@ def test_holding_other_google_cloud_permissions_opens_no_cluster_and_takes_no_le
     assert held.call("read", {"service": "compute", "path": "zones"}, toolset="gcp")[0] is False
     # And this permission opens no Google Cloud read: not even the clusters it is about.
     failed, said = holding(monkeypatch).said("read", {"service": "container", "path": "locations/-/clusters"}, toolset="gcp")
-    assert failed is True and said == f"container is opened by gcp_gke_read, which you do not hold on gcp-prod; {ASK}"
+    assert failed is True and said == (
+        f"container is opened by Compute or Full read access, and you hold none of them on gcp-prod; {ASK}")
 
 
 @pytest.mark.parametrize("membership", [
@@ -310,6 +316,27 @@ def test_the_cluster_is_one_the_agent_can_reach_or_the_ones_it_can_are_listed(on
     assert one.call("clusters")[1]["projects"][0]["clusters"] == []
 
 
+@pytest.mark.parametrize("level", ["gcp_area_compute_read", "gcp_all_read"])
+def test_a_level_that_covers_the_permission_opens_the_clusters(monkeypatch, level):
+    """Compute and Full read access both cover what runs in a cluster, so each opens these
+    tools as the permission itself does. The lease keeps the level's name."""
+    r = holding(monkeypatch, [level])
+    failed, out = r.call("clusters")
+    assert failed is False and [c["cluster"] for c in out["projects"][0]["clusters"]] == ["my-cluster", "other-cluster"]
+    assert r.call("get", {"resource": "pods", "namespace": "web"})[0] is False
+    assert r.google.sent[-1].url == PODS
+    assert r.leases()[0] == ("ledger", "gcp-prod", "tools", [level])
+
+
+def test_a_level_that_does_not_cover_the_permission_opens_no_cluster(monkeypatch):
+    r = holding(monkeypatch, ["gcp_area_security_read", "gcp_area_observability_read"])
+    none = f"ledger holds Compute or Full read access on no Google Cloud project; {ASK}"
+    assert r.call("clusters") == (False, {"projects": [], "note": none})
+    assert r.said("get", {"resource": "pods"}) == (True, none)
+    assert r.said("get", {"resource": "pods", "project": PROD, "cluster": "my-cluster"}) == (True, f"k8s.get {NOT_HELD}")
+    assert r.google.sent == [] and r.meta.minted == 0 and r.leases() == []
+
+
 def test_the_project_is_one_the_agent_holds_the_permission_on(one):
     ask = {"resource": "pods"}
     # Another project held for something else does not make the call ask which.
@@ -317,7 +344,7 @@ def test_the_project_is_one_the_agent_holds_the_permission_on(one):
     one.grant("ledger", "gcp-dev", ["gcp_compute_read"])
     assert one.call("get", ask)[0] is False and one.google.sent[-1].url == f"{GATEWAY}/api/v1/pods"
     one.grant("ledger", "gcp-dev", [PERMISSION])
-    said = (f"ledger holds {PERMISSION} on more than one Google Cloud project, so name one as project: "
+    said = ("ledger may read clusters on more than one Google Cloud project, so name one as project: "
             f"gcp-dev ({DEV}), gcp-prod ({PROD})")
     assert one.said("get", ask) == (True, said)
     assert one.said("get", {**ask, "project": "my-project-9999"})[1].startswith(
@@ -332,7 +359,8 @@ def test_the_project_is_one_the_agent_holds_the_permission_on(one):
                                         "stands for (roles/container.viewer, roles/gkehub.gatewayReader)")
     assert one.said("get", {**ask, "project": DEV})[1].startswith("k8s.get: Google refused the project's clusters on gcp-dev")
     assert [s.token for s in one.google.sent if s.url == dev] == ["Bearer ya29.leased-2"] * 2
-    assert one.said("get", ask, headers=WATSON) == (True, f"watson holds {PERMISSION} on no Google Cloud project; {ASK}")
+    assert one.said("get", ask, headers=WATSON) == (
+        True, f"watson holds Compute or Full read access on no Google Cloud project; {ASK}")
 
 
 # ---- what is read, and what never is -------------------------------------------------
@@ -698,9 +726,9 @@ def test_each_request_and_each_look_at_the_list_is_decided_on_what_the_lease_gra
     assert one.call("get", {"resource": "pods"})[0] is False  # the list is there now
     n = len(one.google.sent)
     cluster = tools_k8s.Cluster("my-cluster", "us-central1", base=GATEWAY, fleet=FLEET)
-    with pytest.raises(tools.Refused, match=f"k8s.get {NOT_HELD}"):
+    with pytest.raises(tools.Refused, match=f"k8s.get {NOT_HELD_BY_NAME}"):
         tools_k8s.ask(None, "get", Lapsed(), cluster, "/api/v1/pods", [], "pods")
-    with pytest.raises(tools.Refused, match=f"k8s.clusters {NOT_HELD}"):
+    with pytest.raises(tools.Refused, match=f"k8s.clusters {NOT_HELD_BY_NAME}"):
         tools_k8s.found(None, "clusters", Lapsed())
     assert len(one.google.sent) == n
 

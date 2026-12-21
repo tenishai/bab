@@ -1,7 +1,7 @@
 ---
 card: arch-card:bab-door
-updated: 2026-10-27
-anchor: bab/door.py sha=a93c9e4b52685fa9ac985a4ef0990d36d40156f7
+updated: 2026-12-21
+anchor: bab/door.py sha=59159e39664abd6270bd02aa0deb66f5ca47392b
 anchor: bab/model.py sha=3110c52dd3ab4310cd8ffed19677925176fba4ce
 anchor: bab/grants.py sha=5cf081fffe38a10889716a14f3dcc41eb54eda89
 ---
@@ -15,9 +15,11 @@ The relation names Door checks are emitted by bab/model.py `generate(catalogue)`
 - `global: true` actions accept `agent:*` as a subject (never conditional).
 - Every Door check passes `context={"current_time": rfc3339(now)}` (door.rfc3339: RFC 3339 UTC, whole seconds). Ceilings and the tree never carry conditions.
 - bab/grants.py is the ONE writer of grant tuples: `grant(store, cat, team, Grant, now, expires_at="tier")` runs `ceiling.permitted` first (CeilingError otherwise) and takes the expiry from the action's tier (`Catalogue.tier(name).validity_days`; None = standing); `expired(store, now)` / `sweep(store, now)` delete tuples whose window closed (tidiness only, they already answer no).
-OPS / FLOW: decide → action not in catalogue → DENY; object type not a catalogue level → DENY → check(agent, A, obj) → ALLOW → else check(agent, A_gated, obj) → list_users(obj, "approver") → none → DENY ("nobody can say yes"), else APPROVE with approvers → else DENY. Any StoreError → degraded path.
+- A catalogue action may be a level: `covers` names read actions of its own vendor that holding it includes (bab/catalogue.py `Action.covers`, `level`, `hidden`; `Catalogue.expanded(names)`, `Catalogue.levels_covering(name)`). The model gives a level the same five relations as any action and says nothing of what it covers: a tuple names the level, and Door reads the catalogue.
+OPS / FLOW: decide → action not in catalogue → DENY; object type not a catalogue level → DENY → check(agent, A, obj) → ALLOW → else, for each level L in `catalogue.levels_covering(A)` (an area before the vendor's `all`), check(agent, L, obj) → ALLOW ("holds L ..., which covers A") → else check(agent, A_gated, obj) → list_users(obj, "approver") → none → DENY ("nobody can say yes"), else APPROVE with approvers → else DENY. Any StoreError → degraded path.
 INVARIANTS:
 - Default is deny: unknown action, unknown level, no tuple.
+- Holding a level is holding each action it covers, and nothing it does not: only an outright grant of the level counts (a gated one does not), on the same object, inside its window.
 - APPROVE with zero approvers is DENY: an approval nobody can give is a refusal.
 - Fail-closed when the store can't answer (StoreError): tier `read` → ALLOW degraded; otherwise fallback_approvers → APPROVE degraded; none → DENY degraded. `degraded=True` marks it for audit. Only reads are ever allowed blind.
 - Door does not check ceilings. Ceilings are a WRITE-time rule: bab/grants.py `grant` is the writer that enforces them; a tuple written any other way is honoured regardless.

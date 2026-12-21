@@ -24,6 +24,8 @@ TIER_DEFAULTS: dict[str, tuple[int, int | None]] = {
 IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 # Relations the generator emits itself; an action may not collide with them.
 RESERVED = {"member", "team", "owner", "approver", "user", "agent"}
+# What kind of level an action is: `all` is every read a vendor has, `area` is a part of them.
+LEVELS = ("all", "area")
 
 
 class CatalogueError(ValueError):
@@ -43,6 +45,14 @@ class Action:
     # The room may allow this one itself on an agent's own repository set (the service's
     # POST /requests/decide), with no reviewer. Read tier only: a default never mutates.
     room_default: bool = False
+    # A level: one permission that stands for several. `covers` names the read permissions
+    # of the same vendor it includes; `level` says which kind it is ("all" or "area") and is
+    # "" for an ordinary permission. Holding a level is holding everything it covers
+    # (`Catalogue.expanded`). A grant, a request and the model keep the level's own name.
+    covers: tuple[str, ...] = ()
+    level: str = ""
+    # Kept for the grants that name it, and no longer offered to a person choosing access.
+    hidden: bool = False
 
     @property
     def gated(self) -> str:
@@ -88,6 +98,25 @@ class Catalogue:
     def for_vendor(self, vendor: str) -> tuple[Action, ...]:
         return tuple(a for a in self.actions if a.vendor == vendor)
 
+    def expanded(self, names) -> tuple[str, ...]:
+        """`names` and everything a level among them covers, each once, a level before what
+        it covers. This is the one place a level becomes the permissions it stands for:
+        whatever asks "does the agent hold X" asks it of this. A name the catalogue does
+        not know is passed on as it came."""
+        out: dict[str, None] = {}
+        for name in names:
+            out.setdefault(name)
+            act = self.action(name)
+            for covered in (act.covers if act is not None else ()):
+                out.setdefault(covered)
+        return tuple(out)
+
+    def levels_covering(self, name: str) -> tuple[str, ...]:
+        """The levels that cover `name`, an area before the vendor's `all`: what else may be
+        held, or asked for, in its place."""
+        found = [a for a in self.actions if name in a.covers]
+        return tuple(a.name for a in sorted(found, key=lambda a: a.level != "area"))
+
     def vendor(self, name: str) -> Vendor:
         """The vendor's entry, or a plain `service` one for a vendor only the actions name."""
         return next((v for v in self.vendors if v.name == name), Vendor(name, "service", name))
@@ -132,12 +161,23 @@ class Catalogue:
                 raise CatalogueError(f"action {name!r}: room_default must be true or false")
             if room_default and tier != "read":
                 raise CatalogueError(f"action {name!r}: room_default is for the read tier, not {tier}")
+            covers = entry.get("covers") or ()
+            if not isinstance(covers, (list, tuple)) or not all(isinstance(c, str) for c in covers):
+                raise CatalogueError(f"action {name!r}: covers must be a list of permission names")
+            level = entry.get("level") or ""
+            if level not in ("", *LEVELS):
+                raise CatalogueError(f"action {name!r}: level must be one of {LEVELS}, got {level!r}")
+            hidden = entry.get("hidden", False)
+            if not isinstance(hidden, bool):
+                raise CatalogueError(f"action {name!r}: hidden must be true or false")
             actions.append(Action(name, tier, entry.get("description", ""), bool(entry.get("global")),
                                   str(entry.get("group", "") or ""), str(entry.get("vendor", "") or ""),
-                                  dict(extra), str(entry.get("label", "") or ""), room_default))
+                                  dict(extra), str(entry.get("label", "") or ""), room_default,
+                                  tuple(dict.fromkeys(covers)), level, hidden))
         names = [a.name for a in actions]
         if len(set(names)) != len(names):
             raise CatalogueError("duplicate action name")
+        _check_levels(actions)
 
         overrides = raw.get("tiers") or {}
         for t in overrides:
@@ -163,6 +203,38 @@ class Catalogue:
             vendors.append(Vendor(str(vname), kind, str(spec.get("label") or vname), str(spec.get("account") or "")))
         log.debug("catalogue: %d levels, %d actions, %d vendors", len(resources), len(actions), len(vendors))
         return cls(resources, tuple(actions), tuple(tiers), tuple(vendors))
+
+
+def _check_levels(actions: list[Action]) -> None:
+    """A level is a read permission that covers other read permissions of its own vendor,
+    none of them a level; a vendor has one `all` at most. Anything else is one line."""
+    by_name = {a.name: a for a in actions}
+    every: dict[str, str] = {}
+    for a in actions:
+        if a.level and not a.covers:
+            raise CatalogueError(f"action {a.name!r}: a level must say what it covers")
+        if a.covers and not a.level:
+            raise CatalogueError(f"action {a.name!r}: covers is for a level; say level: all or level: area")
+        if not a.level:
+            continue
+        if a.tier != "read":
+            raise CatalogueError(f"action {a.name!r}: a level is for the read tier, not {a.tier}")
+        for name in a.covers:
+            covered = by_name.get(name)
+            if covered is None:
+                raise CatalogueError(f"action {a.name!r}: covers {name!r}, which is not in the catalogue")
+            if covered.vendor != a.vendor:
+                raise CatalogueError(f"action {a.name!r}: covers {name!r}, which belongs to "
+                                     f"{covered.vendor or 'no vendor'}, not {a.vendor or 'no vendor'}")
+            if covered.tier != "read":
+                raise CatalogueError(f"action {a.name!r}: covers {name!r}, which is {covered.tier}; a level covers reads")
+            if covered.level:
+                raise CatalogueError(f"action {a.name!r}: covers {name!r}, which is itself a level")
+        if a.level == "all":
+            if a.vendor in every:
+                raise CatalogueError(f"action {a.name!r}: {a.vendor or 'no vendor'} already has an all level, "
+                                     f"{every[a.vendor]!r}")
+            every[a.vendor] = a.name
 
 
 def load(path: str | Path) -> Catalogue:

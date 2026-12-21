@@ -6,6 +6,80 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Levels: one permission that stands for several.** A catalogue action may carry
+  `covers` (read permissions of the same vendor it includes), `level` (`all` or `area`)
+  and `hidden` (kept for the grants that name it, no longer offered). Holding a level is
+  holding everything it covers, wherever a held permission is asked about: a connection's
+  `tool_rules`, bab's own tools (`aws`, `gcp`, `k8s`), `POST /check`, a lease that names a
+  permission, and what a minter makes a credential from (a Datadog key's scopes).
+  `Catalogue.expanded(names)` is the one place that is read. What is stored keeps the
+  level's own name: grants, requests, leases, events and the model. The loader refuses,
+  in one line, a level that covers a name the catalogue lacks, another vendor's
+  permission, a permission above the read tier or another level; a level above the read
+  tier; a `level` with no `covers` or `covers` with no `level`; a second `all` for a vendor.
+- **The room's catalogue has levels.** Each is labelled and described for a person
+  choosing access, and is its vendor's first group (`Access level`):
+  - AWS and Google Cloud: `<vendor>_all_read` (Full read access) and seven areas,
+    `<vendor>_area_compute_read`, `_networking_`, `_data_` (storage, databases, messaging
+    and analytics), `_security_`, `_observability_`, `_cost_` and `_account_`. The
+    per-service reads and the two AWS bundles are `hidden`. `gcp_vertex_ai_user` is
+    covered by no level and stays offered. What runs in GKE clusters
+    (`gcp_gke_workloads_read`) is covered by Compute and by Full read access.
+  - Atlassian: `atlassian_all_read`, `atlassian_area_jira_read`,
+    `atlassian_area_confluence_read`; the nine reads are `hidden`.
+  - Datadog: `datadog_all_read` over the twelve reads, which stay offered one by one.
+  - Azure: `azure_all_read` over the eight reads.
+  The AWS, Google Cloud and Azure reads gained a `label`, the service's product name. A
+  level's description names every service it covers, and a test holds it to the data.
+- `GET /catalogue/{vendor}` gives `covers` (a list, empty for an ordinary permission),
+  `level` (`"all"`, `"area"` or null) and `hidden` on every permission. Nothing was
+  removed: a console that does not read them shows every row as before.
+- `GET /tools/cards` lists, after the permissions a tool names, the levels that cover any
+  of them.
+- An agent's own tools show a level by its label (`aws.whoami`, `gcp.projects`), and a
+  refusal names what an owner can ask for: the area a service is in, or Full read access.
+
+### Changed
+
+- **A level's AWS session no longer grows with what it covers.** With a level held, the
+  session is given AWS's own `ReadOnlyAccess` by name (`PolicyArns`), on the one call of
+  a flat connection and on the second hop of an account under an organization, beside a
+  short inline policy: the Deny on reading data always; when the levels held are areas
+  alone, a Deny of every service outside them; and an Allow only for a write, or for a
+  read still held by its own name. Inline lengths as sent: Full read access 860
+  characters, one area 967 to 1,093, all seven areas 1,638, all seven and both writes
+  1,749. With no level held the session policy is what it was, character for character.
+- The `aws` toolset refuses, before AWS, a service outside the areas an agent holds, in a
+  sentence that names the areas held, the area the service is in, and that its owner can
+  ask for that area or for Full read access.
+- When a level is approved, the grants the agent holds on that connection for what the
+  level covers are ended in the same step, with one `grant.superseded` event (the level
+  and the permissions ended); the decision's result lists them under `superseded`. Full
+  read access takes the place of an area the same way. A grant that would outlast the
+  level is left.
+- `POST /requests` leaves out a permission the agent already holds through a level and
+  names it under `already_held`. When nothing else was asked for, no request is made: the
+  answer is 200 with a request's keys, `id` null and `status` `held`. Approving a request
+  for such a permission grants nothing beside the level and says which level holds it.
+- `DELETE /grants/{id}` takes the room acting as itself (`room@<room>`), as well as a
+  reviewer: an agent's owner giving a permission back needs no review, and the room has
+  settled who the owner is before it asks. An optional `on_behalf_of` query value names
+  that person. The `grant.revoked` event then carries `by_room: true` and
+  `on_behalf_of`. A person who is on neither reviewing team is refused as before, and the
+  credential in hand ends as with any revoke.
+- A refusal from STS is one sentence that names the argument it did not take (`Policy`,
+  `PolicyArns`, `DurationSeconds`), and a call the SDK did not send is one line.
+- An AWS lease on an account connected by its own role, whose inline session policy
+  would be longer than STS takes (2,048 characters as sent), is refused before STS is
+  asked, with `lease.failed` as for any failed lease. An account under an organization
+  is sent as before, and STS decides: the agent holds too many separate AWS permissions on that account for
+  one session, and asking for Full read access, or for an area, replaces them. The
+  length is logged on every mint.
+- The Google Cloud and Kubernetes tools name, in a refusal, what an owner can ask for in
+  place of a permission that is no longer offered by its own name.
+
 ## [0.4.43] - 2026-12-21
 
 ### Added

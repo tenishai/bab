@@ -205,17 +205,125 @@ DATA_PLANE_DENY = (
 )
 
 
+# A level is leased as AWS's own read-only policy, passed to STS by name, with a short
+# inline policy beside it. The inline policy then no longer grows with what is held: the
+# managed policy is the Allow, and the inline one only takes away.
+READ_ONLY_POLICY = "arn:{partition}:iam::aws:policy/ReadOnlyAccess"
+# The longest inline session policy STS is sent, in characters as sent.
+POLICY_MAX = 2048
+
+
+def _prefix(action: str) -> str:
+    """The service an IAM action belongs to: `ec2` of `ec2:Describe*`."""
+    return action.partition(":")[0]
+
+
+def area_scope(permissions: list[Action]) -> tuple[str, ...] | None:
+    """What a session for these permissions is held to when the only levels among them are
+    areas: `<service>:*` for every service of the permissions those areas cover, then the
+    exact actions of whatever else is held (a write, a read outside the areas) on a
+    service the areas do not already open. None when no level is held, or when the
+    vendor's `all` is: then nothing is held to areas. `permissions` is a lease's expanded
+    list (`Catalogue.expanded`): each level with the permissions it covers."""
+    levels = [p for p in permissions if p.level]
+    if not levels or any(p.level == "all" for p in levels):
+        return None
+    covered = {name for p in levels for name in p.covers}
+    services = sorted({_prefix(a) for p in permissions if p.name in covered for a in (p.extra.get("iam") or [])})
+    if not services:
+        held = ", ".join(p.name for p in levels)
+        raise MintError(f"{held} covers no permission that lists AWS actions here, so no session can be held to it")
+    apart = sorted({a for p in permissions if not p.level and p.name not in covered
+                    for a in (p.extra.get("iam") or []) if _prefix(a) not in services})
+    return (*(f"{service}:*" for service in services), *apart)
+
+
+def policy_arns(permissions: list[Action], partition: str = "aws") -> list[dict]:
+    """The managed policies a session for these permissions is given by name: AWS's own
+    ReadOnlyAccess when a level is held, none otherwise."""
+    if not any(p.level for p in permissions):
+        return []
+    return [{"arn": READ_ONLY_POLICY.format(partition=partition)}]
+
+
 def session_policy(permissions: list[Action]) -> dict | None:
-    """The IAM session policy that narrows the role to the granted permissions.
+    """The inline IAM session policy that narrows the role to the granted permissions.
     Each permission's `extra.iam` lists its IAM actions; a permission without one
     adds nothing, and if none has one the role's own policy is the only wall. Every
-    policy carries the data-plane Deny: a lease is for configuration and listings."""
-    actions = sorted({a for p in permissions for a in (p.extra.get("iam") or [])})
-    if not actions:
-        return None
-    return {"Version": "2012-10-17",
-            "Statement": [{"Sid": "BabLease", "Effect": "Allow", "Action": actions, "Resource": "*"},
-                          {"Sid": "BabNoData", "Effect": "Deny", "Action": list(DATA_PLANE_DENY), "Resource": "*"}]}
+    policy carries the data-plane Deny: a lease is for configuration and listings.
+
+    With a level held (`permissions` is then the lease's expanded list) the Allow is AWS's
+    own ReadOnlyAccess, named beside this policy (`policy_arns`), so this one stays short
+    however much the level covers: the data-plane Deny always; for areas alone, a Deny of
+    everything outside them (`area_scope`); and an Allow only for what the managed policy
+    does not carry or the level does not cover, which is a write, or a read still held by
+    its own name."""
+    deny = {"Sid": "BabNoData", "Effect": "Deny", "Action": list(DATA_PLANE_DENY), "Resource": "*"}
+    if not any(p.level for p in permissions):
+        actions = sorted({a for p in permissions for a in (p.extra.get("iam") or [])})
+        if not actions:
+            return None
+        return {"Version": "2012-10-17",
+                "Statement": [{"Sid": "BabLease", "Effect": "Allow", "Action": actions, "Resource": "*"}, deny]}
+    covered = {name for p in permissions for name in p.covers}
+    apart = sorted({a for p in permissions if not p.level and p.name not in covered for a in (p.extra.get("iam") or [])})
+    scope = area_scope(permissions)
+    return {"Version": "2012-10-17", "Statement": [
+        *([{"Sid": "BabLease", "Effect": "Allow", "Action": apart, "Resource": "*"}] if apart else []),
+        deny,
+        *([{"Sid": "BabAreas", "Effect": "Deny", "NotAction": list(scope), "Resource": "*"}] if scope else [])]}
+
+
+def policy_text(policy: dict | None) -> str:
+    """An inline session policy as STS is sent it. One spelling, so the length that is
+    checked is the length that is sent."""
+    return json.dumps(policy) if policy else ""
+
+
+def sts_arguments(role_arn: str, name: str, seconds: int, policy: dict | None, policy_arns: list[dict] | None = None,
+                  *, token: str | None = None, external_id: str | None = None) -> dict:
+    """What an assume call is sent: the same arguments on both paths, `WebIdentityToken` on
+    the first and `ExternalId` on the second hop when there is one."""
+    kwargs: dict[str, Any] = {"RoleArn": role_arn, "RoleSessionName": name}
+    if token is not None:
+        kwargs["WebIdentityToken"] = token
+    kwargs["DurationSeconds"] = seconds
+    if external_id:
+        kwargs["ExternalId"] = external_id
+    if policy:
+        kwargs["Policy"] = policy_text(policy)
+    if policy_arns:
+        kwargs["PolicyArns"] = [dict(a) for a in policy_arns]
+    return kwargs
+
+
+# The arguments of an assume call, longest name first so `PolicyArns` is found before `Policy`.
+_STS_ARGUMENTS = ("WebIdentityToken", "RoleSessionName", "DurationSeconds", "PolicyArns", "ExternalId", "RoleArn",
+                  "Policy")
+
+
+def sts_refusal(role_arn: str, sent: dict, code: str, message: str) -> MintError:
+    """STS's refusal of an assume call as one sentence: which role, and, when STS says it,
+    which of the arguments it was sent it did not take. A role that does not admit the
+    caller (AccessDenied) names no argument and reads as it always has."""
+    message = " ".join(str(message or "").split())
+    said = f"{code or 'error'} {message}".strip()
+    if code == "PackedPolicyTooLarge":
+        return MintError(f"AWS refused {role_arn}: the session policy is too large for one session once AWS packs "
+                         f"it (Policy and PolicyArns together): {said}")
+    if code == "MalformedPolicyDocument":
+        return MintError(f"AWS refused {role_arn}: it could not read the session policy (Policy): {said}")
+    if code != "AccessDenied":
+        low = message.lower()
+        named = next((a for a in _STS_ARGUMENTS if a in sent and a.lower() in low), None)
+        if named:
+            return MintError(f"AWS refused {role_arn}: it did not take {named} as it was sent: {said}")
+    return MintError(f"AWS refused {role_arn}: {said}")
+
+
+def sts_unsent(role_arn: str, exc: Exception) -> MintError:
+    """A call the SDK did not send, or that never got an answer, as one line."""
+    return MintError(f"AWS call failed for {role_arn}: {' '.join(str(exc).split())[:600]}")
 
 
 class AwsMinter:
@@ -237,9 +345,11 @@ class AwsMinter:
         self.list_bedrock = list_bedrock or self._list_bedrock
 
     @staticmethod
-    def _assume(role_arn: str, token: str, name: str, seconds: int, policy: dict | None) -> dict:
+    def _assume(role_arn: str, token: str, name: str, seconds: int, policy: dict | None,
+                policy_arns: list[dict] | None = None) -> dict:
         """AssumeRoleWithWebIdentity. It takes no SourceIdentity (AssumeRole does); the agent's
-        name rides in RoleSessionName, which CloudTrail records as the assumed-role ARN's suffix."""
+        name rides in RoleSessionName, which CloudTrail records as the assumed-role ARN's suffix.
+        `policy_arns` are managed policies named beside the inline one (`PolicyArns`)."""
         try:
             import botocore.session
             from botocore import UNSIGNED
@@ -249,22 +359,20 @@ class AwsMinter:
             raise MintError("botocore is not installed; install bab with the [aws] extra") from exc
         sts = botocore.session.get_session().create_client(
             "sts", region_name="us-east-1", config=Config(signature_version=UNSIGNED))
-        kwargs = {"RoleArn": role_arn, "RoleSessionName": name, "WebIdentityToken": token,
-                  "DurationSeconds": seconds}
-        if policy:
-            kwargs["Policy"] = json.dumps(policy)
+        kwargs = sts_arguments(role_arn, name, seconds, policy, policy_arns, token=token)
         try:
             return sts.assume_role_with_web_identity(**kwargs)
         except ClientError as exc:
             err = exc.response.get("Error", {})
-            raise MintError(f"AWS refused {role_arn}: {err.get('Code', 'error')} {err.get('Message', '')}".strip()) from exc
+            raise sts_refusal(role_arn, kwargs, str(err.get("Code", "error")), str(err.get("Message", ""))) from exc
         except BotoCoreError as exc:
-            raise MintError(f"AWS call failed: {exc}") from exc
+            raise sts_unsent(role_arn, exc) from exc
 
     @staticmethod
     def _assume_role(creds: dict, role_arn: str, name: str, seconds: int, policy: dict | None,
-                     external_id: str | None) -> dict:
-        """The second hop: AssumeRole from the hub's session into the member account's role."""
+                     external_id: str | None, policy_arns: list[dict] | None = None) -> dict:
+        """The second hop: AssumeRole from the hub's session into the member account's role,
+        with the same inline policy and the same `policy_arns` the one-hop path sends."""
         try:
             import botocore.session
             from botocore.exceptions import BotoCoreError, ClientError
@@ -273,18 +381,14 @@ class AwsMinter:
         sts = botocore.session.get_session().create_client(
             "sts", region_name="us-east-1", aws_access_key_id=creds["AccessKeyId"],
             aws_secret_access_key=creds["SecretAccessKey"], aws_session_token=creds["SessionToken"])
-        kwargs = {"RoleArn": role_arn, "RoleSessionName": name, "DurationSeconds": seconds}
-        if external_id:
-            kwargs["ExternalId"] = external_id
-        if policy:
-            kwargs["Policy"] = json.dumps(policy)
+        kwargs = sts_arguments(role_arn, name, seconds, policy, policy_arns, external_id=external_id)
         try:
             return sts.assume_role(**kwargs)
         except ClientError as exc:
             err = exc.response.get("Error", {})
-            raise MintError(f"AWS refused {role_arn}: {err.get('Code', 'error')} {err.get('Message', '')}".strip()) from exc
+            raise sts_refusal(role_arn, kwargs, str(err.get("Code", "error")), str(err.get("Message", ""))) from exc
         except BotoCoreError as exc:
-            raise MintError(f"AWS call failed: {exc}") from exc
+            raise sts_unsent(role_arn, exc) from exc
 
     @staticmethod
     def _list_org_accounts(creds: dict) -> list[dict]:
@@ -353,31 +457,50 @@ class AwsMinter:
         return self.assume(hub_role_arn, token, session_name("bab-", agent), MIN_SECONDS, None)["Credentials"]
 
     def mint(self, agent, integration_id, spec, permissions, seconds):
+        """`permissions` is what the lease grants, each level with the permissions it covers
+        (`Catalogue.expanded`). With a level among them the session is given AWS's own
+        ReadOnlyAccess by name (`PolicyArns`) and a short inline policy, on whichever path
+        the connection takes; with none, the inline policy alone, as before. On the one-hop
+        path a policy longer than STS takes is refused here, in a sentence, and nothing is
+        sent; on an organization's second hop STS decides."""
         audience = str(spec.get("audience") or DEFAULT_AUDIENCE)
         seconds = max(MIN_SECONDS, min(MAX_SECONDS, seconds))
-        policy = session_policy(permissions)
         hub, spoke = str(spec.get("hub_role_arn", "")).strip(), str(spec.get("spoke_role_arn", "")).strip()
+        role_arn = spoke if hub and spoke else str(spec.get("role_arn", "")).strip()
+        if not _ROLE_ARN.match(role_arn):
+            raise MintError(f"integration {integration_id!r} has no IAM role ARN to assume")
+        policy = session_policy(permissions)
+        arns = policy_arns(permissions, role_arn.split(":")[1])
+        size = len(policy_text(policy))
+        log.info("aws session policy for %s on %s: %d characters inline (STS takes %d), %d managed", agent,
+                 integration_id, size, POLICY_MAX, len(arns))
+        # STS states this limit for the one-hop call. For the second hop of an organization's
+        # account it states none, so there STS decides and its refusal is said in a sentence.
+        if size > POLICY_MAX and not (hub and spoke):
+            raise MintError(f"{agent} holds too many separate AWS permissions on {integration_id} for one session: "
+                            f"together they make a session policy of {size:,} characters and AWS takes {POLICY_MAX:,}. "
+                            "Asking for Full read access, or for an area, replaces them with one permission")
+        # A fake or an older stand-in for STS takes no `policy_arns`: it is named only when there is one.
+        named = {"policy_arns": arns} if arns else {}
         if hub and spoke:
-            if not _ROLE_ARN.match(spoke):
-                raise MintError(f"integration {integration_id!r} has no IAM role ARN to assume")
             hub_creds = self._hub(hub, audience, agent)
             # Role chaining caps a session at an hour; the lease is an hour anyway.
             resp = self.assume_role(hub_creds, spoke, session_name("bab-", agent), min(seconds, 3600), policy,
-                                    str(spec.get("external_id") or "") or None)
+                                    str(spec.get("external_id") or "") or None, **named)
         else:
-            role_arn = str(spec.get("role_arn", "")).strip()
-            if not _ROLE_ARN.match(role_arn):
-                raise MintError(f"integration {integration_id!r} has no IAM role ARN to assume")
             token = self.token_source(audience)
-            resp = self.assume(role_arn, token, session_name("bab-", agent), seconds, policy)
+            resp = self.assume(role_arn, token, session_name("bab-", agent), seconds, policy, **named)
         creds = resp["Credentials"]
         exp = creds["Expiration"]
         expires = exp.timestamp() if hasattr(exp, "timestamp") else float(exp)
+        if arns:
+            note = "read-only session for the levels held: AWS's ReadOnlyAccess, less data and anything outside them"
+        else:
+            note = "session policy narrows to the granted permissions" if policy else "the role's own policy is the wall"
         return Minted(
             credential={"aws_access_key_id": creds["AccessKeyId"], "aws_secret_access_key": creds["SecretAccessKey"],
                         "aws_session_token": creds["SessionToken"], "assumed_role_arn": resp["AssumedRoleUser"]["Arn"]},
-            expires_at=expires, handle={},
-            note="session policy narrows to the granted permissions" if policy else "the role's own policy is the wall",
+            expires_at=expires, handle={}, note=note,
         )
 
     def end(self, handle):  # AWS cannot recall a session; the lease length is the revocation.

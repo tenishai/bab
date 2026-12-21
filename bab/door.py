@@ -7,6 +7,9 @@
 Every check carries `current_time`, so a grant written with an expiry stops
 answering yes at that instant (see model.py).
 
+A level (an action with `covers`, see catalogue.py) stands for the read actions it
+covers: an agent that holds the level is allowed each of them.
+
 Fail-closed: if the store cannot answer, reads are allowed and everything else
 requires approval from the agent's static fallback approvers (its config today).
 No fallback approvers -> deny. `degraded=True` marks such decisions in the audit.
@@ -58,6 +61,10 @@ class Door:
         try:
             if self.store.check(subject, act.name, object, context):
                 return Decision(Verdict.ALLOW, f"{subject} holds {act.name} on {object}")
+            # A level stands for the permissions it covers: holding one is holding each of them.
+            for level in self.catalogue.levels_covering(act.name):
+                if self.store.check(subject, level, object, context):
+                    return Decision(Verdict.ALLOW, f"{subject} holds {level} on {object}, which covers {act.name}")
             if self.store.check(subject, act.gated, object, context):
                 approvers = tuple(self.store.list_users(object, "approver"))
                 if not approvers:

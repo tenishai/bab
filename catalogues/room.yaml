@@ -15,6 +15,15 @@
 # Deny for data-plane reads (object bodies, secret values, parameter values, table items,
 # queue messages) whatever a permission lists, so "read" here means configuration and
 # listings, never the data a service holds.
+#
+# A LEVEL is a read permission that stands for several: `covers` names the reads of the same
+# vendor it includes, `level` says which kind it is (`all`: every read the vendor has;
+# `area`: a part of them). Holding a level is holding what it covers, wherever a held
+# permission is asked about; a grant, a request and a lease keep the level's own name.
+# `hidden: true` marks a permission that is kept for the grants that name it and no longer
+# offered to a person choosing access. Where a vendor has levels, they are its first group.
+# A level's `description` names every service it covers, by the covered permissions' own
+# `label`: tests/test_catalogue.py holds the text to the data.
 resources: [room, integration]
 
 tiers:
@@ -38,93 +47,136 @@ vendors:
   agents:    {kind: service, label: Other agents}
 
 actions:
-  # ---- aws: one read permission per service ----
-  - {name: aws_ec2_read, tier: read, vendor: aws, group: Compute, description: "EC2: instances, volumes, images, VPCs, subnets, security groups",
+  # ---- aws: levels. A level is one permission that stands for several: `covers` names the
+  # reads it includes, and holding it is holding each of them. `level: all` is every read the
+  # vendor has, `level: area` a part of them. A person is offered the levels; the per-service
+  # reads below are `hidden`, kept for the grants that name them. A lease for a level is a
+  # session with AWS's own ReadOnlyAccess policy attached, the data-plane Deny, and for areas
+  # alone a Deny of every service outside them (minters.py, `session_policy`). ----
+  - {name: aws_all_read, tier: read, vendor: aws, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to the configuration and metadata of every service in the account. Stored data is excluded: object contents, database records, secret values and message payloads.",
+     covers: [aws_ec2_read, aws_autoscaling_read, aws_elb_read, aws_ecs_read, aws_eks_read, aws_lambda_read,
+              aws_ecr_read, aws_s3_read, aws_efs_read, aws_backup_read, aws_rds_read, aws_dynamodb_read,
+              aws_elasticache_read, aws_redshift_read, aws_route53_read, aws_cloudfront_read, aws_apigateway_read,
+              aws_iam_read, aws_kms_read, aws_secretsmanager_read, aws_ssm_read, aws_cloudtrail_read,
+              aws_guardduty_read, aws_securityhub_read, aws_config_read, aws_acm_read, aws_waf_read,
+              aws_cloudwatch_read, aws_logs_read, aws_xray_read, aws_sqs_read, aws_sns_read, aws_eventbridge_read,
+              aws_kinesis_read, aws_athena_read, aws_glue_read, aws_cloudformation_read, aws_organizations_read,
+              aws_tags_read, aws_health_read, aws_cost_read, aws_inventory_read, aws_security_audit_read]}
+  - {name: aws_area_compute_read, tier: read, vendor: aws, group: Access level, level: area, label: "Compute",
+     description: "EC2, Auto Scaling, Elastic Load Balancing, ECS, EKS, Lambda and ECR: configuration and status.",
+     covers: [aws_ec2_read, aws_autoscaling_read, aws_elb_read, aws_ecs_read, aws_eks_read, aws_lambda_read,
+              aws_ecr_read]}
+  - {name: aws_area_networking_read, tier: read, vendor: aws, group: Access level, level: area, label: "Networking",
+     description: "Route 53, CloudFront and API Gateway: hosted zones, records, distributions and API configuration. VPCs, subnets and security groups are part of EC2, under Compute.",
+     covers: [aws_route53_read, aws_cloudfront_read, aws_apigateway_read]}
+  - {name: aws_area_data_read, tier: read, vendor: aws, group: Access level, level: area, label: "Data platforms",
+     description: "S3, EFS, AWS Backup, RDS, DynamoDB, ElastiCache, Redshift, SQS, SNS, EventBridge, Kinesis, Athena and Glue: configuration and metadata. Stored data is excluded: object contents, database records and message payloads.",
+     covers: [aws_s3_read, aws_efs_read, aws_backup_read, aws_rds_read, aws_dynamodb_read, aws_elasticache_read,
+              aws_redshift_read, aws_sqs_read, aws_sns_read, aws_eventbridge_read, aws_kinesis_read, aws_athena_read,
+              aws_glue_read]}
+  - {name: aws_area_security_read, tier: read, vendor: aws, group: Access level, level: area, label: "Security",
+     description: "IAM, KMS, Secrets Manager, Systems Manager, CloudTrail, GuardDuty, Security Hub, AWS Config, Certificate Manager and WAF: policies, findings, audit events and configuration. Secret values, parameter values and key material are excluded.",
+     covers: [aws_iam_read, aws_kms_read, aws_secretsmanager_read, aws_ssm_read, aws_cloudtrail_read,
+              aws_guardduty_read, aws_securityhub_read, aws_config_read, aws_acm_read, aws_waf_read,
+              aws_security_audit_read]}
+  - {name: aws_area_observability_read, tier: read, vendor: aws, group: Access level, level: area, label: "Observability",
+     description: "CloudWatch, CloudWatch Logs and X-Ray: metrics, alarms, dashboards, log events and traces.",
+     covers: [aws_cloudwatch_read, aws_logs_read, aws_xray_read]}
+  - {name: aws_area_cost_read, tier: read, vendor: aws, group: Access level, level: area, label: "Cost",
+     description: "Billing and Cost Management (Cost Explorer, Budgets, Cost and Usage Reports), Compute Optimizer and Pricing: spend, forecasts, budgets and rightsizing recommendations.",
+     covers: [aws_cost_read]}
+  - {name: aws_area_account_read, tier: read, vendor: aws, group: Access level, level: area, label: "Account",
+     description: "CloudFormation, Organizations, Resource Groups and Tagging, AWS Health and Trusted Advisor: stacks, accounts and organizational units, resource tags, health events and advisor checks.",
+     covers: [aws_cloudformation_read, aws_organizations_read, aws_tags_read, aws_health_read]}
+  # ---- aws: one read permission per service, each one hidden now that the levels cover it ----
+  - {name: aws_ec2_read, tier: read, vendor: aws, hidden: true, label: "EC2", group: Compute, description: "EC2: instances, volumes, images, VPCs, subnets, security groups",
      extra: {iam: ["ec2:Describe*", "ec2:Get*"]}}
-  - {name: aws_autoscaling_read, tier: read, vendor: aws, group: Compute, description: "Auto Scaling groups and policies",
+  - {name: aws_autoscaling_read, tier: read, vendor: aws, hidden: true, label: "Auto Scaling", group: Compute, description: "Auto Scaling groups and policies",
      extra: {iam: ["autoscaling:Describe*"]}}
-  - {name: aws_elb_read, tier: read, vendor: aws, group: Compute, description: "Load balancers, listeners and target groups",
+  - {name: aws_elb_read, tier: read, vendor: aws, hidden: true, label: "Elastic Load Balancing", group: Compute, description: "Load balancers, listeners and target groups",
      extra: {iam: ["elasticloadbalancing:Describe*"]}}
-  - {name: aws_ecs_read, tier: read, vendor: aws, group: Compute, description: "ECS clusters, services and task definitions",
+  - {name: aws_ecs_read, tier: read, vendor: aws, hidden: true, label: "ECS", group: Compute, description: "ECS clusters, services and task definitions",
      extra: {iam: ["ecs:Describe*", "ecs:List*"]}}
-  - {name: aws_eks_read, tier: read, vendor: aws, group: Compute, description: "EKS clusters, node groups and add-ons",
+  - {name: aws_eks_read, tier: read, vendor: aws, hidden: true, label: "EKS", group: Compute, description: "EKS clusters, node groups and add-ons",
      extra: {iam: ["eks:Describe*", "eks:List*"]}}
-  - {name: aws_lambda_read, tier: read, vendor: aws, group: Compute, description: "Lambda functions, configuration and aliases",
+  - {name: aws_lambda_read, tier: read, vendor: aws, hidden: true, label: "Lambda", group: Compute, description: "Lambda functions, configuration and aliases",
      extra: {iam: ["lambda:Get*", "lambda:List*"]}}
-  - {name: aws_ecr_read, tier: read, vendor: aws, group: Compute, description: "ECR repositories and image metadata",
+  - {name: aws_ecr_read, tier: read, vendor: aws, hidden: true, label: "ECR", group: Compute, description: "ECR repositories and image metadata",
      extra: {iam: ["ecr:Describe*", "ecr:List*", "ecr:GetRepositoryPolicy", "ecr:GetLifecyclePolicy"]}}
-  - {name: aws_s3_read, tier: read, vendor: aws, group: Storage, description: "S3 buckets: configuration, policies and object listings (not object contents)",
+  - {name: aws_s3_read, tier: read, vendor: aws, hidden: true, label: "S3", group: Storage, description: "S3 buckets: configuration, policies and object listings (not object contents)",
      extra: {iam: ["s3:List*", "s3:GetBucket*", "s3:GetAccountPublicAccessBlock", "s3:GetEncryptionConfiguration", "s3:GetLifecycleConfiguration", "s3:GetReplicationConfiguration", "s3:GetObjectTagging", "s3:GetObjectAcl"]}}
-  - {name: aws_efs_read, tier: read, vendor: aws, group: Storage, description: "EFS file systems and mount targets",
+  - {name: aws_efs_read, tier: read, vendor: aws, hidden: true, label: "EFS", group: Storage, description: "EFS file systems and mount targets",
      extra: {iam: ["elasticfilesystem:Describe*"]}}
-  - {name: aws_backup_read, tier: read, vendor: aws, group: Storage, description: "AWS Backup plans, vaults and jobs",
+  - {name: aws_backup_read, tier: read, vendor: aws, hidden: true, label: "AWS Backup", group: Storage, description: "AWS Backup plans, vaults and jobs",
      extra: {iam: ["backup:Describe*", "backup:Get*", "backup:List*"]}}
-  - {name: aws_rds_read, tier: read, vendor: aws, group: Database, description: "RDS and Aurora instances, clusters, snapshots and parameters",
+  - {name: aws_rds_read, tier: read, vendor: aws, hidden: true, label: "RDS", group: Database, description: "RDS and Aurora instances, clusters, snapshots and parameters",
      extra: {iam: ["rds:Describe*", "rds:List*"]}}
-  - {name: aws_dynamodb_read, tier: read, vendor: aws, group: Database, description: "DynamoDB tables and settings (not items)",
+  - {name: aws_dynamodb_read, tier: read, vendor: aws, hidden: true, label: "DynamoDB", group: Database, description: "DynamoDB tables and settings (not items)",
      extra: {iam: ["dynamodb:Describe*", "dynamodb:List*"]}}
-  - {name: aws_elasticache_read, tier: read, vendor: aws, group: Database, description: "ElastiCache clusters and replication groups",
+  - {name: aws_elasticache_read, tier: read, vendor: aws, hidden: true, label: "ElastiCache", group: Database, description: "ElastiCache clusters and replication groups",
      extra: {iam: ["elasticache:Describe*", "elasticache:List*"]}}
-  - {name: aws_redshift_read, tier: read, vendor: aws, group: Database, description: "Redshift clusters and snapshots",
+  - {name: aws_redshift_read, tier: read, vendor: aws, hidden: true, label: "Redshift", group: Database, description: "Redshift clusters and snapshots",
      extra: {iam: ["redshift:Describe*"]}}
-  - {name: aws_route53_read, tier: read, vendor: aws, group: Networking, description: "Route 53 hosted zones and records",
+  - {name: aws_route53_read, tier: read, vendor: aws, hidden: true, label: "Route 53", group: Networking, description: "Route 53 hosted zones and records",
      extra: {iam: ["route53:Get*", "route53:List*", "route53domains:Get*", "route53domains:List*"]}}
-  - {name: aws_cloudfront_read, tier: read, vendor: aws, group: Networking, description: "CloudFront distributions",
+  - {name: aws_cloudfront_read, tier: read, vendor: aws, hidden: true, label: "CloudFront", group: Networking, description: "CloudFront distributions",
      extra: {iam: ["cloudfront:Get*", "cloudfront:List*"]}}
-  - {name: aws_apigateway_read, tier: read, vendor: aws, group: Networking, description: "API Gateway APIs, stages and routes",
+  - {name: aws_apigateway_read, tier: read, vendor: aws, hidden: true, label: "API Gateway", group: Networking, description: "API Gateway APIs, stages and routes",
      extra: {iam: ["apigateway:GET"]}}
-  - {name: aws_iam_read, tier: read, vendor: aws, group: Security, description: "IAM users, roles, policies and their attachments",
+  - {name: aws_iam_read, tier: read, vendor: aws, hidden: true, label: "IAM", group: Security, description: "IAM users, roles, policies and their attachments",
      extra: {iam: ["iam:Get*", "iam:List*", "iam:GenerateCredentialReport", "iam:GenerateServiceLastAccessedDetails", "iam:SimulatePrincipalPolicy", "access-analyzer:Get*", "access-analyzer:List*"]}}
-  - {name: aws_kms_read, tier: read, vendor: aws, group: Security, description: "KMS keys, aliases and policies (never decrypt)",
+  - {name: aws_kms_read, tier: read, vendor: aws, hidden: true, label: "KMS", group: Security, description: "KMS keys, aliases and policies (never decrypt)",
      extra: {iam: ["kms:Describe*", "kms:List*", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus"]}}
-  - {name: aws_secretsmanager_read, tier: read, vendor: aws, group: Security, description: "Secrets Manager: names, tags and rotation (never values)",
+  - {name: aws_secretsmanager_read, tier: read, vendor: aws, hidden: true, label: "Secrets Manager", group: Security, description: "Secrets Manager: names, tags and rotation (never values)",
      extra: {iam: ["secretsmanager:Describe*", "secretsmanager:List*", "secretsmanager:GetResourcePolicy"]}}
-  - {name: aws_ssm_read, tier: read, vendor: aws, group: Security, description: "Systems Manager inventory, patch state and parameter names (never values)",
+  - {name: aws_ssm_read, tier: read, vendor: aws, hidden: true, label: "Systems Manager", group: Security, description: "Systems Manager inventory, patch state and parameter names (never values)",
      extra: {iam: ["ssm:Describe*", "ssm:List*", "ssm:GetInventory", "ssm:GetPatchBaseline"]}}
-  - {name: aws_cloudtrail_read, tier: read, vendor: aws, group: Security, description: "CloudTrail: trails, event history and Lake queries",
+  - {name: aws_cloudtrail_read, tier: read, vendor: aws, hidden: true, label: "CloudTrail", group: Security, description: "CloudTrail: trails, event history and Lake queries",
      extra: {iam: ["cloudtrail:Describe*", "cloudtrail:Get*", "cloudtrail:List*", "cloudtrail:LookupEvents", "cloudtrail:StartQuery", "cloudtrail:CancelQuery"]}}
-  - {name: aws_guardduty_read, tier: read, vendor: aws, group: Security, description: "GuardDuty detectors and findings",
+  - {name: aws_guardduty_read, tier: read, vendor: aws, hidden: true, label: "GuardDuty", group: Security, description: "GuardDuty detectors and findings",
      extra: {iam: ["guardduty:Get*", "guardduty:List*"]}}
-  - {name: aws_securityhub_read, tier: read, vendor: aws, group: Security, description: "Security Hub findings, standards and insights",
+  - {name: aws_securityhub_read, tier: read, vendor: aws, hidden: true, label: "Security Hub", group: Security, description: "Security Hub findings, standards and insights",
      extra: {iam: ["securityhub:Get*", "securityhub:List*", "securityhub:Describe*"]}}
-  - {name: aws_config_read, tier: read, vendor: aws, group: Security, description: "AWS Config rules, resources and compliance",
+  - {name: aws_config_read, tier: read, vendor: aws, hidden: true, label: "AWS Config", group: Security, description: "AWS Config rules, resources and compliance",
      extra: {iam: ["config:Describe*", "config:Get*", "config:List*", "config:Select*"]}}
-  - {name: aws_acm_read, tier: read, vendor: aws, group: Security, description: "Certificates (ACM)",
+  - {name: aws_acm_read, tier: read, vendor: aws, hidden: true, label: "Certificate Manager", group: Security, description: "Certificates (ACM)",
      extra: {iam: ["acm:Describe*", "acm:List*", "acm:GetCertificate"]}}
-  - {name: aws_waf_read, tier: read, vendor: aws, group: Security, description: "WAF web ACLs, rules and logging",
+  - {name: aws_waf_read, tier: read, vendor: aws, hidden: true, label: "WAF", group: Security, description: "WAF web ACLs, rules and logging",
      extra: {iam: ["wafv2:Get*", "wafv2:List*", "wafv2:Describe*"]}}
-  - {name: aws_cloudwatch_read, tier: read, vendor: aws, group: Observability, description: "CloudWatch metrics, alarms and dashboards",
+  - {name: aws_cloudwatch_read, tier: read, vendor: aws, hidden: true, label: "CloudWatch", group: Observability, description: "CloudWatch metrics, alarms and dashboards",
      extra: {iam: ["cloudwatch:Get*", "cloudwatch:List*", "cloudwatch:Describe*"]}}
-  - {name: aws_logs_read, tier: read, vendor: aws, group: Observability, description: "CloudWatch Logs: log groups, streams and queries",
+  - {name: aws_logs_read, tier: read, vendor: aws, hidden: true, label: "CloudWatch Logs", group: Observability, description: "CloudWatch Logs: log groups, streams and queries",
      extra: {iam: ["logs:Describe*", "logs:Get*", "logs:List*", "logs:FilterLogEvents", "logs:StartQuery", "logs:StopQuery"]}}
-  - {name: aws_xray_read, tier: read, vendor: aws, group: Observability, description: "X-Ray traces and service map",
+  - {name: aws_xray_read, tier: read, vendor: aws, hidden: true, label: "X-Ray", group: Observability, description: "X-Ray traces and service map",
      extra: {iam: ["xray:Get*", "xray:List*", "xray:BatchGetTraces"]}}
-  - {name: aws_sqs_read, tier: read, vendor: aws, group: Messaging, description: "SQS queues and attributes (not messages)",
+  - {name: aws_sqs_read, tier: read, vendor: aws, hidden: true, label: "SQS", group: Messaging, description: "SQS queues and attributes (not messages)",
      extra: {iam: ["sqs:GetQueueAttributes", "sqs:GetQueueUrl", "sqs:ListQueues", "sqs:ListQueueTags", "sqs:ListDeadLetterSourceQueues"]}}
-  - {name: aws_sns_read, tier: read, vendor: aws, group: Messaging, description: "SNS topics and subscriptions",
+  - {name: aws_sns_read, tier: read, vendor: aws, hidden: true, label: "SNS", group: Messaging, description: "SNS topics and subscriptions",
      extra: {iam: ["sns:Get*", "sns:List*"]}}
-  - {name: aws_eventbridge_read, tier: read, vendor: aws, group: Messaging, description: "EventBridge buses, rules and targets",
+  - {name: aws_eventbridge_read, tier: read, vendor: aws, hidden: true, label: "EventBridge", group: Messaging, description: "EventBridge buses, rules and targets",
      extra: {iam: ["events:Describe*", "events:List*"]}}
-  - {name: aws_kinesis_read, tier: read, vendor: aws, group: Messaging, description: "Kinesis streams and shards (not records)",
+  - {name: aws_kinesis_read, tier: read, vendor: aws, hidden: true, label: "Kinesis", group: Messaging, description: "Kinesis streams and shards (not records)",
      extra: {iam: ["kinesis:Describe*", "kinesis:List*"]}}
-  - {name: aws_athena_read, tier: read, vendor: aws, group: Analytics, description: "Athena workgroups, catalogues and query history (not results)",
+  - {name: aws_athena_read, tier: read, vendor: aws, hidden: true, label: "Athena", group: Analytics, description: "Athena workgroups, catalogues and query history (not results)",
      extra: {iam: ["athena:Get*", "athena:List*", "athena:BatchGet*"]}}
-  - {name: aws_glue_read, tier: read, vendor: aws, group: Analytics, description: "Glue databases, tables, crawlers and jobs",
+  - {name: aws_glue_read, tier: read, vendor: aws, hidden: true, label: "Glue", group: Analytics, description: "Glue databases, tables, crawlers and jobs",
      extra: {iam: ["glue:Get*", "glue:List*", "glue:BatchGet*", "glue:Search*"]}}
-  - {name: aws_cloudformation_read, tier: read, vendor: aws, group: Management, description: "CloudFormation stacks, resources and drift",
+  - {name: aws_cloudformation_read, tier: read, vendor: aws, hidden: true, label: "CloudFormation", group: Management, description: "CloudFormation stacks, resources and drift",
      extra: {iam: ["cloudformation:Describe*", "cloudformation:Get*", "cloudformation:List*", "cloudformation:Detect*"]}}
-  - {name: aws_organizations_read, tier: read, vendor: aws, group: Management, description: "Organizations: accounts, OUs and policies",
+  - {name: aws_organizations_read, tier: read, vendor: aws, hidden: true, label: "Organizations", group: Management, description: "Organizations: accounts, OUs and policies",
      extra: {iam: ["organizations:Describe*", "organizations:List*"]}}
-  - {name: aws_tags_read, tier: read, vendor: aws, group: Management, description: "Resource groups and tags across services",
+  - {name: aws_tags_read, tier: read, vendor: aws, hidden: true, label: "Resource Groups and Tagging", group: Management, description: "Resource groups and tags across services",
      extra: {iam: ["tag:Get*", "resource-groups:Get*", "resource-groups:List*", "resource-groups:Search*", "resource-explorer-2:Search", "resource-explorer-2:Get*", "resource-explorer-2:List*"]}}
-  - {name: aws_health_read, tier: read, vendor: aws, group: Management, description: "AWS Health events and Trusted Advisor checks",
+  - {name: aws_health_read, tier: read, vendor: aws, hidden: true, label: "AWS Health and Trusted Advisor", group: Management, description: "AWS Health events and Trusted Advisor checks",
      extra: {iam: ["health:Describe*", "trustedadvisor:Describe*", "trustedadvisor:List*", "support:DescribeTrustedAdvisor*"]}}
-  - {name: aws_cost_read, tier: read, vendor: aws, group: Billing, description: "Cost Explorer, budgets and rightsizing recommendations",
+  - {name: aws_cost_read, tier: read, vendor: aws, hidden: true, label: "Billing and Cost Management", group: Billing, description: "Cost Explorer, budgets and rightsizing recommendations",
      extra: {iam: ["ce:Get*", "ce:Describe*", "ce:List*", "budgets:ViewBudget", "budgets:Describe*", "cur:Describe*", "compute-optimizer:Get*", "pricing:Get*", "pricing:Describe*"]}}
-  # Bundles from the cloud-access packs, kept for grants that already name them.
-  - {name: aws_inventory_read, tier: read, vendor: aws, group: Bundles, description: "ViewOnlyAccess bundle: what exists across services",
+  # Bundles from the cloud-access packs, kept for grants that already name them. Full read access
+  # covers both; the Security area covers the second.
+  - {name: aws_inventory_read, tier: read, vendor: aws, hidden: true, group: Bundles, description: "ViewOnlyAccess bundle: what exists across services",
      extra: {iam: ["ec2:Describe*", "elasticloadbalancing:Describe*", "ecs:Describe*", "ecs:List*", "eks:Describe*", "eks:List*", "rds:Describe*", "lambda:List*", "lambda:GetFunctionConfiguration", "iam:Get*", "iam:List*", "s3:ListAllMyBuckets", "s3:GetBucketLocation", "tag:Get*"]}}
-  - {name: aws_security_audit_read, tier: read, vendor: aws, group: Bundles, description: "SecurityAudit bundle: Config, GuardDuty, Security Hub, KMS metadata",
+  - {name: aws_security_audit_read, tier: read, vendor: aws, hidden: true, group: Bundles, description: "SecurityAudit bundle: Config, GuardDuty, Security Hub, KMS metadata",
      extra: {iam: ["config:Describe*", "config:Get*", "guardduty:Get*", "guardduty:List*", "securityhub:Get*", "securityhub:List*", "kms:Describe*", "kms:List*"]}}
   # Write tiers stay explicit and rare.
   - {name: aws_ecs_update_service, tier: mutate, vendor: aws, group: Compute, description: "Change an ECS service's task definition or desired count",
@@ -132,7 +184,41 @@ actions:
   - {name: aws_ec2_stop_instances, tier: destroy, vendor: aws, group: Compute, description: "Stop EC2 instances",
      extra: {iam: ["ec2:StopInstances"]}}
 
-  # ---- gcp: one read permission per service. `roles` is the viewer role an admin grants the
+  # ---- gcp: levels, as for aws. A level has no `roles` and no `rest` of its own: it opens
+  # what the reads it covers open. `gcp_vertex_ai_user` is covered by none of them. ----
+  - {name: gcp_all_read, tier: read, vendor: gcp, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to the configuration and metadata of the project's services: compute, networking, data platforms, security, observability, cost and account. Log entries, metrics and the workloads running in GKE clusters are included. Stored data is excluded: object contents, table rows, secret values and message payloads. Use of Vertex AI models is a separate permission.",
+     covers: [gcp_compute_read, gcp_gke_read, gcp_gke_workloads_read, gcp_run_read, gcp_functions_read,
+              gcp_storage_read, gcp_artifactregistry_read, gcp_sql_read, gcp_bigquery_read, gcp_spanner_read,
+              gcp_memorystore_read, gcp_dns_read, gcp_network_read, gcp_iam_read, gcp_kms_read,
+              gcp_secretmanager_read, gcp_securitycenter_read, gcp_asset_read, gcp_logging_read, gcp_monitoring_read,
+              gcp_errorreporting_read, gcp_pubsub_read, gcp_dataflow_read, gcp_resourcemanager_read,
+              gcp_billing_read]}
+  - {name: gcp_area_compute_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Compute",
+     description: "Compute Engine, GKE, GKE workloads, Cloud Run and Cloud Functions: configuration and status, and the pods, deployments, events and container logs of GKE clusters. Environment variable values are excluded.",
+     covers: [gcp_compute_read, gcp_gke_read, gcp_gke_workloads_read, gcp_run_read, gcp_functions_read]}
+  - {name: gcp_area_networking_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Networking",
+     description: "Cloud DNS and Network Management: zones, records, policies and connectivity tests. VPC networks, subnetworks and firewall rules are part of Compute Engine, under Compute.",
+     covers: [gcp_dns_read, gcp_network_read]}
+  - {name: gcp_area_data_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Data platforms",
+     description: "Cloud Storage, Artifact Registry, Cloud SQL, BigQuery, Spanner, Memorystore, Pub/Sub and Dataflow: configuration and metadata. Stored data is excluded: object contents, table rows and message payloads.",
+     covers: [gcp_storage_read, gcp_artifactregistry_read, gcp_sql_read, gcp_bigquery_read, gcp_spanner_read,
+              gcp_memorystore_read, gcp_pubsub_read, gcp_dataflow_read]}
+  - {name: gcp_area_security_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Security",
+     description: "IAM, Cloud KMS, Secret Manager, Security Command Center and Cloud Asset Inventory: policies, roles, service accounts, key and secret metadata, findings and the resource inventory. Secret values and key material are excluded.",
+     covers: [gcp_iam_read, gcp_kms_read, gcp_secretmanager_read, gcp_securitycenter_read, gcp_asset_read]}
+  - {name: gcp_area_observability_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Observability",
+     description: "Cloud Logging, Cloud Monitoring and Error Reporting: log entries, metrics, alert policies, dashboards and error groups.",
+     covers: [gcp_logging_read, gcp_monitoring_read, gcp_errorreporting_read]}
+  - {name: gcp_area_cost_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Cost",
+     description: "Cloud Billing: whether billing is enabled for the project and the billing account it is linked to.",
+     covers: [gcp_billing_read]}
+  - {name: gcp_area_account_read, tier: read, vendor: gcp, group: Access level, level: area, label: "Account",
+     description: "Resource Manager and Service Usage: the project's own record (number, state, parent and labels) and the APIs enabled in it.",
+     covers: [gcp_resourcemanager_read]}
+
+  # ---- gcp: one read permission per service, each one hidden now that the levels cover it.
+  # `roles` is the viewer role an admin grants the
   # identity behind the connection; a lease is a token for that identity, the same whichever
   # of these an agent holds. `rest` is what a permission opens to bab's own Google Cloud tools
   # (`BAB_TOOLS=gcp`), and the only thing that narrows a call there. One entry for each API:
@@ -152,6 +238,8 @@ actions:
   - name: gcp_compute_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Compute Engine"
     group: Compute
     description: "Compute Engine: instances, disks, networks, firewalls"
     extra:
@@ -183,6 +271,8 @@ actions:
   - name: gcp_gke_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "GKE"
     group: Compute
     description: "GKE clusters and node pools"
     extra:
@@ -209,6 +299,8 @@ actions:
   - name: gcp_gke_workloads_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "GKE workloads"
     group: Compute
     description: "Workloads running in GKE clusters: pods, deployments, services, events and logs"
     extra:
@@ -216,6 +308,8 @@ actions:
   - name: gcp_run_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Run"
     group: Compute
     description: "Cloud Run services and revisions"
     extra:
@@ -236,6 +330,8 @@ actions:
   - name: gcp_functions_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Functions"
     group: Compute
     description: "Cloud Functions"
     extra:
@@ -253,6 +349,8 @@ actions:
   - name: gcp_storage_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Storage"
     group: Storage
     description: "Cloud Storage buckets and their configuration (not object contents)"
     extra:
@@ -275,6 +373,8 @@ actions:
   - name: gcp_artifactregistry_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Artifact Registry"
     group: Storage
     description: "Artifact Registry repositories and images"
     extra:
@@ -296,6 +396,8 @@ actions:
   - name: gcp_sql_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud SQL"
     group: Database
     description: "Cloud SQL instances, databases and backups"
     extra:
@@ -316,6 +418,8 @@ actions:
   - name: gcp_bigquery_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "BigQuery"
     group: Database
     description: "BigQuery datasets, tables and jobs (metadata, not rows)"
     extra:
@@ -336,6 +440,8 @@ actions:
   - name: gcp_spanner_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Spanner"
     group: Database
     description: "Spanner instances and databases"
     extra:
@@ -356,6 +462,8 @@ actions:
   - name: gcp_memorystore_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Memorystore"
     group: Database
     description: "Memorystore Redis instances"
     extra:
@@ -373,6 +481,8 @@ actions:
   - name: gcp_dns_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud DNS"
     group: Networking
     description: "Cloud DNS zones and records"
     extra:
@@ -393,6 +503,8 @@ actions:
   - name: gcp_network_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Network Management"
     group: Networking
     description: "Network Management connectivity tests and topology"
     extra:
@@ -409,6 +521,8 @@ actions:
   - name: gcp_iam_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "IAM"
     group: Security
     description: "IAM policies, roles and service accounts"
     extra:
@@ -443,6 +557,8 @@ actions:
   - name: gcp_kms_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud KMS"
     group: Security
     description: "Cloud KMS key rings and keys (never decrypt)"
     extra:
@@ -466,6 +582,8 @@ actions:
   - name: gcp_secretmanager_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Secret Manager"
     group: Security
     description: "Secret Manager: secrets and versions metadata (never values)"
     extra:
@@ -484,6 +602,8 @@ actions:
   - name: gcp_securitycenter_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Security Command Center"
     group: Security
     description: "Security Command Center findings"
     extra:
@@ -500,6 +620,8 @@ actions:
   - name: gcp_asset_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Asset Inventory"
     group: Security
     description: "Cloud Asset Inventory"
     extra:
@@ -517,6 +639,8 @@ actions:
   - name: gcp_logging_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Logging"
     group: Observability
     description: "Cloud Logging entries, sinks and buckets"
     extra:
@@ -542,6 +666,8 @@ actions:
   - name: gcp_monitoring_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Monitoring"
     group: Observability
     description: "Cloud Monitoring metrics, alerts and dashboards"
     extra:
@@ -576,6 +702,8 @@ actions:
   - name: gcp_errorreporting_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Error Reporting"
     group: Observability
     description: "Cloud Error Reporting: error groups and their events"
     extra:
@@ -596,6 +724,8 @@ actions:
   - name: gcp_pubsub_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Pub/Sub"
     group: Messaging
     description: "Pub/Sub topics and subscriptions (not messages)"
     extra:
@@ -617,6 +747,8 @@ actions:
   - name: gcp_dataflow_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Dataflow"
     group: Analytics
     description: "Dataflow jobs"
     extra:
@@ -635,6 +767,8 @@ actions:
   - name: gcp_resourcemanager_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Resource Manager and Service Usage"
     group: Management
     description: "Projects, folders and enabled services"
     extra:
@@ -658,6 +792,8 @@ actions:
   - name: gcp_billing_read
     tier: read
     vendor: gcp
+    hidden: true
+    label: "Cloud Billing"
     group: Billing
     description: "Billing accounts and budgets"
     extra:
@@ -673,16 +809,28 @@ actions:
   # It opens model calls, not a read: it has no `rest`, and bab's own Google Cloud tools open nothing for it.
   - {name: gcp_vertex_ai_user, tier: read, vendor: gcp, group: AI, label: "Use Vertex AI models", description: "Vertex AI: call the models and endpoints the project serves", extra: {roles: ["roles/aiplatform.user"]}}
 
+  # ---- azure: one level over the eight reads. Nothing is minted for azure yet, so this is data only. ----
+  - {name: azure_all_read, tier: read, vendor: azure, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to the configuration and metadata of the resources in the subscription, including Azure Monitor, Log Analytics, Key Vault, Defender for Cloud, AKS, virtual networks and Cost Management. Key Vault secret values are excluded.",
+     covers: [azure_resources_read, azure_monitor_read, azure_loganalytics_read, azure_keyvault_read,
+              azure_security_read, azure_aks_read, azure_network_read, azure_cost_read]}
   # ---- azure: one read permission per area (a built-in role the minter assigns for the lease) ----
-  - {name: azure_resources_read, tier: read, vendor: azure, group: Management, description: "Everything in the subscription, read-only (Reader)", extra: {roles: ["Reader"]}}
-  - {name: azure_monitor_read, tier: read, vendor: azure, group: Observability, description: "Azure Monitor metrics, alerts and logs (Monitoring Reader)", extra: {roles: ["Monitoring Reader"]}}
-  - {name: azure_loganalytics_read, tier: read, vendor: azure, group: Observability, description: "Log Analytics workspaces and queries (Log Analytics Reader)", extra: {roles: ["Log Analytics Reader"]}}
-  - {name: azure_keyvault_read, tier: read, vendor: azure, group: Security, description: "Key Vault vaults and their configuration, never secret values (Key Vault Reader)", extra: {roles: ["Key Vault Reader"]}}
-  - {name: azure_security_read, tier: read, vendor: azure, group: Security, description: "Defender for Cloud recommendations and alerts (Security Reader)", extra: {roles: ["Security Reader"]}}
-  - {name: azure_aks_read, tier: read, vendor: azure, group: Compute, description: "AKS clusters, read-only (Azure Kubernetes Service RBAC Reader)", extra: {roles: ["Azure Kubernetes Service RBAC Reader"]}}
-  - {name: azure_network_read, tier: read, vendor: azure, group: Networking, description: "Virtual networks, NSGs and load balancers (Reader on networking)", extra: {roles: ["Reader"]}}
-  - {name: azure_cost_read, tier: read, vendor: azure, group: Billing, description: "Cost Management data and budgets (Cost Management Reader)", extra: {roles: ["Cost Management Reader"]}}
+  - {name: azure_resources_read, tier: read, vendor: azure, label: "Resources", group: Management, description: "Everything in the subscription, read-only (Reader)", extra: {roles: ["Reader"]}}
+  - {name: azure_monitor_read, tier: read, vendor: azure, label: "Azure Monitor", group: Observability, description: "Azure Monitor metrics, alerts and logs (Monitoring Reader)", extra: {roles: ["Monitoring Reader"]}}
+  - {name: azure_loganalytics_read, tier: read, vendor: azure, label: "Log Analytics", group: Observability, description: "Log Analytics workspaces and queries (Log Analytics Reader)", extra: {roles: ["Log Analytics Reader"]}}
+  - {name: azure_keyvault_read, tier: read, vendor: azure, label: "Key Vault", group: Security, description: "Key Vault vaults and their configuration, never secret values (Key Vault Reader)", extra: {roles: ["Key Vault Reader"]}}
+  - {name: azure_security_read, tier: read, vendor: azure, label: "Defender for Cloud", group: Security, description: "Defender for Cloud recommendations and alerts (Security Reader)", extra: {roles: ["Security Reader"]}}
+  - {name: azure_aks_read, tier: read, vendor: azure, label: "AKS", group: Compute, description: "AKS clusters, read-only (Azure Kubernetes Service RBAC Reader)", extra: {roles: ["Azure Kubernetes Service RBAC Reader"]}}
+  - {name: azure_network_read, tier: read, vendor: azure, label: "Virtual networks", group: Networking, description: "Virtual networks, NSGs and load balancers (Reader on networking)", extra: {roles: ["Reader"]}}
+  - {name: azure_cost_read, tier: read, vendor: azure, label: "Cost Management", group: Billing, description: "Cost Management data and budgets (Cost Management Reader)", extra: {roles: ["Cost Management Reader"]}}
 
+  # ---- datadog: one level over the twelve reads, which stay offered one by one. A lease for the
+  # level is a key scoped to the union of their scopes. ----
+  - {name: datadog_all_read, tier: read, vendor: datadog, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to Datadog monitors, dashboards and notebooks, logs, metrics, events, incidents, infrastructure (hosts, containers and processes), APM (services, traces and spans), SLOs, Synthetics, RUM and security signals and rules. Creating, editing and muting monitors is a separate permission.",
+     covers: [datadog_monitors_read, datadog_dashboards_read, datadog_logs_read, datadog_metrics_read,
+              datadog_events_read, datadog_incidents_read, datadog_hosts_read, datadog_apm_read, datadog_slos_read,
+              datadog_synthetics_read, datadog_rum_read, datadog_security_read]}
   # ---- datadog: the read capabilities its API and MCP server expose ----
   # `extra.scopes` are Datadog permission names; a lease is an application key on bab's
   # service account scoped to the union of the granted permissions' scopes.
@@ -713,16 +861,31 @@ actions:
   - {name: datadog_security_read,   tier: read,   vendor: datadog, group: Security,     description: "Read security signals and rules",
      extra: {scopes: [security_monitoring_signals_read, security_monitoring_rules_read]}}
 
-  # ---- atlassian: the read capabilities its MCP server exposes ----
-  - {name: atlassian_jira_issues_read,     tier: read, vendor: atlassian, group: Jira,       description: "Read issues and search with JQL"}
-  - {name: atlassian_jira_projects_read,   tier: read, vendor: atlassian, group: Jira,       description: "List projects, issue types and fields"}
-  - {name: atlassian_jira_boards_read,     tier: read, vendor: atlassian, group: Jira,       description: "Read boards, sprints and backlogs"}
-  - {name: atlassian_jira_history_read,    tier: read, vendor: atlassian, group: Jira,       description: "Read issue changelogs, comments and transitions"}
-  - {name: atlassian_jira_users_read,      tier: read, vendor: atlassian, group: Jira,       description: "Look up people and account ids"}
-  - {name: atlassian_confluence_pages_read, tier: read, vendor: atlassian, group: Confluence, description: "Read pages, blog posts and their history"}
-  - {name: atlassian_confluence_search,     tier: read, vendor: atlassian, group: Confluence, description: "Search content with CQL"}
-  - {name: atlassian_confluence_spaces_read, tier: read, vendor: atlassian, group: Confluence, description: "List spaces and page trees"}
-  - {name: atlassian_confluence_comments_read, tier: read, vendor: atlassian, group: Confluence, description: "Read comments on pages"}
+  # ---- atlassian: levels over the nine reads, which are hidden. The connection's `tool_rules`
+  # still name the reads; a level opens the tools its reads open. ----
+  - {name: atlassian_all_read, tier: read, vendor: atlassian, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to Jira and Confluence: issues, projects, boards, issue history, people lookup, pages, spaces, comments and search. Creating and editing Jira issues is a separate permission.",
+     covers: [atlassian_jira_issues_read, atlassian_jira_projects_read, atlassian_jira_boards_read,
+              atlassian_jira_history_read, atlassian_jira_users_read, atlassian_confluence_pages_read,
+              atlassian_confluence_search, atlassian_confluence_spaces_read, atlassian_confluence_comments_read]}
+  - {name: atlassian_area_jira_read, tier: read, vendor: atlassian, group: Access level, level: area, label: "Jira",
+     description: "Jira: issues and JQL search, projects, issue types and fields, boards, sprints and backlogs, changelogs, comments and transitions, and people lookup. Read only.",
+     covers: [atlassian_jira_issues_read, atlassian_jira_projects_read, atlassian_jira_boards_read,
+              atlassian_jira_history_read, atlassian_jira_users_read]}
+  - {name: atlassian_area_confluence_read, tier: read, vendor: atlassian, group: Access level, level: area, label: "Confluence",
+     description: "Confluence: pages and blog posts with their history, spaces and page trees, page comments and CQL search. Read only.",
+     covers: [atlassian_confluence_pages_read, atlassian_confluence_search, atlassian_confluence_spaces_read,
+              atlassian_confluence_comments_read]}
+  # ---- atlassian: the read capabilities its MCP server exposes, each one hidden now that the levels cover it ----
+  - {name: atlassian_jira_issues_read,     tier: read, vendor: atlassian, hidden: true, group: Jira,       description: "Read issues and search with JQL"}
+  - {name: atlassian_jira_projects_read,   tier: read, vendor: atlassian, hidden: true, group: Jira,       description: "List projects, issue types and fields"}
+  - {name: atlassian_jira_boards_read,     tier: read, vendor: atlassian, hidden: true, group: Jira,       description: "Read boards, sprints and backlogs"}
+  - {name: atlassian_jira_history_read,    tier: read, vendor: atlassian, hidden: true, group: Jira,       description: "Read issue changelogs, comments and transitions"}
+  - {name: atlassian_jira_users_read,      tier: read, vendor: atlassian, hidden: true, group: Jira,       description: "Look up people and account ids"}
+  - {name: atlassian_confluence_pages_read, tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "Read pages, blog posts and their history"}
+  - {name: atlassian_confluence_search,     tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "Search content with CQL"}
+  - {name: atlassian_confluence_spaces_read, tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "List spaces and page trees"}
+  - {name: atlassian_confluence_comments_read, tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "Read comments on pages"}
   # One writing level for Jira (tenishai/kobo, 2026-11-03). The gateway's atlassian target keeps the
   # creating, editing, commenting and transitioning tools behind a scope only this permission opens;
   # the connection's shared credential is the outer wall, and a room connected read-only never offers it.

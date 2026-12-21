@@ -4,7 +4,7 @@ import pytest
 
 from bab import catalogue
 from bab.service.identity import IdentityError, agent_from_username
-from bab.service.minters import AwsMinter, session_policy
+from bab.service.minters import AwsMinter, MintError, session_policy
 
 
 def test_session_policy_is_the_union_of_the_granted_permissions_iam_actions():
@@ -36,6 +36,262 @@ def test_aws_minter_assumes_with_the_agent_in_the_session_name_and_the_policy():
     assert calls[0][1:4] == ("jwt-for-sts.amazonaws.com", "bab-sherlock", 3600)  # the agent rides in the session name
     assert calls[0][4]["Statement"][0]["Action"][0] == "logs:Describe*"
     assert out.credential["aws_access_key_id"] == "AKIA" and out.handle == {}
+
+
+# ---- AWS: the session policy, with and without a level --------------------------------
+
+# The data-plane Deny as it is sent, written out here so a change to it is a change someone made.
+NO_DATA = ('{"Sid": "BabNoData", "Effect": "Deny", "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTorrent", '
+           '"s3:SelectObjectContent", "secretsmanager:GetSecretValue", "secretsmanager:BatchGetSecretValue", '
+           '"ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory", "kms:Decrypt", '
+           '"kms:GenerateDataKey*", "kms:GetPublicKey", "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", '
+           '"dynamodb:Scan", "dynamodb:ExecuteStatement", "dynamodb:PartiQLSelect", "sqs:ReceiveMessage", '
+           '"kinesis:GetRecords", "kinesis:GetShardIterator", "athena:GetQueryResults", "athena:GetQueryResultsStream", '
+           '"rds-data:ExecuteStatement", "rds-data:BatchExecuteStatement", "redshift-data:GetStatementResult", '
+           '"timestream-query:Query", "lambda:GetFunction", "lambda:GetLayerVersion"], "Resource": "*"}')
+READ_ONLY = [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}]
+AREAS = ("compute", "networking", "data", "security", "observability", "cost", "account")
+WRITES = ["aws_ecs_update_service", "aws_ec2_stop_instances"]
+
+
+def _policy(*statements: str) -> str:
+    return '{"Version": "2012-10-17", "Statement": [' + ", ".join(statements) + "]}"
+
+
+def _allow(*actions: str) -> str:
+    return '{"Sid": "BabLease", "Effect": "Allow", "Action": [' + ", ".join(f'"{a}"' for a in actions) + '], "Resource": "*"}'
+
+
+def _areas(*scope: str) -> str:
+    return '{"Sid": "BabAreas", "Effect": "Deny", "NotAction": [' + ", ".join(f'"{a}"' for a in scope) + '], "Resource": "*"}'
+
+
+def _held(cat, names):
+    """What a lease for `names` hands the minter: each level with what it covers."""
+    return [cat.action(n) for n in cat.expanded(names)]
+
+
+def test_the_session_policy_with_no_level_held_is_what_it_was():
+    """Byte for byte: the text sent for permissions held by their own names did not change
+    when levels came. The second case is every AWS read at once, by its length and digest
+    as the release before made it."""
+    import hashlib
+
+    from bab.service.minters import policy_arns, policy_text
+
+    cat = catalogue.load("catalogues/room.yaml")
+    held = [cat.action("aws_cloudtrail_read"), cat.action("aws_ecs_update_service")]
+    assert policy_text(session_policy(held)) == _policy(
+        _allow("cloudtrail:CancelQuery", "cloudtrail:Describe*", "cloudtrail:Get*", "cloudtrail:List*",
+               "cloudtrail:LookupEvents", "cloudtrail:StartQuery", "ecs:UpdateService"), NO_DATA)
+    assert policy_arns(held) == []
+    reads = [a for a in cat.for_vendor("aws") if a.tier == "read" and not a.level]
+    text = policy_text(session_policy(reads))
+    assert (len(reads), len(text)) == (43, 3809)
+    assert hashlib.sha256(text.encode()).hexdigest() == "929e883c286f1e1ce7bc19a62ec743c93780d0f20a69b302c69e674bfb240469"
+    assert (len(policy_text(session_policy(reads[:19]))), len(policy_text(session_policy(reads[:20])))) == (2009, 2097)
+    assert policy_text(None) == "" and policy_arns(reads) == []
+
+
+def test_a_level_is_awss_read_only_policy_by_name_and_a_short_inline_policy():
+    """Exact text of the inline policy and the managed policy named beside it, for each
+    shape of what an agent may hold with a level."""
+    from bab.service.minters import area_scope, policy_arns, policy_text
+
+    cat = catalogue.load("catalogues/room.yaml")
+    cost = ("budgets:*", "ce:*", "compute-optimizer:*", "cur:*", "pricing:*")
+    for names, text in (
+            # Full read access: the Deny on data and nothing else. The Allow is the managed policy.
+            (["aws_all_read"], _policy(NO_DATA)),
+            # One area: everything outside its services is denied.
+            (["aws_area_cost_read"], _policy(NO_DATA, _areas(*cost))),
+            # Two areas: one list, in order.
+            (["aws_area_cost_read", "aws_area_observability_read"],
+             _policy(NO_DATA, _areas("budgets:*", "ce:*", "cloudwatch:*", "compute-optimizer:*", "cur:*", "logs:*",
+                                     "pricing:*", "xray:*"))),
+            # An area and a write: the write is allowed by name and left out of the Deny by name.
+            (["aws_area_cost_read", "aws_ecs_update_service"],
+             _policy(_allow("ecs:UpdateService"), NO_DATA, _areas(*cost, "ecs:UpdateService"))),
+            # A write on a service the area already opens adds nothing to the Deny.
+            (["aws_area_compute_read", "aws_ecs_update_service"],
+             _policy(_allow("ecs:UpdateService"), NO_DATA,
+                     _areas("autoscaling:*", "ec2:*", "ecr:*", "ecs:*", "eks:*", "elasticloadbalancing:*", "lambda:*"))),
+            # An area and a read still held by its own name: that read's actions, and no more of its service.
+            (["aws_area_cost_read", "aws_xray_read"],
+             _policy(_allow("xray:BatchGetTraces", "xray:Get*", "xray:List*"), NO_DATA,
+                     _areas(*cost, "xray:BatchGetTraces", "xray:Get*", "xray:List*"))),
+            # Full read access and a write: the write alone is allowed here.
+            (["aws_all_read", "aws_ec2_stop_instances"], _policy(_allow("ec2:StopInstances"), NO_DATA)),
+            # Full read access beside an area is full read access.
+            (["aws_area_cost_read", "aws_all_read"], _policy(NO_DATA))):
+        held = _held(cat, names)
+        assert policy_text(session_policy(held)) == text, names
+        assert policy_arns(held) == READ_ONLY, names
+    assert policy_arns(_held(cat, ["aws_all_read"]), "aws-us-gov") == [{"arn": "arn:aws-us-gov:iam::aws:policy/ReadOnlyAccess"}]
+    assert area_scope(_held(cat, ["aws_all_read"])) is None and area_scope(_held(cat, ["aws_s3_read"])) is None
+    assert area_scope(_held(cat, ["aws_area_cost_read"])) == cost
+    # An area handed over without what it covers would deny nothing it should: it is refused.
+    with pytest.raises(MintError, match="aws_area_cost_read covers no permission that lists AWS actions here"):
+        session_policy([cat.action("aws_area_cost_read")])
+
+
+def test_no_level_makes_an_inline_policy_longer_than_sts_takes():
+    """The inline policy no longer grows with what is held. These are the lengths as sent;
+    the limit is STS's 2,048 characters. A level's text is short enough that the number
+    moves only when the catalogue's services or the data-plane Deny do."""
+    from bab.service.minters import POLICY_MAX, policy_text
+
+    cat = catalogue.load("catalogues/room.yaml")
+    size = lambda names: len(policy_text(session_policy(_held(cat, names))))
+    every = [f"aws_area_{a}_read" for a in AREAS]
+    sizes = {"everything": size(["aws_all_read"]), **{a: size([f"aws_area_{a}_read"]) for a in AREAS},
+             "all seven": size(every), "all seven and both writes": size([*every, *WRITES]),
+             "everything and both writes": size(["aws_all_read", *WRITES])}
+    assert sizes == {"everything": 860, "compute": 1022, "networking": 996, "data": 1093, "security": 1079,
+                     "observability": 967, "cost": 997, "account": 1070, "all seven": 1638,
+                     "all seven and both writes": 1749, "everything and both writes": 971}
+    assert POLICY_MAX == 2048 and max(sizes.values()) <= POLICY_MAX
+    # Every level the catalogue has, alone and with every write, stays under it.
+    writes = [a.name for a in cat.for_vendor("aws") if a.tier != "read"]
+    for level in (a.name for a in cat.for_vendor("aws") if a.level):
+        assert size([level, *writes]) <= POLICY_MAX, level
+
+
+def _sts(calls):
+    """STS as the AwsMinter's two calls, each recording what it was asked with."""
+    def creds(key, arn):
+        return {"Credentials": {"AccessKeyId": key, "SecretAccessKey": "s", "SessionToken": "t",
+                                "Expiration": datetime(2026, 10, 27, 13, 0, tzinfo=UTC)}, "AssumedRoleUser": {"Arn": arn}}
+
+    def assume(role_arn, token, name, seconds, policy, policy_arns=None):
+        calls.append(("web-identity", role_arn, policy, policy_arns))
+        return creds("ONE", role_arn.replace(":iam:", ":sts:").replace(":role/", ":assumed-role/") + f"/{name}")
+
+    def assume_role(creds_, role_arn, name, seconds, policy, external_id, policy_arns=None):
+        calls.append(("assume-role", role_arn, policy, policy_arns))
+        return creds("TWO", role_arn.replace(":iam:", ":sts:").replace(":role/", ":assumed-role/") + f"/{name}")
+
+    return AwsMinter(token_source=lambda aud: "jwt", assume=assume, assume_role=assume_role)
+
+
+FLAT = {"role_arn": "arn:aws:iam::123456789012:role/RoomAccess"}
+SPOKE = {"hub_role_arn": "arn:aws:iam::999999999999:role/BabHub", "spoke_role_arn": "arn:aws:iam::111111111111:role/BabSpoke",
+         "external_id": "x1"}
+
+
+def test_a_level_is_sent_to_sts_the_same_way_on_both_paths(caplog):
+    """With a level held the managed policy is named on the call that makes the agent's
+    session: the one call of a flat connection, the second hop of an account under an
+    organization. The first hop into the hub is sent neither policy, as before."""
+    import logging
+
+    from bab.service.minters import policy_text
+
+    cat = catalogue.load("catalogues/room.yaml")
+    held = _held(cat, ["aws_area_cost_read", "aws_ecs_update_service"])
+    inline = session_policy(held)
+    calls = []
+    with caplog.at_level(logging.INFO, logger="bab.service.minters"):
+        one = _sts(calls).mint("sherlock", "aws-prod", FLAT, held, 3600)
+        two = _sts(calls).mint("sherlock", "acme-prod", SPOKE, held, 3600)
+    assert calls == [("web-identity", FLAT["role_arn"], inline, READ_ONLY),
+                     ("web-identity", SPOKE["hub_role_arn"], None, None),
+                     ("assume-role", SPOKE["spoke_role_arn"], inline, READ_ONLY)]
+    assert (one.credential["aws_access_key_id"], two.credential["aws_access_key_id"]) == ("ONE", "TWO")
+    assert one.note == two.note == ("read-only session for the levels held: AWS's ReadOnlyAccess, less data and "
+                                    "anything outside them")
+    # Every mint says how long its inline policy is, and against what.
+    size = len(policy_text(inline))
+    assert [r.getMessage() for r in caplog.records] == [
+        f"aws session policy for sherlock on aws-prod: {size} characters inline (STS takes 2048), 1 managed",
+        f"aws session policy for sherlock on acme-prod: {size} characters inline (STS takes 2048), 1 managed"]
+    # With no level held nothing is named, and a stand-in for STS that takes no such argument still works.
+    calls.clear()
+    plain = [cat.action("aws_s3_read")]
+    assert _sts(calls).mint("sherlock", "aws-prod", FLAT, plain, 3600).note == "session policy narrows to the granted permissions"
+    assert calls == [("web-identity", FLAT["role_arn"], session_policy(plain), None)]
+
+
+def test_the_arguments_sts_is_sent_are_ones_its_own_model_takes():
+    """`sts_arguments` is the whole of what either call is sent. Checked against the SDK's
+    own description of both operations: `PolicyArns` is a list of `{"arn": ...}`."""
+    import botocore.session
+    from botocore.validate import ParamValidator
+
+    from bab.service.minters import policy_text, sts_arguments
+
+    cat = catalogue.load("catalogues/room.yaml")
+    held = _held(cat, ["aws_all_read", "aws_ec2_stop_instances"])
+    policy = session_policy(held)
+    web = sts_arguments(FLAT["role_arn"], "bab-sherlock", 3600, policy, READ_ONLY, token="a.b.c")
+    assert web == {"RoleArn": FLAT["role_arn"], "RoleSessionName": "bab-sherlock", "WebIdentityToken": "a.b.c",
+                   "DurationSeconds": 3600, "Policy": policy_text(policy), "PolicyArns": READ_ONLY}
+    hop = sts_arguments(SPOKE["spoke_role_arn"], "bab-sherlock", 3600, policy, READ_ONLY, external_id="x1")
+    assert hop == {"RoleArn": SPOKE["spoke_role_arn"], "RoleSessionName": "bab-sherlock", "DurationSeconds": 3600,
+                   "ExternalId": "x1", "Policy": policy_text(policy), "PolicyArns": READ_ONLY}
+    # No policy and no level: neither key is sent, as a probe and the hop into a hub are.
+    assert sts_arguments(FLAT["role_arn"], "bab-probe", 900, None, token="jwt") == {
+        "RoleArn": FLAT["role_arn"], "RoleSessionName": "bab-probe", "WebIdentityToken": "jwt", "DurationSeconds": 900}
+    model = botocore.session.Session().get_service_model("sts")
+    for operation, sent in (("AssumeRoleWithWebIdentity", web), ("AssumeRole", hop)):
+        report = ParamValidator().validate(sent, model.operation_model(operation).input_shape)
+        assert not report.has_errors(), report.generate_report()
+
+
+@pytest.mark.parametrize("code,message,says", [
+    ("ValidationError", "1 validation error detected: Value 'x' at 'policyArns.1.member.arn' failed to satisfy constraint",
+     "AWS refused arn:aws:iam::123456789012:role/RoomAccess: it did not take PolicyArns as it was sent: ValidationError 1 "),
+    ("ValidationError", ("1 validation error detected: Value at 'policy' failed to satisfy constraint: Member must have "
+                        "length less than or equal to 2048"), "it did not take Policy as it was sent: ValidationError"),
+    ("ValidationError", "The requested DurationSeconds exceeds the MaxSessionDuration set for this role.",
+     "it did not take DurationSeconds as it was sent"),
+    ("PackedPolicyTooLarge", "Serialized policy is 104% of the allowed size",
+     ("the session policy is too large for one session once AWS packs it (Policy and PolicyArns together): "
+     "PackedPolicyTooLarge Serialized")),
+    ("MalformedPolicyDocument", "The policy is not in the valid JSON format.",
+     "it could not read the session policy (Policy): MalformedPolicyDocument The policy"),
+    # A role that does not admit the caller names no argument, whatever its message mentions.
+    ("AccessDenied", "User is not authorized to perform: sts:AssumeRole with policy x on resource: arn",
+     "AWS refused arn:aws:iam::123456789012:role/RoomAccess: AccessDenied User is not authorized"),
+    ("InvalidIdentityToken", "Couldn't retrieve\nverification key", "RoomAccess: InvalidIdentityToken Couldn't retrieve verification key"),
+])
+def test_a_refusal_from_sts_is_one_sentence_that_names_the_argument_it_did_not_take(code, message, says):
+    from bab.service.minters import sts_arguments, sts_refusal
+
+    sent = sts_arguments(FLAT["role_arn"], "bab-sherlock", 3600, {"Version": "2012-10-17", "Statement": []}, READ_ONLY, token="jwt")
+    said = str(sts_refusal(FLAT["role_arn"], sent, code, message))
+    assert says in said and "\n" not in said and "jwt" not in said
+
+
+def test_too_many_separate_permissions_for_one_session_is_a_sentence_and_sts_is_not_asked(caplog):
+    """On the one-hop path a policy longer than STS takes is refused before the call, and
+    the sentence says what replaces the permissions."""
+    import logging
+
+    cat = catalogue.load("catalogues/room.yaml")
+    reads = [a for a in cat.for_vendor("aws") if a.tier == "read" and not a.level]
+    calls = []
+    said = ("sherlock holds too many separate AWS permissions on aws-prod for one session: together they make a session "
+            "policy of 2,097 characters and AWS takes 2,048. Asking for Full read access, or for an area, replaces "
+            "them with one permission")
+    with caplog.at_level(logging.INFO, logger="bab.service.minters"), pytest.raises(MintError) as refused:
+        _sts(calls).mint("sherlock", "aws-prod", FLAT, reads[:20], 3600)
+    assert str(refused.value) == said and calls == []
+    assert caplog.records[0].getMessage() == (
+        "aws session policy for sherlock on aws-prod: 2097 characters inline (STS takes 2048), 0 managed")
+    # One fewer fits, and is sent as it always was.
+    assert _sts(calls).mint("sherlock", "aws-prod", FLAT, reads[:19], 3600).handle == {}
+    assert len(calls) == 1
+
+
+def test_an_organizations_second_hop_is_sent_whatever_its_length():
+    """STS states no limit for the second hop into an account under an organization, so a
+    long policy is sent there as it always was, and STS decides."""
+    cat = catalogue.load("catalogues/room.yaml")
+    reads = [a for a in cat.for_vendor("aws") if a.tier == "read" and not a.level]
+    calls = []
+    assert _sts(calls).mint("sherlock", "aws-prod", SPOKE, reads[:20], 3600).handle == {}
+    assert len(calls) == 2
 
 
 def test_agent_is_the_service_account_name():
@@ -782,7 +1038,8 @@ def test_a_google_cloud_parent_with_no_projects_under_it_passes_with_a_warning()
 
 def test_every_datadog_permission_names_its_scopes():
     cat = catalogue.load("catalogues/room.yaml")
-    scopes = {a.name: a.extra.get("scopes") for a in cat.for_vendor("datadog")}
+    # A level names no scope of its own: a lease for it carries the scopes of what it covers.
+    scopes = {a.name: a.extra.get("scopes") for a in cat.for_vendor("datadog") if not a.level}
     assert all(scopes.values()), scopes
     assert scopes["datadog_monitors_write"] == ["monitors_write"]
     assert scopes["datadog_metrics_read"] == ["metrics_read", "timeseries_query"]
@@ -1225,7 +1482,8 @@ def test_every_gworkspace_permission_names_scopes_the_minter_takes():
 
 def test_every_gcp_permission_names_its_roles_and_vertex_ai_is_the_one_user_role():
     cat = catalogue.load("catalogues/room.yaml")
-    rows = {a.name: a for a in cat.for_vendor("gcp")}
+    # A level names no role of its own: it stands for the roles of what it covers.
+    rows = {a.name: a for a in cat.for_vendor("gcp") if not a.level}
     roles = {n: a.extra.get("roles") for n, a in rows.items()}
     assert all(roles.values()), roles
     assert len(rows) == 26

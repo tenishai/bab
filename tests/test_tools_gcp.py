@@ -218,7 +218,9 @@ def test_every_google_cloud_read_permission_in_the_catalogue_says_what_it_opens(
     found = tools_gcp.rules(cat)
     # Vertex AI is model access, not a read, and what runs in a cluster is read by the k8s toolset:
     # each opens nothing here, and says so by having no `rest`.
-    assert [a.name for a in cat.for_vendor("gcp") if a.name not in found] == ["gcp_gke_workloads_read", "gcp_vertex_ai_user"]
+    # A level has none either: it opens what the permissions it covers open.
+    assert [a.name for a in cat.for_vendor("gcp") if a.name not in found and not a.level] == [
+        "gcp_gke_workloads_read", "gcp_vertex_ai_user"]
     assert all(rest.examples for rests in found.values() for rest in rests)
     assert [name for name, rests in found.items() for rest in rests if rest.tools] == ["gcp_logging_read", "gcp_monitoring_read"]
     # The series and the entries are read inside a window, so no path opens them.
@@ -355,9 +357,9 @@ def test_the_project_is_one_the_agent_holds_or_nothing_is_leased(one):
 
 @pytest.mark.parametrize("ask,says", [
     ({"service": "secretmanager", "path": "secrets"},
-     f"secretmanager is opened by gcp_secretmanager_read, which you do not hold on gcp-prod; {ASK}"),
+     f"secretmanager is opened by Security or Full read access, and you hold none of them on gcp-prod; {ASK}"),
     ({"service": "cloudresourcemanager", "path": f"projects/{PROD}"},
-     f"cloudresourcemanager is opened by gcp_iam_read or gcp_resourcemanager_read, and you hold none of them on gcp-prod; {ASK}"),
+     f"cloudresourcemanager is opened by Security, Account or Full read access, and you hold none of them on gcp-prod; {ASK}"),
     ({"service": "bigtable", "path": "instances"},
      "no permission in the room opens a Google Cloud service called bigtable; gcp.projects lists the services yours open"),
     ({"service": "compute", "path": "zones/us-central1-a/instances/web-1/serialPort"},
@@ -390,7 +392,7 @@ def test_a_permission_the_agent_does_not_hold_opens_nothing_though_the_token_cou
     assert r.call("read", secrets)[0] is False and r.call("logs")[0] is False and r.call("metrics", series)[0] is False
     assert [s.token for s in r.google.sent] == ["Bearer ya29.leased-1"] * 3
     # The same token would read the key rings. The agent does not hold the permission, so it is not sent.
-    said = f"cloudkms is opened by gcp_kms_read, which you do not hold on gcp-prod; {ASK}"
+    said = f"cloudkms is opened by Security or Full read access, and you hold none of them on gcp-prod; {ASK}"
     assert r.call("read", keys) == (True, said)
     assert len(r.google.sent) == 3 and r.events("tool.refused") == r.refused("read", said)
     # The ledger still lists three permissions the store no longer says yes to: the lease does not
@@ -398,12 +400,57 @@ def test_a_permission_the_agent_does_not_hold_opens_nothing_though_the_token_cou
     r.store.closed |= {"gcp_secretmanager_read", "gcp_logging_read", "gcp_monitoring_read"}
     assert r.call("projects")[1]["permissions"][1]["permission"] == "gcp_secretmanager_read"
     assert r.call("read", secrets) == (
-        True, f"secretmanager is opened by gcp_secretmanager_read, which you do not hold on gcp-prod; {ASK}")
-    assert r.call("logs") == (True, f"gcp.logs is opened by gcp_logging_read, which you do not hold on gcp-prod; {ASK}")
-    assert r.call("metrics", series) == (
-        True, f"gcp.metrics is opened by gcp_monitoring_read, which you do not hold on gcp-prod; {ASK}")
+        True, f"secretmanager is opened by Security or Full read access, and you hold none of them on gcp-prod; {ASK}")
+    observability = f"is opened by Observability or Full read access, and you hold none of them on gcp-prod; {ASK}"
+    assert r.call("logs") == (True, f"gcp.logs {observability}")
+    assert r.call("metrics", series) == (True, f"gcp.metrics {observability}")
     assert r.leases()[0][3] == ["gcp_compute_read"] and len(r.google.sent) == 3
     assert r.call("read", {"service": "compute", "path": "zones"})[0] is False
+
+
+# ---- levels --------------------------------------------------------------------------
+
+def test_a_level_opens_what_the_permissions_it_covers_open(monkeypatch):
+    """Full read access opens every read; an area opens the reads it covers and no other.
+    The lease, the ledger and the grant keep the level's own name; what is sent is decided
+    on what the level covers."""
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 0)
+    r = room(monkeypatch)
+    r.connect("gcp-prod", PROD, ["gcp_area_compute_read", "gcp_area_observability_read", "gcp_all_read"])
+    r.grant("ledger", "gcp-prod", ["gcp_area_compute_read"])
+    zones, secrets = {"service": "compute", "path": "zones"}, {"service": "secretmanager", "path": "secrets"}
+    assert r.call("read", zones)[0] is False and r.call("read", {"service": "run", "path": "locations/-/services"})[0] is False
+    assert r.leases() == [("ledger", "gcp-prod", "tools", ["gcp_area_compute_read"])]
+    # Outside the area: not sent, and the sentence names what an owner can ask for.
+    sent = len(r.google.sent)
+    assert r.call("read", secrets) == (
+        True, f"secretmanager is opened by Security or Full read access, and you hold none of them on gcp-prod; {ASK}")
+    assert r.call("logs") == (
+        True, f"gcp.logs is opened by Observability or Full read access, and you hold none of them on gcp-prod; {ASK}")
+    assert len(r.google.sent) == sent
+    # What the area holds, as the agent reads it: the level by its label with what it covers,
+    # then each covered permission with what it opens.
+    listed = r.call("projects")[1]["permissions"]
+    assert listed[0] == {"permission": "Compute", "covers": [
+        "gcp_compute_read", "gcp_gke_read", "gcp_gke_workloads_read", "gcp_run_read", "gcp_functions_read"]}
+    assert [p["permission"] for p in listed[1:]] == listed[0]["covers"]
+    assert listed[1]["opens"][0]["service"] == "compute" and listed[3] == {"permission": "gcp_gke_workloads_read", "opens": []}
+    r.connect("gcp-dev", DEV, ["gcp_area_observability_read"])
+    r.grant("ledger", "gcp-dev", ["gcp_area_observability_read"])
+    rows = {p["integration"]: p for p in r.call("projects")[1]["projects"]}
+    assert (rows["gcp-prod"]["permissions"], rows["gcp-dev"]["permissions"]) == (["Compute"], ["Observability"])
+    assert rows["gcp-prod"]["services"] == ["cloudfunctions", "compute", "container", "run"]
+    assert rows["gcp-dev"]["services"] == ["clouderrorreporting", "logging", "monitoring"]
+    # A second area opens its own tools; full read access opens the rest and takes the areas' place.
+    r.grant("ledger", "gcp-prod", ["gcp_area_observability_read"])
+    assert r.call("logs", {"project": "gcp-prod"})[0] is False
+    r.grant("ledger", "gcp-prod", ["gcp_all_read"])
+    assert r.call("read", {**secrets, "project": "gcp-prod"})[0] is False
+    assert r.call("read", {**zones, "project": "gcp-prod"})[0] is False
+    assert r.leases()[0] == ("ledger", "gcp-prod", "tools", ["gcp_all_read"])
+    assert r.call("projects", {"project": "gcp-prod"})[1]["permissions"][0]["permission"] == "Full read access"
+    # Vertex AI is use of models, which no level covers.
+    assert "gcp_vertex_ai_user" not in [p["permission"] for p in r.call("projects", {"project": "gcp-prod"})[1]["permissions"]]
 
 
 @pytest.mark.parametrize("path", [
@@ -508,7 +555,8 @@ def test_a_read_google_spells_as_a_post_is_sent_with_the_body_the_catalogue_writ
     failed, said = r.call("read", {"service": "cloudresourcemanager", "path": "projects/my-project-9999:getIamPolicy"})
     assert failed is True and said.startswith("none of the permissions you hold on gcp-prod (gcp_iam_read) opens")
     assert r.call("read", {"service": "cloudresourcemanager", "path": f"projects/{PROD}"}) == (
-        True, f"cloudresourcemanager projects/{PROD} is opened by gcp_resourcemanager_read, which you do not hold on gcp-prod; {ASK}")
+        True, (f"cloudresourcemanager projects/{PROD} is opened by Account or Full read access, and you hold none of "
+              f"them on gcp-prod; {ASK}"))
     assert len(r.google.sent) == 1
 
 
@@ -700,9 +748,10 @@ def test_log_entries_are_read_inside_a_window_the_tool_sets(one):
 
 def test_logs_and_metrics_are_opened_by_the_permission_the_catalogue_names(monkeypatch):
     r = holding(monkeypatch, ["gcp_compute_read"])
-    for tool, arguments, permission in (("logs", {}, "gcp_logging_read"),
-                                        ("metrics", {"filter": 'metric.type = "a/b"'}, "gcp_monitoring_read")):
-        said = f"gcp.{tool} is opened by {permission}, which you do not hold on gcp-prod; {ASK}"
+    # The permission that opens each is no longer offered by its own name, so the sentence
+    # names what an owner can ask for: the area it is in, or the level that covers every read.
+    for tool, arguments in (("logs", {}), ("metrics", {"filter": 'metric.type = "a/b"'})):
+        said = f"gcp.{tool} is opened by Observability or Full read access, and you hold none of them on gcp-prod; {ASK}"
         assert r.call(tool, arguments) == (True, said)
         assert r.refused(tool, said)[0] in r.events("tool.refused")
     assert r.google.sent == [] and r.meta.minted == 0

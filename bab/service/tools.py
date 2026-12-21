@@ -88,6 +88,10 @@ class ToolsetError(ValueError):
 class Call:
     """What a tool's `run` is handed. `lease(integration, fresh=False)` is the agent's own
     lease, taken in process, and `held(vendor)` the vendor's rows the agent holds a grant on.
+    A row's `permissions` are the ones granted, by the names the grants carry; its
+    `expanded` adds what a level among them covers (`Catalogue.expanded`), and is what a
+    tool decides on. A lease's `granted` carries the granted names too: `expanded(call,
+    names)` is the same reading of them.
     A tool says which integration and which operation the call was for by setting the two
     fields; they go in the log line and nowhere else."""
 
@@ -135,6 +139,30 @@ class Toolset:
                            "risk": t.risk,
                            **({"required_scope": t.scope} if t.scope and t.scope != self.scope else {})}
                           for t in self.tools]}
+
+
+def expanded(call: Call, names) -> list[str]:
+    """`names` and what a level among them covers: what an agent that holds `names` holds."""
+    return list(call.catalogue.expanded(names))
+
+
+def shown(cat: Catalogue, names) -> list[str]:
+    """Permissions as an agent or a person is shown them: a level by its label, any other
+    by its name. The levels come first, in the catalogue's order, whatever order they
+    were named in; the rest stay as they came."""
+    levels = [a.label or a.name for a in cat.actions if a.level and a.name in set(names)]
+    return [*levels, *(name for name in names if not getattr(cat.action(name), "level", ""))]
+
+
+def opened_by(cat: Catalogue, permissions) -> list[str]:
+    """The permissions that open a tool, as its card says them: the ones it names, then
+    the levels that cover any of them, since holding one of those is holding it."""
+    if tuple(permissions) == ANY:
+        return list(permissions)
+    out = dict.fromkeys(permissions)
+    for name in permissions:
+        out.update(dict.fromkeys(cat.levels_covering(name)))
+    return list(out)
 
 
 def named(raw: str) -> tuple[str, ...]:
@@ -214,8 +242,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     def held(agent: str, vendor: str) -> list[dict]:
         """The vendor's rows `agent` holds an active grant on, read from the ledger the way
         a lease reads them: each with its id, name, kind, the key that names it among its
-        organization's accounts, the catalogue permissions held, and the ones that wait
-        for a person's yes each time."""
+        organization's accounts, the catalogue permissions held, those with what a level
+        among them covers (`expanded`), and the ones that wait for a person's yes each time."""
         cutoff = rfc3339(now())
         names: dict[str, tuple[list[str], list[str]]] = {}
         with ledger.session() as s:
@@ -230,7 +258,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                     continue
                 spec = integ.spec or {}
                 rows.append({"id": iid, "name": str(spec.get("name") or iid), "kind": integ.kind,
-                             "key": child_key(spec), "permissions": names[iid][0], "waiting": names[iid][1]})
+                             "key": child_key(spec), "permissions": names[iid][0],
+                             "expanded": list(cat.expanded(names[iid][0])), "waiting": names[iid][1]})
         return rows
 
     def lease(call: Call, integration: str, fresh: bool = False) -> dict:
@@ -315,7 +344,15 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     def tool_cards(_: Annotated[Caller, Depends(console)]):
         """The toolsets that are on, as the room reads them: where each is served and its card."""
         served = on if proxied_agent is not None else {}
-        return {"cards": [{"name": t.name, "path": f"/tools/{t.name}", "card": t.card()} for t in served.values()]}
+        cards = []
+        for t in served.values():
+            card = t.card()
+            for tool in card["tools"]:
+                # A level that covers a permission a tool names opens the tool too, so it is
+                # named beside it: a room that reads only this list still sees who holds it.
+                tool["permissions"] = opened_by(cat, tool["permissions"])
+            cards.append({"name": t.name, "path": f"/tools/{t.name}", "card": card})
+        return {"cards": cards}
 
     @app.api_route("/tools/{toolset}", methods=["GET", "POST", "DELETE"])
     async def own_tools(toolset: str, request: HttpRequest, authorization: str = Header(default="")):

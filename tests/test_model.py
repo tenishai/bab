@@ -32,3 +32,16 @@ def test_suite_passes_under_fga_cli():
     out = subprocess.run([fga, "model", "test", "--tests", "model/example.fga.yaml"], capture_output=True, text=True, check=False)
     assert out.returncode == 0, out.stdout + out.stderr
     assert "FAILING" not in out.stdout
+
+
+def test_a_level_is_an_action_like_any_other_in_the_model():
+    """The model keeps a level's own name: it gets the five relations every action gets,
+    and nothing in the model says what it covers. That is the catalogue's to say."""
+    room = catalogue.load("catalogues/room.yaml")
+    text = model.generate(room)
+    block = text.split("type integration\n", 1)[1]
+    for level in (a.name for a in room.actions if a.level):
+        assert f"    define {level}: [agent, agent with grant_window] or {level} from room\n" in block, level
+        assert f"    define ceiling_{level}: [team] or ceiling_{level} from room\n" in block, level
+    assert "    define aws_ec2_read: [agent, agent with grant_window] or aws_ec2_read from room\n" in block
+    assert "covers" not in text and "hidden" not in text

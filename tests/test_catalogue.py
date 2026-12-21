@@ -82,3 +82,144 @@ def test_vendors_have_a_kind_and_a_default():
 
     with pytest.raises(CatalogueError, match="kind"):
         Catalogue.from_dict({"resources": ["room"], "vendors": {"x": {"kind": "planet"}}})
+
+
+# ---- levels: one permission that stands for several ---------------------------------
+
+def _levels(*extra, level=None):
+    """A catalogue of two aws reads, a write and a datadog read, with one more entry or two."""
+    return {"resources": ["room"], "actions": [
+        {"name": "aws_ec2_read", "tier": "read", "vendor": "aws"},
+        {"name": "aws_s3_read", "tier": "read", "vendor": "aws"},
+        {"name": "aws_ec2_stop", "tier": "destroy", "vendor": "aws"},
+        {"name": "datadog_logs_read", "tier": "read", "vendor": "datadog"},
+        *extra]}
+
+
+def test_a_level_covers_reads_of_its_own_vendor_and_holding_it_is_holding_them():
+    cat = Catalogue.from_dict(_levels(
+        {"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["aws_ec2_read", "aws_s3_read"]},
+        {"name": "aws_area_compute_read", "tier": "read", "vendor": "aws", "level": "area", "covers": ["aws_ec2_read"],
+         "hidden": True}))
+    every, area, plain = cat.action("aws_all_read"), cat.action("aws_area_compute_read"), cat.action("aws_ec2_read")
+    assert (every.level, every.covers, every.hidden) == ("all", ("aws_ec2_read", "aws_s3_read"), False)
+    assert (area.level, area.covers, area.hidden) == ("area", ("aws_ec2_read",), True)
+    assert (plain.level, plain.covers, plain.hidden) == ("", (), False)
+    # A level comes before what it covers; each name is there once; a name the catalogue lacks stays.
+    assert cat.expanded(["aws_area_compute_read", "aws_ec2_stop"]) == ("aws_area_compute_read", "aws_ec2_read", "aws_ec2_stop")
+    assert cat.expanded(["aws_ec2_read", "aws_all_read", "aws_area_compute_read", "gone"]) == (
+        "aws_ec2_read", "aws_all_read", "aws_s3_read", "aws_area_compute_read", "gone")
+    assert cat.expanded([]) == () and cat.expanded(["datadog_logs_read"]) == ("datadog_logs_read",)
+    # What may be held in a permission's place: the area before the level that covers every read.
+    assert cat.levels_covering("aws_ec2_read") == ("aws_area_compute_read", "aws_all_read")
+    assert cat.levels_covering("aws_s3_read") == ("aws_all_read",) and cat.levels_covering("aws_ec2_stop") == ()
+
+
+@pytest.mark.parametrize("entries,msg", [
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["aws_rds_read"]}],
+     "covers 'aws_rds_read', which is not in the catalogue"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["datadog_logs_read"]}],
+     "covers 'datadog_logs_read', which belongs to datadog, not aws"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["aws_ec2_stop"]}],
+     "covers 'aws_ec2_stop', which is destroy; a level covers reads"),
+    ([{"name": "aws_area_compute_read", "tier": "read", "vendor": "aws", "level": "area", "covers": ["aws_ec2_read"]},
+      {"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["aws_area_compute_read"]}],
+     "covers 'aws_area_compute_read', which is itself a level"),
+    ([{"name": "aws_all", "tier": "mutate", "vendor": "aws", "level": "all", "covers": ["aws_ec2_read"]}],
+     "a level is for the read tier, not mutate"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all"}], "a level must say what it covers"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": []}], "a level must say what it covers"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "covers": ["aws_ec2_read"]}], "covers is for a level"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["aws_ec2_read"]},
+      {"name": "aws_every_read", "tier": "read", "vendor": "aws", "level": "all", "covers": ["aws_s3_read"]}],
+     "aws already has an all level, 'aws_all_read'"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "some", "covers": ["aws_ec2_read"]}],
+     "level must be one of"),
+    ([{"name": "aws_all_read", "tier": "read", "vendor": "aws", "level": "all", "covers": "aws_ec2_read"}],
+     "covers must be a list of permission names"),
+    ([{"name": "aws_rds_read", "tier": "read", "vendor": "aws", "hidden": "yes"}], "hidden must be true or false"),
+])
+def test_a_level_that_cannot_be_held_is_refused_in_one_line(entries, msg):
+    with pytest.raises(CatalogueError, match=msg) as refused:
+        Catalogue.from_dict(_levels(*entries))
+    assert "\n" not in str(refused.value)
+
+
+AREAS = ("compute", "networking", "data", "security", "observability", "cost", "account")
+
+
+def test_the_rooms_levels_are_full_read_access_and_the_areas_of_each_vendor():
+    cat = load("catalogues/room.yaml")
+    levels = {v: {a.name: a for a in cat.for_vendor(v) if a.level} for v in cat.vendor_names()}
+    assert {v: sorted(found) for v, found in levels.items() if found} == {
+        "aws": sorted(["aws_all_read", *(f"aws_area_{a}_read" for a in AREAS)]),
+        "gcp": sorted(["gcp_all_read", *(f"gcp_area_{a}_read" for a in AREAS)]),
+        "azure": ["azure_all_read"],
+        "datadog": ["datadog_all_read"],
+        "atlassian": ["atlassian_all_read", "atlassian_area_confluence_read", "atlassian_area_jira_read"]}
+    for vendor, found in levels.items():
+        if not found:
+            continue
+        # The levels are a vendor's first group, so a console lists them first.
+        assert [a.name for a in cat.for_vendor(vendor)][:len(found)] == list(found)
+        assert {a.group for a in found.values()} == {"Access level"} and not any(a.hidden or a.extra for a in found.values())
+        every = found[f"{vendor}_all_read"]
+        assert (every.level, every.label) == ("all", "Full read access")
+        # Full read access is every read the vendor has. Vertex AI is use of models, not a read of
+        # configuration, and stays a permission of its own.
+        reads = [a.name for a in cat.for_vendor(vendor) if a.tier == "read" and not a.level and a.name != "gcp_vertex_ai_user"]
+        assert sorted(every.covers) == sorted(reads), vendor
+        areas = [a for a in found.values() if a.level == "area"]
+        if areas:
+            # Every read is in one area and one only, but the one bundle that spans several.
+            once = sorted(name for a in areas for name in a.covers)
+            assert once == sorted(n for n in reads if n != "aws_inventory_read"), vendor
+    labels = {a.name: a.label for found in levels.values() for a in found.values() if a.level == "area"}
+    assert {labels[f"{v}_area_{a}_read"] for v in ("aws", "gcp") for a in AREAS} == {
+        "Compute", "Networking", "Data platforms", "Security", "Observability", "Cost", "Account"}
+    assert (labels["atlassian_area_jira_read"], labels["atlassian_area_confluence_read"]) == ("Jira", "Confluence")
+    # The area names are the vendor's own groups, the data platforms and the account put together.
+    groups = {name: cat.action(name).group for name in cat.action("aws_area_data_read").covers}
+    assert set(groups.values()) == {"Storage", "Database", "Messaging", "Analytics"}
+    assert {cat.action(n).group for n in cat.action("aws_area_account_read").covers} == {"Management"}
+    # What runs in a cluster is read through Compute and through Full read access.
+    assert cat.levels_covering("gcp_gke_workloads_read") == ("gcp_area_compute_read", "gcp_all_read")
+    assert cat.levels_covering("gcp_vertex_ai_user") == ()
+
+
+def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offered():
+    cat = load("catalogues/room.yaml")
+    hidden = {v: sorted(a.name for a in cat.for_vendor(v) if a.hidden) for v in cat.vendor_names()}
+    reads = lambda v: sorted(a.name for a in cat.for_vendor(v) if a.tier == "read" and not a.level)
+    assert hidden["aws"] == reads("aws") and len(hidden["aws"]) == 43
+    assert hidden["gcp"] == [n for n in reads("gcp") if n != "gcp_vertex_ai_user"] and len(hidden["gcp"]) == 25
+    assert hidden["atlassian"] == reads("atlassian") and len(hidden["atlassian"]) == 9
+    # Datadog's twelve reads stay offered one by one beside the level, and Azure's eight.
+    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "atlassian"))
+    assert len(cat.action("datadog_all_read").covers) == 12 and len(cat.action("azure_all_read").covers) == 8
+
+
+def test_a_levels_description_names_every_service_it_covers():
+    """The text a person reads is checked against the data: each permission a level covers
+    is named in the level's description by its own label, or by its group where it has no
+    label. Full read access on a cloud says every service and names none."""
+    cat = load("catalogues/room.yaml")
+    for level in (a for a in cat.actions if a.level):
+        text = level.description
+        assert text and text[0].isupper() and text.endswith(".") and "\N{EM DASH}" not in text and "  " not in text, level.name
+        if level.level == "all" and cat.vendor(level.vendor).kind == "cloud" and level.vendor != "azure":
+            continue
+        for name in level.covers:
+            covered = cat.action(name)
+            if covered.group == "Bundles":
+                continue  # a pack kept for old grants, not a service
+            family = covered.label or covered.group
+            assert family.lower() in text.lower(), (level.name, name, family)
+    # A read a cloud's level covers has a label, so no area's text can leave one out unnoticed.
+    assert all(cat.action(n).label for v in ("aws", "gcp", "azure") for a in cat.for_vendor(v) if a.level
+               for n in a.covers if cat.action(n).group != "Bundles")
+    assert cat.action("aws_all_read").description == (
+        "Read-only access to the configuration and metadata of every service in the account. Stored data is "
+        "excluded: object contents, database records, secret values and message payloads.")
+    assert cat.action("aws_area_compute_read").description == (
+        "EC2, Auto Scaling, Elastic Load Balancing, ECS, EKS, Lambda and ECR: configuration and status.")

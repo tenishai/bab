@@ -52,9 +52,9 @@ class FakeSts:
         self.clock = clock
         self.assumed: list[dict] = []
 
-    def assume(self, role_arn, token, name, seconds, policy):
+    def assume(self, role_arn, token, name, seconds, policy, policy_arns=None):
         n = len(self.assumed) + 1
-        self.assumed.append({"role": role_arn, "name": name, "policy": policy})
+        self.assumed.append({"role": role_arn, "name": name, "policy": policy, "managed": policy_arns})
         account, role = role_arn.split(":")[4], role_arn.rsplit("/", 1)[1]
         return {"Credentials": {"AccessKeyId": f"ASIAKEY{n}", "SecretAccessKey": f"secret-key-{n}",
                                 "SessionToken": f"session-token-{n}",
@@ -379,6 +379,136 @@ def test_a_session_is_used_only_when_a_session_policy_narrows_it(monkeypatch):
     assert r.sts.assumed == [] and r.aws.calls == []
     assert r.c.get("/leases", headers=ADMIN).json()["leases"] == []
     assert len(r.events("tool.refused")) == 3
+
+
+# ---- aws: levels ---------------------------------------------------------------------
+
+READ_ONLY = [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}]
+
+
+@pytest.fixture
+def areas(monkeypatch):
+    """A room where `ledger` holds two areas on one AWS account, and may be given more."""
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 0)
+    r = room(monkeypatch)
+    r.connect("aws-prod", PROD, ["aws_area_security_read", "aws_area_observability_read", "aws_all_read",
+                                 "aws_s3_read", "aws_ecs_update_service"])
+    r.grant("ledger", "aws-prod", ["aws_area_security_read", "aws_area_observability_read"])
+    return r
+
+
+def test_areas_hold_a_call_to_their_services_before_aws(areas):
+    """With areas held and not full read access, a service outside them is answered here,
+    in a sentence that names the areas held, the area the service is in and what an owner
+    can ask for. A service inside them is sent, on a session made the level's way."""
+    r = areas
+    # A level is shown by its label, here and in every sentence.
+    assert r.call("whoami") == (False, {"accounts": [
+        {"account": "aws-prod", "name": "Aws-Prod", "account_id": PROD, "permissions": ["Security", "Observability"],
+         "can_change_things": False}]})
+    assert r.call("whoami", {"account": "aws-prod"})[1]["permissions"] == ["Security", "Observability"]
+    # Inside the areas, under the SDK's own names for the services: IAM knows CloudWatch as
+    # cloudwatch and the SDK signs for it as monitoring, and Access Analyzer is access-analyzer.
+    inside = [("iam", "ListRoles"), ("kms", "ListKeys"), ("cloudtrail", "LookupEvents"), ("config", "DescribeConfigRules"),
+              ("accessanalyzer", "ListAnalyzers"), ("cloudwatch", "DescribeAlarms"), ("logs", "DescribeLogGroups")]
+    for service, action in inside:
+        assert r.call("call", {"service": service, "action": action})[0] is False, service
+    assert [(c[0], c[2]) for c in r.aws.calls] == inside
+    # The session: AWS's read-only policy by name, the Deny on data, and a Deny of what is outside the areas.
+    (session,) = r.sts.assumed
+    assert session["managed"] == READ_ONLY
+    assert [st["Sid"] for st in session["policy"]["Statement"]] == ["BabNoData", "BabAreas"]
+    assert session["policy"]["Statement"][1]["NotAction"] == [
+        "access-analyzer:*", "acm:*", "cloudtrail:*", "cloudwatch:*", "config:*", "guardduty:*", "iam:*", "kms:*",
+        "logs:*", "secretsmanager:*", "securityhub:*", "ssm:*", "wafv2:*", "xray:*"]
+    assert [row["permissions"] for row in r.c.get("/leases", headers=ADMIN).json()["leases"]] == [
+        ["aws_area_security_read", "aws_area_observability_read"]]
+    # Outside them: not sent, one sentence, one ledger event.
+    held = "on aws-prod you hold Security, Observability"
+    outside = [
+        ({"service": "ec2", "action": "DescribeInstances"},
+         f"ec2 is in Compute, and {held}; its owner can ask for Compute, or for Full read access"),
+        ({"service": "elbv2", "action": "DescribeLoadBalancers"},
+         f"elbv2 is in Compute, and {held}; its owner can ask for Compute, or for Full read access"),
+        ({"service": "s3", "action": "ListBuckets"},
+         f"s3 is in Data platforms, and {held}; its owner can ask for Data platforms, or for Full read access"),
+        ({"service": "resourcegroupstaggingapi", "action": "GetResources"},
+         f"resourcegroupstaggingapi is in Account, and {held}; its owner can ask for Account, or for Full read access"),
+        ({"service": "bedrock", "action": "ListFoundationModels"},
+         ("bedrock is in none of the areas you hold on aws-prod (Security, Observability); its owner can ask for "
+         "Full read access")),
+    ]
+    sent = len(r.aws.calls)
+    for ask, says in outside:
+        assert r.call("call", ask) == (True, says)
+    assert len(r.aws.calls) == sent and len(r.sts.assumed) == 1
+    assert [e["reason"] for e in reversed(r.events("tool.refused"))] == [says for _, says in outside]
+    # Who the session is, AWS answers whatever the session's policies say: no area closes it.
+    assert r.call("call", {"service": "sts", "action": "GetCallerIdentity"})[0] is False
+    assert r.call("call", {"service": "sts", "action": "GetSessionToken"})[1].startswith("sts:GetSessionToken hands back")
+    # What is settled first is still settled first: data is data in any area.
+    assert r.call("call", {"service": "secretsmanager", "action": "GetSecretValue"}) == (
+        True, "secretsmanager:GetSecretValue reads data, not configuration; no permission in the room allows it")
+    assert r.call("call", {"service": "nope", "action": "ListThings"})[1] == (
+        "'nope' is not an AWS service name (use the CLI spelling, e.g. ec2, iam, s3)")
+    # AWS's own refusal of a session held to areas says the areas too.
+    r.aws.answers["iam:ListRoles"] = _denied("with an explicit deny in a session policy")
+    assert r.call("call", {"service": "iam", "action": "ListRoles"}) == (
+        True, ("aws.call: AWS refused iam:ListRoles on aws-prod: it is outside the areas you hold there (Security, "
+              "Observability), or it reads data. Its owner can ask for the area it is in, or for Full read access; "
+              "data stays closed"))
+    r.aws.answers["iam:ListRoles"] = _denied("because no session policy allows the iam:ListRoles action")
+    assert "none of the permissions you hold there (Security, Observability) covers it" in r.call(
+        "call", {"service": "iam", "action": "ListRoles"})[1]
+
+
+def test_a_read_or_a_write_held_beside_an_area_is_open_by_its_own_actions(areas):
+    r = areas
+    r.grant("ledger", "aws-prod", ["aws_s3_read", "aws_ecs_update_service"])
+    assert r.call("whoami")[1]["accounts"][0]["permissions"] == [
+        "Security", "Observability", "aws_s3_read", "aws_ecs_update_service"]
+    for service, action in (("s3", "ListBuckets"), ("ecs", "UpdateService"), ("iam", "ListRoles")):
+        assert r.call("call", {"service": service, "action": action})[0] is False, service
+    # The rest of a service a write is on stays outside: the write is one action.
+    assert r.call("call", {"service": "ecs", "action": "ListClusters"}) == (
+        True, ("ecs is in Compute, and on aws-prod you hold Security, Observability; its owner can ask for Compute, "
+              "or for Full read access"))
+    allow, _, deny = r.sts.assumed[-1]["policy"]["Statement"]
+    assert allow["Action"] == ["ecs:UpdateService", "s3:GetAccountPublicAccessBlock", "s3:GetBucket*",
+                               "s3:GetEncryptionConfiguration", "s3:GetLifecycleConfiguration", "s3:GetObjectAcl",
+                               "s3:GetObjectTagging", "s3:GetReplicationConfiguration", "s3:List*"]
+    assert deny["NotAction"][-9:] == allow["Action"] and r.sts.assumed[-1]["managed"] == READ_ONLY
+
+
+def test_full_read_access_is_a_narrowed_session_held_to_no_area(areas):
+    r = areas
+    r.grant("ledger", "aws-prod", ["aws_all_read"])
+    assert r.call("whoami")[1]["accounts"][0]["permissions"] == ["Full read access"]
+    for service, action in (("ec2", "DescribeInstances"), ("bedrock", "ListFoundationModels"), ("iam", "ListRoles")):
+        assert r.call("call", {"service": service, "action": action})[0] is False, service
+    session = r.sts.assumed[-1]
+    assert session["managed"] == READ_ONLY and [st["Sid"] for st in session["policy"]["Statement"]] == ["BabNoData"]
+    # Data and changes are still settled here.
+    assert r.call("call", {"service": "s3", "action": "GetObject"})[1].startswith("s3:GetObject reads data")
+    assert r.call("call", {"service": "ec2", "action": "StopInstances"})[1].startswith("ec2:StopInstances is not a read")
+
+
+def test_the_gate_names_the_areas_held_and_what_to_ask_for():
+    """`gate` with what `areas` answered for a lease: the sentence a call outside them gets."""
+    limits = tools_aws.Areas(scope=("budgets:*", "ce:*", "ecs:UpdateService"), held=("Cost",),
+                             offered=(("Compute", frozenset({"ec2", "ecs"})), ("Cost", frozenset({"ce", "budgets"}))),
+                             every="Full read access")
+    tools_aws.gate("ce", "GetCostAndUsage", "aws-prod", False, limits)
+    tools_aws.gate("ecs", "UpdateService", "aws-prod", True, limits)
+    with pytest.raises(tools.Refused) as refused:
+        tools_aws.gate("ec2", "DescribeInstances", "aws-prod", False, limits)
+    assert str(refused.value) == ("ec2 is in Compute, and on aws-prod you hold Cost; its owner can ask for Compute, "
+                                  "or for Full read access")
+    with pytest.raises(tools.Refused, match=r"sns is in none of the areas you hold on aws-prod \(Cost\); its owner can "
+                                            "ask for Full read access"):
+        tools_aws.gate("sns", "ListTopics", "aws-prod", False, limits)
+    # Held to no area (no level, or full read access), nothing more is settled here.
+    tools_aws.gate("ec2", "DescribeInstances", "aws-prod", False, None)
 
 
 def _denied(why: str) -> ClientError:

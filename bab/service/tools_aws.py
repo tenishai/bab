@@ -15,8 +15,10 @@ AccessDenied:
 - an action that returns a credential is not sent;
 - an action that is not a read is sent only when the lease holds a permission above
   the read tier;
-- a lease is used only when its permissions carry IAM actions, so every session a
-  tool uses is one a session policy narrows.
+- a lease is used only when its permissions carry IAM actions, or one of them is a level,
+  so every session a tool uses is one a session policy narrows;
+- with areas held and not the account's full read access, a service outside them is not
+  sent: the session's own Deny would refuse it (`area_scope`, the minter's one copy).
 """
 
 from __future__ import annotations
@@ -26,10 +28,21 @@ import json
 import re
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
-from bab.service.minters import DATA_PLANE_DENY, session_policy
-from bab.service.tools import Call, Failed, Invalid, Refused, Tool, Toolset, ToolsetError
+from bab.service.minters import DATA_PLANE_DENY, MintError, area_scope, session_policy
+from bab.service.tools import (
+    Call,
+    Failed,
+    Invalid,
+    Refused,
+    Tool,
+    Toolset,
+    ToolsetError,
+    expanded,
+    shown,
+)
 
 NAME = "aws"
 READ_SCOPE = "aws:read"
@@ -81,6 +94,11 @@ _DENIED_CODES = ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation
 _EXPIRED_CODES = ("ExpiredToken", "ExpiredTokenException", "RequestExpired", "InvalidClientTokenId",
                   "UnrecognizedClientException")
 ASK = "its owner can ask for it"
+# The IAM service of an SDK service name, where it is neither that name nor the name the
+# SDK signs its requests for (`iam_services` reads all three).
+IAM_SERVICE = {"resourcegroupstaggingapi": "tag"}
+# What AWS answers whatever a session's policies say, so no area closes it.
+ALWAYS_ANSWERED = ("sts:GetCallerIdentity",)
 
 
 class Expired(Failed):
@@ -146,15 +164,90 @@ def holds_more_than_reads(call: Call, permissions) -> bool:
     return any(tier != "read" for tier in tiers)
 
 
+def _actions(call: Call, permissions) -> list:
+    """The catalogue's entries for these permissions and for what a level among them covers."""
+    return [a for a in map(call.catalogue.action, expanded(call, permissions)) if a is not None]
+
+
 def narrowed(call: Call, permissions) -> bool:
     """Whether a session for these permissions carries a session policy: at least one of
-    them lists IAM actions in the catalogue."""
-    actions = [a for a in map(call.catalogue.action, permissions) if a is not None]
-    return session_policy(actions) is not None
+    them lists IAM actions in the catalogue, or is a level, whose session is AWS's own
+    read-only policy and a Deny beside it."""
+    try:
+        return session_policy(_actions(call, permissions)) is not None
+    except MintError:
+        return False  # areas that cover nothing with IAM actions: no session is made for them
 
 
-def gate(service: str, action: str, account: str, changes: bool) -> None:
-    """Settle here what is not sent to AWS at all."""
+@dataclass(frozen=True)
+class Areas:
+    """What a session is held to when the levels an agent holds on an account are areas and
+    not its full read access: `scope` is the minter's own list (`area_scope`), `held` the
+    areas' labels, `offered` each area the catalogue has with the IAM services it covers,
+    and `every` the label of the level that covers them all."""
+
+    scope: tuple[str, ...]
+    held: tuple[str, ...]
+    offered: tuple[tuple[str, frozenset[str]], ...]
+    every: str
+
+
+def areas(call: Call, permissions) -> Areas | None:
+    """The areas a session for these permissions is held to, or None when it is held to
+    none: no level among them, or the level that covers every read."""
+    cat = call.catalogue
+    actions = _actions(call, permissions)
+    try:
+        scope = area_scope(actions)
+    except MintError:
+        return None
+    if scope is None:
+        return None
+    levels = [a for a in cat.for_vendor(NAME) if a.level]
+    offered = tuple((a.label or a.name, frozenset(
+        iam.partition(":")[0] for name in a.covers for iam in (getattr(cat.action(name), "extra", {}).get("iam") or [])))
+        for a in levels if a.level == "area")
+    every = next((a.label or a.name for a in levels if a.level == "all"), "")
+    mine = {a.name for a in actions}
+    # In the catalogue's order, whatever order the lease names them in.
+    return Areas(scope, tuple(a.label or a.name for a in levels if a.level == "area" and a.name in mine), offered, every)
+
+
+def iam_services(service: str) -> set[str]:
+    """The names IAM may know an SDK service by: its own, the one requests to it are signed
+    for, and the few that are neither. A service the SDK does not know is `Invalid`."""
+    from botocore.exceptions import UnknownServiceError
+
+    try:
+        with _session_lock:
+            signing = _botocore().get_service_model(service).signing_name
+    except UnknownServiceError as exc:
+        raise Invalid(f"{service!r} is not an AWS service name (use the CLI spelling, e.g. ec2, iam, s3)") from exc
+    return {name for name in (service, signing, IAM_SERVICE.get(service)) if name}
+
+
+def outside_areas(service: str, action: str, account: str, limits: Areas) -> Refused | None:
+    """Why a call falls outside the areas held on an account, or None when it does not. The
+    sentence names the areas held, the area the service is in when the catalogue has one,
+    and what an owner can ask for: that area, or the level that covers them all."""
+    names = iam_services(service)
+    if _matches(service, action, ALWAYS_ANSWERED):
+        return None
+    if any(fnmatch.fnmatchcase(f"{name}:{action}", pattern) for name in names for pattern in limits.scope):
+        return None
+    holds = ", ".join(limits.held)
+    full = f"for {limits.every}" if limits.every else "for every area"
+    home = next((label for label, services in limits.offered if names & services), None)
+    if home is None:
+        return Refused(f"{service} is in none of the areas you hold on {account} ({holds}); "
+                       f"its owner can ask {full}")
+    return Refused(f"{service} is in {home}, and on {account} you hold {holds}; "
+                   f"its owner can ask for {home}, or {full}")
+
+
+def gate(service: str, action: str, account: str, changes: bool, limits: Areas | None = None) -> None:
+    """Settle here what is not sent to AWS at all. `limits` is what `areas` answered for
+    the lease: with areas held, a service outside them stops here."""
     if _matches(service, action, DATA_PLANE_DENY):
         raise Refused(f"{service}:{action} reads data, not configuration; no permission in the room allows it")
     if _matches(service, action, CREDENTIAL_READS):
@@ -162,6 +255,9 @@ def gate(service: str, action: str, account: str, changes: bool) -> None:
     if not is_read(service, action) and not changes:
         raise Refused(f"{service}:{action} is not a read, and you hold only read permissions on {account}; "
                       f"{ASK}")
+    refusal = outside_areas(service, action, account, limits) if limits is not None else None
+    if refusal is not None:
+        raise refusal
 
 
 # ---- which account ----------------------------------------------------------------
@@ -220,6 +316,7 @@ class Session:
         self.take()
 
     def _not_narrowed(self, permissions) -> Refused:
+        permissions = shown(self.call.catalogue, permissions)
         return Refused(f"the permissions {self.call.agent} holds on {self.account} ({', '.join(permissions)}) list no "
                        "AWS actions, so no session policy would narrow the session and none is used; "
                        "an admin can give those permissions their actions in the catalogue")
@@ -242,15 +339,27 @@ class Session:
     def changes(self) -> bool:
         return holds_more_than_reads(self.call, self.granted)
 
+    @property
+    def areas(self) -> Areas | None:
+        """The areas this lease is held to, or None when it is held to none (`areas`)."""
+        return areas(self.call, self.granted)
+
+    @property
+    def shown(self) -> list[str]:
+        """What the lease granted, as it is said to the agent: a level by its label."""
+        return shown(self.call.catalogue, self.granted)
+
     def invoke(self, service: str, action: str, params: dict[str, Any], region: str) -> Any:
         """One AWS call on the lease's session. A session AWS says has ended is dropped and
         asked for once more."""
         self.call.operation = f"{service}:{action}"
         try:
-            return _invoke(self.lease["credential"], self.account, self.granted, service, action, params, region)
+            return _invoke(self.lease["credential"], self.account, self.shown, service, action, params, region,
+                           self.areas)
         except Expired:
             self.take(fresh=True)
-            return _invoke(self.lease["credential"], self.account, self.granted, service, action, params, region)
+            return _invoke(self.lease["credential"], self.account, self.shown, service, action, params, region,
+                           self.areas)
 
 
 # ---- AWS (botocore) ---------------------------------------------------------------
@@ -291,10 +400,13 @@ def _client(credential: dict, service: str, region: str) -> Any:
         raise Failed(f"could not reach {service} in {region}: {exc}") from exc
 
 
-def _describe_client_error(service: str, action: str, account: str, granted: list[str], exc: Any) -> Failed:
+def _describe_client_error(service: str, action: str, account: str, granted: list[str], exc: Any,
+                           limits: Areas | None = None) -> Failed:
     """AWS's refusal as one sentence that says whose move it is. AWS words the reason: the
     session policy (the agent's permissions), the role's own policy (the account), or an
-    explicit deny (data, or a rule of the organization)."""
+    explicit deny (data, a rule of the organization, or with areas held (`limits`) the
+    session's own Deny of what is outside them). `granted` is what the lease granted as
+    it is shown: a level by its label."""
     err = (getattr(exc, "response", None) or {}).get("Error", {}) or {}
     code, message = str(err.get("Code") or "error"), str(err.get("Message") or "")
     if code in _EXPIRED_CODES:
@@ -302,6 +414,10 @@ def _describe_client_error(service: str, action: str, account: str, granted: lis
     if code in _DENIED_CODES or code.endswith(("AccessDenied", "UnauthorizedOperation")):
         held = ", ".join(granted) or "nothing"
         what = f"AWS refused {service}:{action} on {account}"
+        if "explicit deny in a session policy" in message and limits is not None:
+            full = f"for {limits.every}" if limits.every else "for every area"
+            return Failed(f"{what}: it is outside the areas you hold there ({', '.join(limits.held)}), or it reads "
+                          f"data. Its owner can ask for the area it is in, or {full}; data stays closed", "denied")
         if "explicit deny" in message:
             return Failed(f"{what}: it is denied outright there (a read of data, or a rule of the AWS organization), "
                           "and no permission in the room changes that", "denied")
@@ -318,7 +434,7 @@ def _describe_client_error(service: str, action: str, account: str, granted: lis
 
 
 def _invoke(credential: dict, account: str, granted: list[str], service: str, action: str,
-            params: dict[str, Any], region: str) -> Any:
+            params: dict[str, Any], region: str, limits: Areas | None = None) -> Any:
     from botocore import xform_name
     from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
@@ -328,7 +444,7 @@ def _invoke(credential: dict, account: str, granted: list[str], service: str, ac
     try:
         out = getattr(client, xform_name(action))(**params)
     except ClientError as exc:
-        raise _describe_client_error(service, action, account, granted, exc) from exc
+        raise _describe_client_error(service, action, account, granted, exc, limits) from exc
     except ParamValidationError as exc:
         raise Invalid(f"{service}:{action} does not take those params: {str(exc)[:600]}") from exc
     except (BotoCoreError, TypeError) as exc:
@@ -370,13 +486,13 @@ def whoami(call: Call) -> dict[str, Any]:
     if not str(call.arguments.get("account") or "").strip():
         held = accounts(call)
         return {"accounts": [{"account": row["id"], "name": row["name"], "account_id": row["key"] or None,
-                              "permissions": row["permissions"],
-                              **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
+                              "permissions": shown(call.catalogue, row["permissions"]),
+                              **({"waiting_for_approval": shown(call.catalogue, row["waiting"])} if row["waiting"] else {}),
                               "can_change_things": holds_more_than_reads(call, row["permissions"])}
                              for row in held],
                 **({} if held else {"note": f"{call.agent} holds no AWS account; {ASK}"})}
     session = Session(call)
-    out: dict[str, Any] = {"account": session.account, "name": session.row["name"], "permissions": session.granted}
+    out: dict[str, Any] = {"account": session.account, "name": session.row["name"], "permissions": session.shown}
     hit = _ASSUMED_RE.match(str(session.lease["credential"].get("assumed_role_arn") or ""))
     if hit:
         out |= {"account_id": hit.group(1), "role": hit.group(2), "session": hit.group(3)}
@@ -392,7 +508,7 @@ def call_action(call: Call) -> dict[str, Any]:
     service, action, region, params = _service(arguments), _action(arguments), _region(arguments), _params(arguments)
     call.operation = f"{service}:{action}"
     session = Session(call)
-    gate(service, action, session.account, session.changes)
+    gate(service, action, session.account, session.changes, session.areas)
     return jsonable(session.invoke(service, action, params, region))
 
 
@@ -450,7 +566,7 @@ def lake_query(call: Call) -> dict[str, Any]:
     region = _region(arguments)
     call.operation = "cloudtrail:StartQuery"
     session = Session(call)
-    gate("cloudtrail", "StartQuery", session.account, session.changes)
+    gate("cloudtrail", "StartQuery", session.account, session.changes, session.areas)
     started = session.invoke("cloudtrail", "StartQuery", {"QueryStatement": sql.rstrip(";")}, region)
     query_id = str(started.get("QueryId") or "")
     deadline = time.monotonic() + QUERY_WAIT_SEC
