@@ -42,6 +42,11 @@ env:
   # BAB_TOOLS_WORKERS is how many tool calls run at once (default 8).
   # BAB_TOOLS: aws,gcp,k8s
   # BAB_TOOLS_WORKERS: "8"
+  # Optional: how many days a tool call stays on record (default 30). Every
+  # tool call bab serves or refuses, its own tools and the MCP calls it
+  # carries, is one `tool.called` event; older ones are deleted as new ones
+  # are written. No other event is ever deleted.
+  # BAB_TOOL_CALL_DAYS: "30"
   # Optional, off by default: a reviewer may not approve a request they
   # raised themselves. For a room with more than one reviewer.
   # BAB_REVIEWER_NOT_REQUESTER: "1"

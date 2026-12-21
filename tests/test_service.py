@@ -2622,3 +2622,239 @@ def test_a_room_with_no_secret_store_refuses_a_credential_in_a_sentence_and_save
     assert c.get("/integrations", headers=ADMIN).json()["integrations"] == []
     # Without a credential the connection still saves: there is just nothing to lease from it yet.
     assert c.put("/integrations/acme-tools", json=put, headers=ADMIN).status_code == 200
+
+
+# ---- every carried tool call is on record --------------------------------------------
+
+def carrying(monkeypatch, serve):
+    """A room that carries to one connected server, `pay`, which `ledger` holds a read on
+    and which has no tool rules, and to a second, `docs`, which nobody holds. `serve` is
+    the server: it is handed each request that reaches it and answers."""
+    import httpx
+
+    c, _, _, _, ledger = connections_room(carries=True)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(serve), **kw))
+    for name in ("pay", "docs"):
+        body = {"vendor": "mcp", "ceiling": ["mcp_tools_read", "mcp_tools_write"], "credential": {"token": f"tok-{name}"},
+                "spec": {"url": f"https://mcp.{name}.example"}}
+        assert c.put(f"/integrations/{name}", json=body, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "pay", ["mcp_tools_read"])
+    return c, ledger
+
+
+def answering(status, kind, *chunks):
+    """A server's answer, streamed a chunk at a time; a chunk that is an exception is raised."""
+    import httpx
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+
+    return httpx.Response(status, stream=Answer(), headers={"content-type": kind})
+
+
+def tool_call(tool, rid=7, **arguments):
+    return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+
+def on_record(c):
+    """The `tool.called` rows, oldest first, each without its milliseconds."""
+    rows = c.get("/events?kind=tool.called&order=asc", headers=ADMIN).json()["events"]
+    assert all(isinstance(r["detail"]["ms"], int) and r["actor"] == r["detail"]["agent"] for r in rows)
+    return [{k: v for k, v in r["detail"].items() if k != "ms"} for r in rows]
+
+
+MINE = {"Authorization": "Bearer ledger-pod"}
+
+
+def test_a_carried_tool_call_is_one_row_on_record_and_no_other_method_is(monkeypatch):
+    """Wire shape of `tool.called` for a carried call: the agent, the connection, the tool
+    as it was named, how it ended and how long it took. One row for each `tools/call`, a
+    batch one each, and none for any other method or for a call that is not a POST.
+    Nothing that was asked or answered, and no token of either side, is in a row."""
+    import json
+
+    answer = {"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "the-answer"}], "isError": False}}
+    seen = []
+
+    def serve(request):
+        seen.append(request.method)
+        return answering(200, "application/json", json.dumps(answer).encode())
+
+    c, ledger = carrying(monkeypatch, serve)
+    for method in ("initialize", "tools/list", "ping", "notifications/initialized"):
+        assert c.post("/mcp/pay", json={"jsonrpc": "2.0", "id": 1, "method": method}, headers=MINE).status_code == 200
+    # Another method that names something is not a call to a tool either.
+    named = {"jsonrpc": "2.0", "id": 1, "method": "prompts/get", "params": {"name": "a_prompt"}}
+    assert c.post("/mcp/pay", json=named, headers=MINE).status_code == 200
+    assert c.get("/mcp/pay", headers=MINE).status_code == 200
+    assert c.post("/mcp/pay", content="{not json", headers=MINE).status_code == 200
+    assert len(seen) == 7 and on_record(c) == []
+
+    r = c.post("/mcp/pay", json=tool_call(" list_things ", q="an-argument"), headers=MINE)
+    assert r.status_code == 200 and r.json() == answer
+    assert on_record(c) == [{"agent": "ledger", "via": "proxy", "integration": "pay", "tool": "list_things", "outcome": "ok"}]
+    # A batch is one row a call, in the order they were asked, and a field is read by its name in any case.
+    batch = [tool_call("list_things", 1), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+             {"jsonrpc": "2.0", "id": 3, "Method": "tools/call", "Params": {"Name": "get_thing", "Arguments": {"id": "an-argument"}}}]
+    assert c.post("/mcp/pay", json=batch, headers=MINE).status_code == 200
+    assert [(row["tool"], row["outcome"]) for row in on_record(c)[1:]] == [("list_things", "ok"), ("get_thing", "ok")]
+    # A call that names no tool is no call to record.
+    assert c.post("/mcp/pay", json={"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {}}, headers=MINE).status_code == 200
+    assert len(on_record(c)) == 3
+    written = everything_written_down(c, ledger)
+    assert not any(word in written for word in ("an-argument", "the-answer", "tok-pay", "ledger-pod"))
+    assert c.get("/agents/ledger/last-call", headers=OWNER).json() | {"at": ""} == {
+        "agent": "ledger", "at": "", "via": "proxy", "toolset": None, "integration": "pay", "tool": "get_thing", "outcome": "ok"}
+
+
+def test_a_carried_calls_outcome_is_what_the_server_said_read_without_holding_the_answer(monkeypatch):
+    """`ok` or `error` for a call the server answered: its HTTP status, then the JSON-RPC
+    message under the call's id, an error object or a result with `isError`. A stream is
+    read the same way from a copy of what passed, when it ended inside the copy. An answer
+    longer than the copy keeps is passed on whole and is `ok` on a 2xx: it is never held
+    to be read. A server that cannot be reached, or stops part way, is `failed`."""
+    import json
+
+    import httpx
+
+    from bab.service import app as service
+
+    def result(rid, failed=False, text="x"):
+        return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": text}], "isError": failed}}
+
+    def error(rid):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "the vendor said no"}}
+
+    def event(message):
+        return b"event: message\r\ndata: " + json.dumps(message).encode() + b"\r\n\r\n"
+
+    progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}
+    long = "x" * (service.ANSWER_READ_MAX + 1)
+    answers = {
+        "plain ok": (200, "application/json", [json.dumps(result(7)).encode()]),
+        "plain error object": (200, "application/json; charset=utf-8", [json.dumps(error(7)).encode()]),
+        "plain isError": (200, "application/json", [b'{"jsonrpc": "2.0", "id": 7, "result": {"isE', b'rror": true}}']),
+        "http error": (500, "text/plain", [b"down"]),
+        "an error under no id": (200, "application/json", [json.dumps(error(None)).encode()]),
+        "stream ok": (200, "text/event-stream", [event(progress), event(result(7))]),
+        "stream isError": (200, "text/event-stream", [event(progress)[:9], event(progress)[9:] + event(result(7, True))]),
+        "stream error object": (200, "Text/Event-Stream; charset=utf-8", [b"data: " + json.dumps(error(7)).encode() + b"\n\n"]),
+        "too long to read": (200, "application/json", [json.dumps(result(7, True, long)).encode()]),
+        "too long a stream": (200, "text/event-stream", [event(result(7, True, long))]),
+        "another form": (200, "text/plain", [json.dumps(error(7)).encode()]),
+        "nothing said": (202, "application/json", []),
+        "cut": (200, "application/json", [b'{"jsonrpc": ', httpx.ReadError("cut")]),
+        "away": None,
+    }
+    said = {"plain ok": "ok", "plain error object": "error", "plain isError": "error", "http error": "error",
+            "an error under no id": "error", "stream ok": "ok", "stream isError": "error", "stream error object": "error",
+            "too long to read": "ok", "too long a stream": "ok", "another form": "ok", "nothing said": "ok",
+            "cut": "failed", "away": "failed"}
+
+    def serve(request):
+        asked = json.loads(request.content)
+        answer = answers[(asked[0] if isinstance(asked, list) else asked)["params"]["name"]]
+        if answer is None:
+            raise httpx.ConnectError("no route")
+        status, kind, chunks = answer
+        return answering(status, kind, *chunks)
+
+    c, _ = carrying(monkeypatch, serve)
+    for name, (status, _, chunks) in ((n, a) for n, a in answers.items() if a and n != "cut"):
+        r = c.post("/mcp/pay", json=tool_call(name), headers=MINE)
+        # The answer reaches the caller as the server gave it, every byte, whatever is read of it.
+        assert (r.status_code, r.content) == (status, b"".join(chunks)), name
+    with pytest.raises(httpx.ReadError):
+        c.post("/mcp/pay", json=tool_call("cut"), headers=MINE)
+    r = c.post("/mcp/pay", json=tool_call("away"), headers=MINE)
+    assert (r.status_code, r.json()["error"]["message"]) == (502, "pay did not answer: ConnectError")
+    assert {row["tool"]: row["outcome"] for row in on_record(c)} == said and len(on_record(c)) == len(said)
+    # A batch is answered in one document: each call's outcome is the answer under its own id.
+    answers["batch"] = (200, "application/json", [json.dumps([error("b"), result(1)]).encode()])
+    batch = [tool_call("batch", 1), tool_call("batch", "b"), tool_call("batch", 3)]
+    c.post("/mcp/pay", json=batch, headers=MINE)
+    assert [row["outcome"] for row in on_record(c)[len(said):]] == ["ok", "error", "ok"]
+
+
+def test_a_carried_call_the_service_refuses_is_on_record_as_refused(monkeypatch):
+    """A `tools/call` the connection's rules do not open is answered by the carrier and
+    is `refused`, each call of a batch that is refused whole. So is a call on a connection
+    the agent holds nothing on. A caller that is no agent leaves no row."""
+    reached = []
+
+    def serve(request):
+        reached.append(request)
+        return answering(200, "application/json", b'{"jsonrpc": "2.0", "id": 7, "result": {}}')
+
+    c, ledger = carrying(monkeypatch, serve)
+    rules = {"tool_rules": {"default": ["mcp_tools_read"], "tools": {"create_thing": ["mcp_tools_write"]}}}
+    assert c.put("/integrations/pay/rules", json=rules, headers=ADMIN).status_code == 200
+    assert "error" not in c.post("/mcp/pay", json=tool_call("list_things"), headers=MINE).json()
+    assert c.post("/mcp/pay", json=tool_call("create_thing", text="an-argument"), headers=MINE).json()["error"]["message"] == (
+        "ledger may not call create_thing on pay")
+    assert len(c.post("/mcp/pay", json=[tool_call("list_things", 1), tool_call("create_thing", 2)], headers=MINE).json()) == 2
+    r = c.post("/mcp/docs", json=tool_call("read_page"), headers=MINE)
+    assert (r.status_code, r.json()["error"]["message"]) == (403, "ledger holds nothing on docs")
+    assert c.post("/mcp/nowhere", json=tool_call("read_page"), headers=MINE).status_code == 404
+    assert c.post("/mcp/docs", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=MINE).status_code == 403
+    assert c.post("/mcp/pay", json=tool_call("list_things"), headers={"Authorization": "Bearer stray-pod"}).status_code == 401
+    assert c.post("/mcp/pay", json=tool_call("list_things")).status_code == 401
+    assert len(reached) == 1
+    assert [(row["integration"], row["tool"], row["outcome"]) for row in on_record(c)] == [
+        ("pay", "list_things", "ok"), ("pay", "create_thing", "refused"), ("pay", "list_things", "refused"),
+        ("pay", "create_thing", "refused"), ("docs", "read_page", "refused"), ("nowhere", "read_page", "failed")]
+    assert all(row["agent"] == "ledger" and row["via"] == "proxy" for row in on_record(c))
+    assert "an-argument" not in everything_written_down(c, ledger)
+
+
+def test_a_ledger_that_cannot_take_the_row_does_not_fail_a_carried_call(monkeypatch, caplog):
+    c, ledger = carrying(monkeypatch, lambda request: answering(200, "application/json", b'{"jsonrpc": "2.0", "id": 7, "result": {}}'))
+    real = ledger.event
+
+    def broken(s, at, kind, actor, **detail):
+        if kind == "tool.called":
+            raise RuntimeError("the database is away")
+        return real(s, at, kind, actor, **detail)
+
+    ledger.event = broken
+    r = c.post("/mcp/pay", json=tool_call("list_things"), headers=MINE)
+    assert (r.status_code, r.json()) == (200, {"jsonrpc": "2.0", "id": 7, "result": {}})
+    assert c.post("/mcp/docs", json=tool_call("read_page"), headers=MINE).status_code == 403
+    assert on_record(c) == [] and caplog.text.count("were not put on record: RuntimeError") == 2
+
+
+def test_an_older_database_gains_the_agent_column_and_the_indexes_at_start(tmp_path):
+    """How the ledger's schema moves: there is no migration tool. A start adds what a
+    database born earlier lacks, here the `agent` column of `events`, filled once from each
+    row's `detail.agent`, and the two indexes the tool call record is read and pruned by."""
+    import json
+
+    from sqlalchemy import create_engine, inspect, text
+
+    url = f"sqlite+pysqlite:///{tmp_path / 'bab.db'}"
+    old = create_engine(url)
+    with old.begin() as conn:
+        conn.execute(text("CREATE TABLE events (id INTEGER PRIMARY KEY, at DATETIME NOT NULL, kind VARCHAR(32) NOT NULL, "
+                          "actor VARCHAR(320), detail JSON NOT NULL)"))
+        for detail in ({"agent": "sherlock", "reason": "not granted"}, {"tuples": 3}, {"agent": "x" * 101}, {"agent": ["a"]}):
+            conn.execute(text("INSERT INTO events (at, kind, actor, detail) VALUES ('2026-10-27 12:00:00.000000', 'lease.refused', "
+                              "'sherlock', :detail)"), {"detail": json.dumps(detail)})
+    old.dispose()
+    wanted = {"ix_events_agent_kind_id": ["agent", "kind", "id"], "ix_events_kind_at": ["kind", "at"]}
+
+    def indexes(ledger):
+        return {i["name"]: i["column_names"] for i in inspect(ledger.engine).get_indexes("events")}
+
+    for _ in range(2):  # the second start finds nothing to add
+        ledger = Ledger(url)
+        assert indexes(ledger).items() >= wanted.items()
+        with ledger.session() as s:
+            assert [e.agent for e in s.scalars(select(Event).order_by(Event.id))][:3] == ["sherlock", None, None]
+            assert len(list(s.scalars(select(Event).where(Event.agent == "sherlock")))) == 1
+        ledger.engine.dispose()
+    assert indexes(Ledger()).items() >= wanted.items()

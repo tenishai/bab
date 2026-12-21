@@ -21,6 +21,52 @@ All notable changes to bab are documented here. The format follows
   `vendors.<name>.rest` in a catalogue, kept as written: nothing reads it yet and no
   route shows it.
 
+## [0.4.45] - 2026-12-21
+
+### Added
+
+- **Every tool call is on record.** bab writes one `tool.called` event for each tool call
+  it serves or refuses, so a room can show what an agent did and when it last used a
+  tool. Two kinds of call are recorded: a call to one of bab's own tools
+  (`/tools/<toolset>`) and a `tools/call` carried to a connection's MCP server
+  (`/mcp/<integration>`); a batch is one event a call, and no other method is recorded.
+  The event's actor is the agent and its detail is `agent`, `via` (`tools` or `proxy`),
+  `toolset` (bab's own tools), `integration`, `tool`, `operation` (bab's own tools, such
+  as `ec2:DescribeInstances`), `outcome` and `ms`. There is never an argument, a
+  parameter, a body or an answer in it, and no token or credential.
+  - `outcome` for bab's own tools is the word the log line already has: `ok`, `refused`,
+    `invalid`, `denied`, `failed`, `busy`, and `error` for a tool that broke. A refused
+    call still writes `tool.refused`, unchanged, which keeps the sentence.
+  - `outcome` for a carried call is `ok` when the server answered the call with no error,
+    `error` when it answered an HTTP status that is not 2xx, a JSON-RPC error object or a
+    result with `isError`, `refused` when bab answered in the server's place (the
+    connection's tool rules, a call that cannot be signed, or an agent that holds nothing
+    on the connection) and `failed` when the server could not be reached or stopped
+    answering part way.
+  - A carried answer is passed on as it comes and is never held back to be read. bab
+    keeps a copy of at most the first 64 KiB as the bytes pass and reads the outcome from
+    it once the answer has ended: a JSON answer, or a stream of events that ended inside
+    the copy. A longer answer, or one in another form, is `ok` on a 2xx.
+  - The event is written after the answer is decided. A ledger that cannot take it is a
+    log line and never fails the call.
+- `GET /events` takes `order=asc` for oldest first; newest first is still the default.
+  With `kind=tool.called&agent=<name>&since=&until=&limit=` it lists an agent's calls in
+  a window.
+- `GET /agents/{agent}/last-call` (console): the agent's newest tool call on record as
+  `agent`, `at`, `via`, `toolset`, `integration`, `tool` and `outcome`, the ones that do
+  not apply null. 404 with a sentence when none is on record.
+- `BAB_TOOL_CALL_DAYS` (default 30): how many days a `tool.called` event is kept. Nothing
+  in the service runs on a timer, so older ones are deleted as new ones are written, at
+  most once an hour. No other kind of event is ever deleted.
+
+### Changed
+
+- The `events` table has an `agent` column, the agent a row is about (`detail.agent`),
+  and two indexes: (`agent`, `kind`, `id`) and (`kind`, `at`). `GET /events?agent=` reads
+  the column, and answers what it answered before. There is no migration to run: the
+  service adds the column and the indexes when it starts, and fills the column once for
+  the rows already there.
+
 ## [0.4.44] - 2026-12-21
 
 ### Added
