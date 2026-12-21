@@ -76,6 +76,16 @@ def _workers() -> int:
     return int(raw)
 
 
+def _days() -> int:
+    """How many days a tool call stays on record: `BAB_TOOL_CALL_DAYS`, 30 unless it says."""
+    raw = os.environ.get("BAB_TOOL_CALL_DAYS", "").strip()
+    if not raw:
+        return 30
+    if not raw.isdigit() or int(raw) < 1:
+        raise SystemExit(f"BAB_TOOL_CALL_DAYS {raw!r}: a whole number of days, 1 or more")
+    return int(raw)
+
+
 def build_app():
     cat = cat_mod.load(os.environ.get("BAB_CATALOGUE", "catalogues/room.yaml"))
     url, token = _required("BAB_FGA_URL"), os.environ.get("BAB_FGA_TOKEN") or None
@@ -95,6 +105,7 @@ def build_app():
                         security_team=_required("BAB_SECURITY_TEAM"),
                         gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None,
                         reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"),
-                        reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"), tools_workers=_workers())
+                        reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"), tools_workers=_workers(),
+                        tool_call_days=_days())
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
                       default_minters(), settings, proxy_verifier=proxy_verifier(), toolsets=own_toolsets(cat))

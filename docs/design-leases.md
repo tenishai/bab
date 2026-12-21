@@ -422,6 +422,7 @@ agent's own token and says which agent sees which tool.
 | `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. There are three: `aws`, `gcp` and `k8s` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
+| `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
 
 Each toolset is an MCP server at `POST /tools/<name>` (`/tools/aws`), one
 JSON-RPC message a POST, with no session. `GET /tools/cards` lists the
@@ -429,6 +430,55 @@ toolsets that are on for the console. A tool's lease is the lease
 `POST /leases` gives, and its ledger row carries `via: tools`. What a tool
 will not do for an agent is a tool result with one sentence, and a
 `tool.refused` event in the ledger.
+
+### Every tool call is on record
+
+A room shows what an agent did and when it last used a tool, so bab writes
+one `tool.called` event for each tool call it serves or refuses: a call to one
+of its own tools, and a `tools/call` it carries to a connection's MCP server
+(`/mcp/<integration>`; a batch is one event a call, and no other method is
+recorded). The event's actor is the agent. Its detail:
+
+| field | what it says |
+|---|---|
+| `agent` | the agent that called |
+| `via` | `tools` for one of bab's own tools, `proxy` for a carried call |
+| `toolset` | bab's own tools only: `aws`, `gcp` or `k8s` |
+| `integration` | the connection the call ran on. A carried call always has one; one of bab's own tools has one when it took a lease, and null otherwise |
+| `tool` | the tool's name as bab was sent it, at most 128 characters |
+| `operation` | bab's own tools only: what the call did at the vendor, such as `ec2:DescribeInstances`, or null. It is made from the vendor's own names, never from an argument's value |
+| `outcome` | how it ended, one word (below) |
+| `ms` | how long it took, in whole milliseconds |
+
+There is never an argument, a parameter, a body or an answer in the event,
+and no token or credential: the same rule the log line follows.
+
+| outcome | bab's own tools | a carried call |
+|---|---|---|
+| `ok` | the tool answered | the server answered the call with no error |
+| `refused` | the agent may not do this (a `tool.refused` event keeps the sentence) | the connection's tool rules do not open the tool, the call could not be signed, or the agent holds nothing on the connection |
+| `invalid` | the call cannot be read, or names a tool the toolset does not have | |
+| `denied` | the vendor said no | |
+| `failed` | the vendor could not be reached or refused the call | the call could not be made, the server could not be reached, or it stopped answering part way |
+| `busy` | every tool thread was taken | |
+| `error` | the tool itself broke (the log line names the exception) | the server answered with an HTTP status that is not 2xx, a JSON-RPC error object, or a result with `isError` |
+
+A carried answer is passed on to the agent as it comes and is never held
+back to be read. bab keeps a copy of at most the first 64 KiB as the bytes
+pass and reads the outcome from that copy once the answer has ended: a JSON
+answer, or a stream of events that ended inside the copy. An answer that is
+longer, or in another form, cannot be read that way and is `ok` when the
+status is 2xx.
+
+The event is written after the answer is decided, and a ledger that cannot
+take it is a log line: it never fails the call. The rows are kept
+`BAB_TOOL_CALL_DAYS` days. Nothing in the service runs on a timer, so the old
+ones are deleted as new ones are written, at most once an hour. No other kind
+of event is ever deleted.
+
+A room reads them two ways. `GET /events?kind=tool.called&agent=<name>&since=<time>&until=<time>&limit=<n>`
+lists an agent's calls in a window, newest first, or oldest first with
+`order=asc`. `GET /agents/<name>/last-call` answers the newest one alone.
 
 The `aws` toolset has four tools: `whoami`, `call` (one AWS API action on an
 account the agent holds), `operations` (a service's actions and their
@@ -469,13 +519,15 @@ instance):
 | `decisions` | a reviewer's verdict on a request: who, when, approve or deny, reason |
 | `grants` | an active permission with its expiry and the tuple it wrote |
 | `leases` | a minted credential: agent, integration, permissions, task, issued, expires, consistency token |
-| `events` | everything else bab did (sweeps, revokes, minter failures) |
+| `events` | everything else bab did (sweeps, revokes, minter failures), and every tool call (`tool.called`, kept `BAB_TOOL_CALL_DAYS` days). `agent` is the agent a row is about, indexed with the kind |
 
 Per-call activity lives with the vendor and names the agent: CloudTrail
 rows carry the session name `bab-<agent>` in the assumed-role ARN, GitHub audit carries the installation token's
-actor, Datadog audit carries the key's name, which carries the agent's. The console's Activity view
-reads bab's leases and links to the vendor's log for the window. bab does
-not proxy calls and does not try to see them.
+actor, Datadog audit carries the key's name, which carries the agent's. What an agent did with a
+credential it was leased is in the vendor's log, and the console links to it for the window. The
+calls that pass through bab itself, its own tools and the MCP calls it carries, are in the ledger
+too: one `tool.called` event each, with the tool's name and how it ended and nothing of what was
+asked or answered (see "Every tool call is on record").
 
 ## API
 
@@ -491,6 +543,8 @@ not proxy calls and does not try to see them.
 | GET | `/catalogue/{integration}` | console | the permission tree for the picker |
 | POST | `/check` | anyone with a token | increment one's verdict, kept |
 | POST | `/sweep` | cron | delete expired tuples and vendor-side keys |
+| GET | `/events?kind=&agent=&since=&until=&limit=&order=` | console | the ledger's events, newest first (`order=asc` for oldest first); `kind` repeats or takes a comma list, `since` is inclusive and `until` exclusive, `limit` is 1 to 1000 |
+| GET | `/agents/{agent}/last-call` | console | the agent's newest tool call on record: `agent`, `at`, `via`, `toolset`, `integration`, `tool`, `outcome`; 404 when there is none |
 
 Reviewers are the room's admin team or the security team; the destroy tier
 requires the security team. Both sets are tuples (`team member`), so the

@@ -4,15 +4,34 @@ OpenFGA answers the question; these tables are the audit. In a deployment they
 live in a `bab` database on the room's PostgreSQL instance, next to OpenFGA's
 own database (BAB_DATABASE_URL, `postgresql+psycopg://...`); `bab serve` refuses
 SQLite unless told it is a laptop run. Tests use SQLite in memory. Tables are
-created at boot.
+created at boot, and a column or an index added since a database was born is
+added then too (`Ledger._ensure_columns`); there is no migration tool.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, select
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    delete,
+    func,
+    select,
+    update,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+# The kind of the one event a tool call leaves, served or refused: the only kind that is
+# written once a call and so the only one that is pruned (`Ledger.prune_tool_calls`).
+TOOL_CALLED = "tool.called"
+AGENT_MAX = 100  # an agent's name is at most this long (`AgentRow.name`)
 
 
 class Base(DeclarativeBase):
@@ -114,10 +133,18 @@ class Lease(Base):
 
 class Event(Base):
     __tablename__ = "events"
+    # Two readers want an index. The room lists one agent's rows of a kind, newest first,
+    # and asks for the newest alone (agent, kind, id); the pruning of `tool.called` rows
+    # deletes one kind's rows older than a day (kind, at).
+    __table_args__ = (Index("ix_events_agent_kind_id", "agent", "kind", "id"),
+                      Index("ix_events_kind_at", "kind", "at"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     actor: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    # The agent the row is about: `detail.agent`, kept beside it so a reader that asks for
+    # one agent's rows reads an index and no JSON. None on a row that names no agent.
+    agent: Mapped[str | None] = mapped_column(String(AGENT_MAX), nullable=True)
     detail: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
@@ -135,8 +162,10 @@ class Ledger:
 
     def _ensure_columns(self) -> None:
         """create_all never alters an existing table; a column added after a database was
-        born is added here, once, by name. Small enough not to want a migration tool yet."""
+        born is added here, once, by name, and so is an index. Small enough not to want a
+        migration tool yet."""
         from sqlalchemy import inspect, text
+        from sqlalchemy.schema import CreateIndex
 
         have = {c["name"] for c in inspect(self.engine).get_columns("integrations")}
         if "parent" not in have:
@@ -150,12 +179,37 @@ class Ledger:
         if "proposal" not in have:
             with self.engine.begin() as conn:
                 conn.execute(text("ALTER TABLE requests ADD COLUMN proposal JSON"))
+        have = {c["name"] for c in inspect(self.engine).get_columns("events")}
+        if "agent" not in have:
+            # The rows already there say their agent in `detail` alone: each is given its
+            # column once, here, so the filter on the column finds the old rows too.
+            named = Event.detail["agent"].as_string()
+            with self.engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE events ADD COLUMN agent VARCHAR({AGENT_MAX})"))
+                conn.execute(update(Event).where(named.is_not(None), func.length(named) <= AGENT_MAX).values(agent=named))
+        with self.engine.begin() as conn:
+            for index in sorted(Event.__table__.indexes, key=lambda i: i.name):
+                conn.execute(CreateIndex(index, if_not_exists=True))
 
     def session(self) -> Session:
         return self.sessions()
 
     def event(self, s: Session, at: datetime, kind: str, actor: str | None, **detail) -> None:
-        s.add(Event(at=at, kind=kind, actor=actor, detail=detail))
+        agent = detail.get("agent")
+        s.add(Event(at=at, kind=kind, actor=actor, detail=detail,
+                    agent=agent if isinstance(agent, str) and len(agent) <= AGENT_MAX else None))
+
+    def last_tool_call(self, s: Session, agent: str) -> Event | None:
+        """The newest `tool.called` row about `agent`, or None: one read of the index."""
+        return s.scalar(select(Event).where(Event.agent == agent, Event.kind == TOOL_CALLED)
+                        .order_by(Event.id.desc()).limit(1))
+
+    def prune_tool_calls(self, s: Session, before: datetime) -> int:
+        """Delete the `tool.called` rows written before `before`, and say how many went.
+        No other kind is touched: every other row is the audit, and stays."""
+        gone = s.execute(delete(Event).where(Event.kind == TOOL_CALLED, Event.at < before.replace(tzinfo=None))
+                         .execution_options(synchronize_session=False))
+        return gone.rowcount or 0
 
     def resolve_agent(self, s: Session, name: str, namespace: str | None) -> str | None:
         """Which agent a pod identity is. `name` is the service account; a row whose

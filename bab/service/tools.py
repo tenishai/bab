@@ -25,10 +25,19 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi import Request as HttpRequest
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
+from starlette.background import BackgroundTask
 
 from bab.catalogue import Catalogue
 from bab.door import rfc3339
-from bab.service.app import LeaseBody, _field, _said_once, _SaidTwice, child_key, mcp_error
+from bab.service.app import (
+    TOOL_NAME_MAX,
+    LeaseBody,
+    _field,
+    _said_once,
+    _SaidTwice,
+    child_key,
+    mcp_error,
+)
 from bab.service.identity import Caller, IdentityError
 from bab.service.ledger import Integration, Ledger
 
@@ -48,6 +57,7 @@ OUTPUT_CAP = 80_000
 RECHECK_SECONDS = 5.0
 DEFAULT_WORKERS = 8
 REASON_MAX = 300
+OUTCOME_MAX = 16  # an outcome is one short word
 BUSY = "the permission service is busy with other tool calls; try again in a moment"
 ANY = ("*",)
 
@@ -65,7 +75,8 @@ class ToolError(Exception):
 
 class Refused(ToolError):
     """The agent may not do this: it does not hold it, or no permission allows it.
-    The one kind of answer the ledger records (`tool.refused`)."""
+    The one kind of answer the ledger records with its sentence (`tool.refused`), beside
+    the `tool.called` row every call leaves."""
 
     outcome = "refused"
 
@@ -93,7 +104,8 @@ class Call:
     tool decides on. A lease's `granted` carries the granted names too: `expanded(call,
     names)` is the same reading of them.
     A tool says which integration and which operation the call was for by setting the two
-    fields; they go in the log line and nowhere else."""
+    fields; they go in the log line and the call's `tool.called` row and nowhere else, so
+    neither is ever made from an argument's value."""
 
     agent: str
     arguments: dict
@@ -222,11 +234,14 @@ def _rpc_error(request_id, code: int, said: str) -> dict:
 
 def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callable[[str], str] | None,
           console: Callable[..., Caller], lease_for: Callable[..., dict], forget_live: Callable[[Any], None],
-          ledger: Ledger, cat: Catalogue, now: Callable[[], Any], workers: int = DEFAULT_WORKERS) -> None:
+          ledger: Ledger, cat: Catalogue, now: Callable[[], Any], workers: int = DEFAULT_WORKERS,
+          called: Callable[[str, str, list[dict]], None] | None = None) -> None:
     """Serve `toolsets` on `app`. `proxied_agent` is how a forwarded token becomes an agent
     (None: no audience is set for such tokens, and every call answers 501); `lease_for` and
     `forget_live` are the service's own, so a tool's lease is the lease any other caller
-    gets, with its ledger row marked `via: tools`."""
+    gets, with its ledger row marked `via: tools`. `called` is the service's too
+    (`record_calls`): it puts a call on record as one `tool.called` event and never raises;
+    None records nothing."""
     on = {t.name: t for t in toolsets}
     if on and proxied_agent is None:
         log.warning("BAB_TOOLS names %s and BAB_PROXY_TOKEN_AUDIENCE is not set: the tools answer 501", ", ".join(on))
@@ -287,10 +302,20 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
             recent[key] = (at, got)
         return got
 
+    def on_record(toolset: Toolset, agent: str, tool: str, outcome: str, ms: int, call: Call | None = None) -> None:
+        """One `tool.called` row: what the log line says of the call, and no more."""
+        if called is not None:
+            called(agent, "tools", [{"toolset": toolset.name, "integration": call.integration if call else None,
+                                     "tool": tool, "operation": call.operation if call else None,
+                                     "outcome": outcome, "ms": ms}])
+
     def run(toolset: Toolset, tool: Tool, agent: str, arguments: dict) -> tuple[str, bool]:
         """One tool call, start to answer, on a thread of the tools' own. Writes the one
-        log line a call gets: who, what, on which integration, how it ended, how long it
-        took. Never an argument, a parameter or an answer."""
+        log line a call gets and, once the answer is decided, its one `tool.called` row:
+        who, what, on which integration, how it ended, how long it took. Never an
+        argument, a parameter or an answer. The row's outcome is the log line's first word:
+        `ok`, or a `ToolError`'s (`refused`, `invalid`, `denied`, `failed`), or `error` for
+        a tool that broke, whose exception the log line names."""
         started = time.monotonic()
         call = Call(agent=agent, arguments=arguments, catalogue=cat,
                     lease=lambda integration, fresh=False: lease(call, integration, fresh),
@@ -308,23 +333,36 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         except Exception as exc:  # noqa: BLE001 - the model gets a sentence, and what went wrong may carry a parameter
             said = f"{toolset.name}.{tool.name} failed: {exc.__class__.__name__}"
             text, failed, outcome = said, True, f"error {exc.__class__.__name__}"
+        ms = int((time.monotonic() - started) * 1000)
         log.info("tool %s.%s by %s on %s (%s): %s in %dms", toolset.name, tool.name, agent,
-                 call.integration or "-", call.operation or "-", outcome, (time.monotonic() - started) * 1000)
+                 call.integration or "-", call.operation or "-", outcome, ms)
+        on_record(toolset, agent, tool.name, outcome.split(" ", 1)[0][:OUTCOME_MAX], ms, call)
         return text, failed
 
-    async def call_tool(toolset: Toolset, agent: str, request_id, params) -> dict:
+    async def call_tool(toolset: Toolset, agent: str, request_id, params) -> tuple[dict, BackgroundTask | None]:
+        """The answer to one `tools/call`, and what is left to do once it is sent. A call
+        that runs is put on record on its own thread (`run`). One answered here, before any
+        tool ran, is put on record after the answer: `invalid` for a tool the toolset does
+        not have or arguments that are not an object, `busy` when every thread is taken. A
+        call that names no tool at all is not a call to record."""
         name = _field(params, "name") if isinstance(params, dict) else None
         tool = toolset.tool(name) if isinstance(name, str) else None
+
+        def unrun(outcome: str) -> BackgroundTask | None:
+            if not isinstance(name, str) or not name.strip():
+                return None
+            return BackgroundTask(on_record, toolset, agent, name.strip()[:TOOL_NAME_MAX], outcome, 0)
+
         if tool is None:
-            return _rpc_error(request_id, -32602, f"{toolset.name} has no tool {str(name)[:64]!r}")
+            return _rpc_error(request_id, -32602, f"{toolset.name} has no tool {str(name)[:64]!r}"), unrun("invalid")
         arguments = _field(params, "arguments")
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
-            return _rpc_error(request_id, -32602, "arguments is an object")
+            return _rpc_error(request_id, -32602, "arguments is an object"), unrun("invalid")
         if not slots.acquire(blocking=False):
             log.info("tool %s.%s by %s on - (-): busy in 0ms", toolset.name, tool.name, agent)
-            return _result(request_id, BUSY, True)
+            return _result(request_id, BUSY, True), unrun("busy")
 
         def work() -> tuple[str, bool]:
             try:
@@ -338,7 +376,7 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
             slots.release()
             raise
         text, failed = await answer
-        return _result(request_id, text, failed)
+        return _result(request_id, text, failed), None
 
     @app.get("/tools/cards")
     def tool_cards(_: Annotated[Caller, Depends(console)]):
@@ -395,7 +433,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
             if method == "tools/list":
                 return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {"tools": served.listed()}})
             if method == "tools/call":
-                return JSONResponse(await call_tool(served, agent, request_id, params))
+                answer, after = await call_tool(served, agent, request_id, params)
+                return JSONResponse(answer, background=after)
         except _SaidTwice:
             return JSONResponse(status_code=400, content=_rpc_error(request_id, -32600, "a field is named more than once"))
         return JSONResponse(_rpc_error(request_id, -32601, f"this server has no method {method[:64]!r}"))

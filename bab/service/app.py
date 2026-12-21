@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -27,12 +28,22 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.orm import object_session
+from starlette.background import BackgroundTask
 
 from bab import ceiling, grants
 from bab.catalogue import Catalogue
 from bab.door import Door, Verdict, rfc3339
 from bab.service.identity import Caller, ConsoleAuth, IdentityError
-from bab.service.ledger import AgentRow, Event, GrantRow, Integration, Lease, Ledger, Request
+from bab.service.ledger import (
+    TOOL_CALLED,
+    AgentRow,
+    Event,
+    GrantRow,
+    Integration,
+    Lease,
+    Ledger,
+    Request,
+)
 from bab.service.minters import (
     AMPLITUDE_MCP_URLS,
     ATLASSIAN_MCP_URL,
@@ -119,6 +130,9 @@ class Settings:
     reviewers_from_room: bool = False
     # How many of bab's own tool calls run at once (`BAB_TOOLS_WORKERS`); one more is told to try again.
     tools_workers: int = 8
+    # How many days a `tool.called` row is kept (`BAB_TOOL_CALL_DAYS`). Older ones are deleted
+    # as new ones are written; no other kind of event is ever deleted.
+    tool_call_days: int = 30
 
     def team(self, name: str) -> str:
         return name if ":" in name else f"team:{name}"
@@ -470,6 +484,89 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
     return (errors if isinstance(said, list) else errors[0]), content
 
 
+# The most of a tool's name the record keeps.
+TOOL_NAME_MAX = 128
+# The most of a carried answer the carrier keeps a copy of to read how a call ended. An
+# answer that says a call failed is short; a longer one is passed on and not read.
+ANSWER_READ_MAX = 64 * 1024
+
+
+def _answers_under(request_id) -> bool:
+    return isinstance(request_id, (str, int, float)) and not isinstance(request_id, bool)
+
+
+def carried_calls(content: bytes) -> list[tuple[object, str]]:
+    """The `tools/call` requests in a carried body, for the record: each one's id (None when
+    it has none an answer could come back under) and the tool it names, as it was named.
+    Read the way `refused_calls` reads the body, a field by its name in any case. Nothing
+    else of a call is read: never an argument. A body that is not JSON, or a call that names
+    no tool, is no call here."""
+    try:
+        said = json.loads(content, object_pairs_hook=_said_once)
+        calls = []
+        for message in said if isinstance(said, list) else [said]:
+            if not isinstance(message, dict) or _field(message, "method") != "tools/call":
+                continue
+            params = _field(message, "params")
+            tool = _field(params, "name") if isinstance(params, dict) else None
+            if isinstance(tool, str) and tool.strip():
+                request_id = _field(message, "id")
+                calls.append((request_id if _answers_under(request_id) else None, tool.strip()[:TOOL_NAME_MAX]))
+        return calls
+    except (_SaidTwice, RecursionError, ValueError):
+        return []
+
+
+def _answered(kind: str, copy: bytes) -> list:
+    """The JSON-RPC messages in the copy of an answer: one JSON document, or the `data` of
+    each event of a stream that ended inside the copy. Anything else is no message."""
+    if kind.startswith("application/json"):
+        documents = [copy]
+    elif kind.startswith("text/event-stream"):
+        events = copy.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n\n")
+        documents = [b"\n".join(line[5:] for line in event.split(b"\n") if line.startswith(b"data:")) for event in events]
+    else:
+        return []
+    messages: list = []
+    for document in documents:
+        if not document.strip():
+            continue
+        try:
+            said = json.loads(document)
+        except (RecursionError, ValueError):
+            continue
+        messages.extend(said if isinstance(said, list) else [said])
+    return [m for m in messages if isinstance(m, dict)]
+
+
+def carried_outcomes(calls: list[tuple[object, str]], status: int, kind: str, copy: bytes | None) -> list[str]:
+    """How each carried call ended, in the order of `calls`: `ok` or `error`. The server's
+    HTTP status settles it when it is not a 2xx: `error`. On a 2xx the answer to a call is
+    the JSON-RPC message under the call's id, and it is `error` when that message is an
+    error object or a result whose `isError` is true.
+    The answer is never held back to be read. The carrier passes every byte on as it
+    comes and keeps a copy of the first `ANSWER_READ_MAX` bytes; `copy` is that copy when
+    the whole answer fitted in it, and None when it did not. So what is read is a JSON
+    answer, or a stream (`text/event-stream`) that ended, no longer than that. A longer
+    answer, one cut short, one in another form, or one with no message under the call's
+    id cannot be known without holding it, and is `ok` on a 2xx."""
+    if not 200 <= status < 300:
+        return ["error"] * len(calls)
+    answers: dict = {}
+    for message in _answered(kind.strip().lower(), copy) if copy else []:
+        if "result" not in message and "error" not in message:
+            continue  # a request or a notification the server sent along the way
+        request_id = message.get("id")
+        answers.setdefault(request_id if _answers_under(request_id) else None, message)
+    outcomes = []
+    for request_id, _ in calls:
+        answer = answers.get(request_id, answers.get(None))
+        result = answer.get("result") if answer is not None else None
+        failed = answer is not None and ("error" in answer or (isinstance(result, dict) and result.get("isError") is True))
+        outcomes.append("error" if failed else "ok")
+    return outcomes
+
+
 def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, console: ConsoleAuth,
                minters: dict[str, Minter], settings: Settings, proxy_verifier=None, toolsets=()) -> FastAPI:
     from importlib.metadata import version as _v
@@ -539,6 +636,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     SETTLE_EVERY_S = 300
     settled = {"at": 0.0}
     settling = threading.Lock()
+    # How often a tool call that is put on record also deletes the ones kept long enough.
+    PRUNE_EVERY_S = 3600
+    pruned = {"at": 0.0}
+    pruning = threading.Lock()
 
     def is_member(actor: str, team: str) -> bool:
         try:
@@ -1094,6 +1195,47 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         pairs = set(pairs)
         for key in [k for k in live if (k[0], k[1]) in pairs]:
             live.pop(key, None)
+
+    def prune_calls(now: datetime) -> None:
+        """Delete the `tool.called` rows older than `Settings.tool_call_days`, at most every
+        PRUNE_EVERY_S and one pass at a time. Nothing in the service runs on a timer, so the
+        rows are pruned as they are written: a table nobody writes to does not grow."""
+        if not pruning.acquire(blocking=False):
+            return
+        try:
+            if now.timestamp() - pruned["at"] < PRUNE_EVERY_S:
+                return
+            pruned["at"] = now.timestamp()
+            with ledger.session() as s:
+                gone = ledger.prune_tool_calls(s, now - timedelta(days=settings.tool_call_days))
+                s.commit()
+            if gone:
+                log.info("%d tool calls older than %d days were taken off the record", gone, settings.tool_call_days)
+        finally:
+            pruning.release()
+
+    def record_calls(agent: str, via: str, calls: list[dict]) -> None:
+        """Put the tool calls bab just served or refused on record: one `tool.called` event
+        each, about `agent`, `via` "tools" (one of bab's own) or "proxy" (a carried one).
+        Each of `calls` says the `tool`, where it ran (`toolset`, `integration`,
+        `operation`), its `outcome` and its `ms`, and nothing else: never an argument, a
+        parameter, a body or an answer. Called once the answer is decided. A ledger that
+        cannot take the row is a log line: it never fails the call it is about."""
+        if not calls:
+            return
+        try:
+            now = settings.now()
+            with ledger.session() as s:
+                for call in calls:
+                    ledger.event(s, now, TOOL_CALLED, agent, agent=agent, via=via, **call)
+                s.commit()
+        except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
+            log.warning("%d tool call(s) by %s were not put on record: %s", len(calls), agent, exc.__class__.__name__)
+            return
+        try:
+            prune_calls(now)
+        except Exception as exc:  # noqa: BLE001 - nor is the tidying after it
+            log.warning("tool calls kept long enough were not taken off the record: %s", exc.__class__.__name__)
 
     # ---- routes ------------------------------------------------------------
 
@@ -2126,8 +2268,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         the request's id, and is not sent on. A connection that signs every agent in as one
         account (`carried_only`) must have rules: until it does, no tool is open on it.
         Every other connection without rules sends every call on, and which tools an agent
-        sees there is the gateway's rule. The body is read once and only where rules apply;
-        a GET or DELETE is never read.
+        sees there is the gateway's rule. Before it goes on, the body is read once and only
+        where rules apply; a GET or DELETE is never read.
         A vendor shows one author for everything written with a room's credential, so the
         connection says which fields of which tools carry words a person reads (`spec.sign`,
         see `sign_call`), and a `tools/call` the rules open is sent on with each such field
@@ -2139,12 +2281,42 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         connection's address or the vendor's own (`carried_address`). A lease that names no
         permissions is everything the agent holds there, so a GitHub token is narrowed to
         the agent's levels and its own repository set. GitHub has a second lane, `write`:
-        the default lane asks GitHub's server to read only, the `write` lane does not."""
+        the default lane asks GitHub's server to read only, the `write` lane does not.
+        Every `tools/call` in a POST is put on record once its answer is decided
+        (`record_calls`, `via: proxy`): one `tool.called` event a call, a batch one each,
+        with the connection and the tool's name and never an argument or an answer. No other
+        method is recorded. The outcome is `refused` when the carrier answered in the
+        server's place or the agent holds nothing on the connection, `failed` when the call
+        could not be made or the server did not answer to the end, and otherwise what the
+        server said (`carried_outcomes`): `ok` or `error`. The answer is passed on as it
+        comes and is never held to be read, so a streamed answer is read only from a short
+        copy kept as it passes; when that cannot say, a 2xx is `ok`. The row is written
+        after the answer has been sent."""
         if proxy_verifier is None:
             return _mcp_refusal(501, "this service is not set up to carry MCP calls (BAB_PROXY_TOKEN_AUDIENCE)")
+        started, known = time.monotonic(), {}
+
+        def on_record(asked: bytes, outcome: str | Callable[[list[tuple[object, str]]], list[str]],
+                      ended: float | None = None) -> None:
+            """One row for each `tools/call` in `asked`, each with `outcome`, or with what
+            `outcome` says of them. Runs off the event loop, after the answer."""
+            try:
+                calls = carried_calls(asked)
+                if not calls:
+                    return
+                ms = int(((ended or time.monotonic()) - started) * 1000)
+                outcomes = [outcome] * len(calls) if isinstance(outcome, str) else outcome(calls)
+                record_calls(known["agent"], "proxy", [
+                    {"integration": integration[:64], "tool": tool, "outcome": how, "ms": ms}
+                    for (_, tool), how in zip(calls, outcomes, strict=True)])
+            except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
+                log.warning("a carried call on %s was not put on record: %s", integration[:64], exc.__class__.__name__)
+
+        def recorded(asked: bytes, outcome: str) -> BackgroundTask | None:
+            return BackgroundTask(on_record, asked, outcome) if request.method == "POST" else None
 
         def settle() -> tuple[str, str, dict[str, str], Callable[[bytes], tuple[dict | list | None, bytes]] | None]:
-            agent = proxied_agent(authorization)
+            agent = known["agent"] = proxied_agent(authorization)
             with ledger.session() as s:
                 integ = integration_or_404(s, integration)
                 vendor, spec = integ.vendor, dict(integ.spec or {})
@@ -2185,19 +2357,24 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             return _mcp_refusal(401, str(exc))
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else f"no permission on {integration}"
-            return _mcp_refusal(exc.status_code, detail)
+            after = None
+            if "agent" in known and request.method == "POST":
+                # The agent is known and its call goes nowhere: holding nothing here is
+                # bab's refusal, anything else is a call that could not be made.
+                after = recorded(await request.body(), "refused" if exc.status_code == 403 else "failed")
+            return JSONResponse(status_code=exc.status_code, content=mcp_error(None, detail), background=after)
         headers = {k: v for k, v in request.headers.items() if k.lower() in MCP_REQUEST_HEADERS}
         headers.update(sign_in)
         headers["X-Agent"] = agent  # the server's own log tells agents apart by this; it is not signed
         # The answer is passed on byte for byte with no word on how it is encoded, so the
         # server is asked for one any caller can read.
         headers["Accept-Encoding"] = "identity"
-        content = await request.body()
+        content = asked = await request.body()
         if refused is not None and request.method == "POST":
             answer, signed = refused(content)
             if answer is not None:
                 log.info("carry: a tool call by %s on %s was refused and not sent on", agent, integration)
-                return JSONResponse(answer)
+                return JSONResponse(answer, background=recorded(asked, "refused"))
             if signed is not content:
                 # The body is now the carrier's own JSON, so it is named as that; its length
                 # is counted when the request is built, and the caller's is never passed on.
@@ -2209,18 +2386,41 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 client.build_request(request.method, url, headers=headers, content=content), stream=True)
         except httpx.HTTPError as exc:
             await client.aclose()
-            return _mcp_refusal(502, f"{integration} did not answer: {exc.__class__.__name__}")
+            return JSONResponse(status_code=502, background=recorded(asked, "failed"),
+                                content=mcp_error(None, f"{integration} did not answer: {exc.__class__.__name__}"))
+        # A copy of the answer's first bytes, kept as they pass and only for a POST: None
+        # once the answer is longer than is read (`carried_outcomes`).
+        passing: dict = {"copy": bytearray() if request.method == "POST" else None, "whole": False, "ended": None}
+        status, kind = upstream.status_code, upstream.headers.get("content-type", "")
+
+        def answered() -> None:
+            copy = bytes(passing["copy"]) if passing["whole"] and passing["copy"] is not None else None
+            on_record(asked, lambda calls: carried_outcomes(calls, status, kind, copy), passing["ended"])
 
         async def body():
             try:
                 async for chunk in upstream.aiter_raw():
+                    if passing["copy"] is not None:
+                        if len(passing["copy"]) + len(chunk) > ANSWER_READ_MAX:
+                            passing["copy"] = None
+                        else:
+                            passing["copy"] += chunk
                     yield chunk
+                passing["whole"] = True
+            except httpx.HTTPError:
+                # The server stopped answering part way. The error ends this response, so
+                # nothing that is set to run after it will: the row is written here.
+                if request.method == "POST":
+                    await run_in_threadpool(on_record, asked, "failed")
+                raise
             finally:
+                passing["ended"] = time.monotonic()
                 await upstream.aclose()
                 await client.aclose()
 
-        return StreamingResponse(body(), status_code=upstream.status_code,
-                                 headers={k: v for k, v in upstream.headers.items() if k.lower() in MCP_RESPONSE_HEADERS})
+        return StreamingResponse(body(), status_code=status,
+                                 headers={k: v for k, v in upstream.headers.items() if k.lower() in MCP_RESPONSE_HEADERS},
+                                 background=BackgroundTask(answered) if request.method == "POST" else None)
 
     @app.api_route("/mcp/{integration}", methods=["GET", "POST", "DELETE"])
     async def mcp_proxy(integration: str, request: HttpRequest, authorization: str = Header(default="")):
@@ -2297,24 +2497,42 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     @app.get("/events")
     def list_events(_: Console, since: datetime | None = None, until: datetime | None = None,
                     kind: Annotated[list[str] | None, Query()] = None, agent: str | None = None,
-                    limit: int = Query(default=200, ge=1, le=1000)):
-        """The ledger's events, newest first, for the room's audit: `kind` repeats or takes a
-        comma list; `agent` reads `detail.agent`, which every lease.refused and lease.failed
-        row carries; `until` is exclusive. A row is id, at, kind, actor, detail."""
+                    limit: int = Query(default=200, ge=1, le=1000),
+                    order: str = Query(default="desc", pattern="^(asc|desc)$")):
+        """The ledger's events for the room's audit, newest first, or oldest first with
+        `order=asc`: `kind` repeats or takes a comma list; `agent` is the agent a row is
+        about (`detail.agent`), which every lease.refused, lease.failed, tool.refused and
+        tool.called row carries; `since` is inclusive and `until` exclusive. A row is id,
+        at, kind, actor, detail. An agent's tool calls in a window are
+        `kind=tool.called&agent=<name>&since=...&until=...`, read from one index."""
         kinds = [k for raw in (kind or []) for k in raw.split(",") if k.strip()]
         with ledger.session() as s:
             q = select(Event)
             if kinds:
                 q = q.where(Event.kind.in_([k.strip() for k in kinds]))
             if agent:
-                q = q.where(Event.detail["agent"].as_string() == agent)
+                q = q.where(Event.agent == agent)
             if since:
                 q = q.where(Event.at >= since.replace(tzinfo=None))
             if until:
                 q = q.where(Event.at < until.replace(tzinfo=None))
-            rows = s.scalars(q.order_by(Event.id.desc()).limit(limit))
+            rows = s.scalars(q.order_by(Event.id.asc() if order == "asc" else Event.id.desc()).limit(limit))
             return {"events": [{"id": r.id, "at": r.at.isoformat(), "kind": r.kind, "actor": r.actor,
                                 "detail": r.detail or {}} for r in rows]}
+
+    @app.get("/agents/{agent}/last-call")
+    def agent_last_call(agent: str, _: Console):
+        """The newest tool call on record for `agent`, for the room's page about it: when,
+        which tool, where and how it ended. One read, so the room need not page through
+        `/events` for it. 404 with a sentence when no call by the agent is on record: it
+        has called no tool, or none within the days a call is kept (`BAB_TOOL_CALL_DAYS`)."""
+        with ledger.session() as s:
+            row = ledger.last_tool_call(s, agent)
+            if row is None:
+                raise HTTPException(404, f"no tool call by {agent[:100]} is on record")
+            detail = row.detail or {}
+            return {"agent": agent, "at": row.at.isoformat(),
+                    **{k: detail.get(k) for k in ("via", "toolset", "integration", "tool", "outcome")}}
 
     @app.post("/check")
     def check(body: CheckBody, _: Console):
@@ -2341,7 +2559,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
 
     mount_tools(app, tuple(toolsets), proxied_agent=proxied_agent if proxy_verifier is not None else None,
                 console=console_caller, lease_for=lease_for, forget_live=forget_live, ledger=ledger, cat=cat,
-                now=settings.now, workers=settings.tools_workers)
+                now=settings.now, workers=settings.tools_workers, called=record_calls)
 
     _ = Verdict  # re-exported through /check's verdict values
     # Once at start: a new release may carry a catalogue with permissions the connections
