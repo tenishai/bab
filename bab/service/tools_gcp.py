@@ -739,11 +739,18 @@ class _OneLineACall(logging.Filter):
 logging.getLogger("httpx").addFilter(_OneLineACall())
 
 
-def _send(method: str, url: str, pairs: list[tuple[str, str]], token: str, body: dict | None) -> tuple[int, str, bytes]:
+# How an answer that was too large to read can be made smaller, on a Google API.
+NARROW = "trim it with fields=, or ask for a smaller page (pageSize or maxResults)"
+
+
+def _send(method: str, url: str, pairs: list[tuple[str, str]], token: str, body: dict | None, *,
+          accept: str = "application/json", narrow: str = NARROW) -> tuple[int, str, bytes]:
     """One request to Google: `(status, content type, body)`. No redirect is followed, no
     proxy or other setting is read from the environment, and the answer is read up to
     `MAX_BYTES`, in `TIMEOUT_SEC` at most. The token is in the Authorization header and
-    nowhere else; what goes wrong is said by its kind, never with the request."""
+    nowhere else; what goes wrong is said by its kind, never with the request. `accept` is
+    the form of answer asked for, and `narrow` how a caller makes one that was too large
+    smaller: both are for a toolset whose answers are not a Google API's (tools_k8s)."""
     wanted = urllib.parse.urlsplit(url)
     started = _clock()
     _sending.on = True
@@ -751,7 +758,7 @@ def _send(method: str, url: str, pairs: list[tuple[str, str]], token: str, body:
         with httpx.Client(transport=TRANSPORT, follow_redirects=False, trust_env=False, timeout=TIMEOUT_SEC) as client:
             request = client.build_request(
                 method, url, params=pairs or None, json=body,
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "bab-tools"})
+                headers={"Authorization": f"Bearer {token}", "Accept": accept, "User-Agent": "bab-tools"})
             sent = request.url
             if (sent.scheme, sent.host, sent.port, sent.raw_path.split(b"?", 1)[0]) != (
                     "https", wanted.netloc, None, wanted.path.encode()):
@@ -773,8 +780,7 @@ def _send(method: str, url: str, pairs: list[tuple[str, str]], token: str, body:
             finally:
                 response.close()
     except _TooLarge:
-        raise Failed(f"the answer is larger than {MAX_BYTES // 1024} KiB and was not read; trim it with fields=, "
-                     "or ask for a smaller page (pageSize or maxResults)") from None
+        raise Failed(f"the answer is larger than {MAX_BYTES // 1024} KiB and was not read; {narrow}") from None
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise Failed(f"Google did not answer ({exc.__class__.__name__})") from None
     finally:
@@ -883,13 +889,13 @@ def fitted(answer: Any) -> str:
 
 # ---- the tools ---------------------------------------------------------------------
 
-def _named(tool: str, run):
+def _named(tool: str, run, toolset: str = NAME):
     """A tool whose trouble with Google is said under its own name, the way an agent calls it."""
     def named(call: Call) -> Any:
         try:
             return run(call)
         except Failed as exc:
-            raise Failed(f"{NAME}.{tool}: {exc}", exc.outcome) from None
+            raise Failed(f"{toolset}.{tool}: {exc}", exc.outcome) from None
     return named
 
 

@@ -216,8 +216,9 @@ def test_every_google_cloud_read_permission_in_the_catalogue_says_what_it_opens(
     cat = catalogue.load("catalogues/room.yaml")
     assert tools.load(("gcp",), cat) == (TOOLSET,)
     found = tools_gcp.rules(cat)
-    # Vertex AI is model access, not a read: it opens nothing here, and says so by having no `rest`.
-    assert [a.name for a in cat.for_vendor("gcp") if a.name not in found] == ["gcp_vertex_ai_user"]
+    # Vertex AI is model access, not a read, and what runs in a cluster is read by the k8s toolset:
+    # each opens nothing here, and says so by having no `rest`.
+    assert [a.name for a in cat.for_vendor("gcp") if a.name not in found] == ["gcp_gke_workloads_read", "gcp_vertex_ai_user"]
     assert all(rest.examples for rests in found.values() for rest in rests)
     assert [name for name, rests in found.items() for rest in rests if rest.tools] == ["gcp_logging_read", "gcp_monitoring_read"]
     # The series and the entries are read inside a window, so no path opens them.
