@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 # The toolsets bab has, by the name `BAB_TOOLS` turns one on with, and the module each lives
 # in. A module is imported only when its toolset is on, so what it needs (botocore for aws)
 # is needed only then.
-OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp"}
+OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp", "k8s": "bab.service.tools_k8s"}
 # The MCP versions this server speaks, newest first. `initialize` echoes the caller's when
 # it is one of these and answers the newest otherwise.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")

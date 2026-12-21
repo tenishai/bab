@@ -378,7 +378,7 @@ agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. There are two: `aws` and `gcp` |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. There are three: `aws`, `gcp` and `k8s` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 
@@ -403,6 +403,19 @@ permissions an agent holds. So the catalogue says what each permission opens
 (`extra.rest`: the service, its address, the paths), and the toolset sends a
 call only when a permission the lease grants opens it. A catalogue whose
 `extra.rest` cannot be used stops the start with one line.
+
+The `k8s` toolset reads what runs in a Google Cloud project's GKE clusters,
+through GKE Connect Gateway, with the same lease the `gcp` toolset takes. It
+has six tools: `clusters` (the clusters of the projects the agent may read,
+and whether each can be reached), `get`, `logs`, `events`, `describe` and
+`resources` (the kinds of object that are read, and the ones that never are).
+One permission opens all of them, `gcp_gke_workloads_read`, and no other
+Google Cloud permission opens any. There is no table of clusters: a project's
+clusters are asked of Google with the lease's token and kept for a minute,
+and a cluster is reached at the address its own fleet membership gives. The
+kinds of object that are read are a fixed list in the code. Secrets, service
+accounts and access rules are refused by name, every request is a GET, and
+nothing is run, attached to, forwarded or proxied.
 
 ## Ledger and audit
 

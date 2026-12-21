@@ -201,6 +201,18 @@ actions:
             - about: "One cluster in detail: name its region or zone and the cluster."
               path: "locations/us-central1/clusters/my-cluster"
               fields: "name,location,status,currentMasterVersion,endpoint,clusterIpv4Cidr,servicesIpv4Cidr,masterAuthorizedNetworksConfig/cidrBlocks/cidrBlock,workloadIdentityConfig/workloadPool,addonsConfig,maintenancePolicy/window,resourceLabels,createTime"
+  # What runs inside the clusters, read through GKE Connect Gateway by bab's own Kubernetes
+  # tools (`BAB_TOOLS=k8s`). It is the one permission that opens them, and it opens nothing in
+  # the Google Cloud tools: it has no `rest`. `roles` is what the identity behind the connection
+  # is granted: the first on the project, to list its clusters and to read inside them, the
+  # second on the project the clusters' fleet is in, to use its gateway to read.
+  - name: gcp_gke_workloads_read
+    tier: read
+    vendor: gcp
+    group: Compute
+    description: "Workloads running in GKE clusters: pods, deployments, services, events and logs"
+    extra:
+      roles: ["roles/container.viewer", "roles/gkehub.gatewayReader"]
   - name: gcp_run_read
     tier: read
     vendor: gcp

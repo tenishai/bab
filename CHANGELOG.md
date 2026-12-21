@@ -60,6 +60,70 @@ All notable changes to bab are documented here. The format follows
   in `BAB_TOOLS`, an `extra.rest` entry that cannot be used stops the start with one line
   that names the permission and the entry, and so does a catalogue with no `extra.rest`
   at all.
+- **Kubernetes as tools: `clusters`, `get`, `logs`, `events`, `describe`, `resources`.**
+  `k8s` is the third toolset `BAB_TOOLS` can name (`BAB_TOOLS=aws,gcp,k8s`), served at
+  `POST /tools/k8s`. It reads what runs in a Google Cloud project's GKE clusters through
+  GKE Connect Gateway, on the lease the `gcp` toolset takes: no kubeconfig, and no
+  credential of a cluster's own. One new permission opens it, `gcp_gke_workloads_read`
+  in `catalogues/room.yaml` (read tier, group Compute). Every tool's card names that
+  permission and not `*`, so holding other Google Cloud permissions opens no cluster,
+  and this permission opens nothing in the `gcp` toolset.
+  There is no table of clusters. The clusters an agent may read are the GKE clusters of
+  a project it holds the permission on. They are asked of Google with the lease's token
+  (`GET container.googleapis.com/v1/projects/<project>/locations/-/clusters`) and kept
+  for 60 seconds for each project. A cluster is reached at
+  `connectgateway.googleapis.com/v1/projects/<number>/locations/<location>/gkeMemberships/<name>`,
+  built from the cluster's own `fleet.membership` and from nothing else. A membership
+  that is not exactly `//gkehub.googleapis.com/projects/<number>/locations/<location>/memberships/<name>`
+  is never turned into an address. The fleet may be in another project than the cluster.
+  A cluster in no fleet is listed as not reachable, with a sentence that says it has to
+  be registered to one. What was listed is read only after the calling agent's own lease
+  says it holds the permission.
+  `clusters` lists each project's clusters with their location and whether they can be
+  reached, and calls no cluster. `get` reads one object by name or a page of a kind
+  (`resource`, `namespace`, `name`, `selector`, `limit` up to 500, `page_token`).
+  `logs` returns the last lines of a container's log as text (`namespace`, `pod`,
+  `container`, `tail` 200 unless asked and 2000 at most, `since_seconds` up to 7 days,
+  `previous`), cut to its last 50 kB so the newest lines are kept. `events` lists events
+  newest first, for a namespace or all, or about one object. `describe` is one object
+  and the events about it. `resources` lists what is read and what never is, with no
+  lease and no call. `cluster` may be left out when exactly one can be reached, and
+  `project` when the permission is held on one project.
+  The kinds of object that are read are a fixed list in the code, twenty of them: pods,
+  services, endpoints, configmaps, events, nodes, namespaces, persistent volumes and
+  claims, deployments, replica sets, stateful sets, daemon sets, jobs, cron jobs,
+  ingresses, network policies, endpoint slices, horizontal pod autoscalers and pod
+  disruption budgets, each by its plural, its singular or its short name. Secrets,
+  service accounts, roles, role bindings, cluster roles and cluster role bindings are
+  refused by name in every spelling (with an API group after, or a part of the object
+  after), and any other kind is refused too. Every request is a GET on an address built
+  from that list and from names held to the shape Kubernetes gives a name. A pod's log
+  is the one part of an object that is read, so nothing is run, attached to, forwarded
+  or proxied. An object is answered as Kubernetes wrote it, without `managedFields`,
+  without the `kubectl.kubernetes.io/last-applied-configuration` annotation, and with the
+  value of each environment variable written into a container left out (its name stays,
+  and so does a reference to where the value is kept). A list too
+  long for a turn is cut to the objects that fit and says how many.
+  The lease is asked again what it granted before each request. A 401 from Google drops
+  the lease and asks once more. A 403 says which side refused: Connect Gateway (the
+  identity behind the connection may not use the fleet's gateway) or the cluster (its
+  own access rules do not let that identity read this). A refusal by the room writes a
+  `tool.refused` event. The token is in the Authorization header and in no answer, log
+  line or event.
+  To install: add `k8s` to `BAB_TOOLS`, and put `gcp_gke_workloads_read` in the ceiling
+  of the Google Cloud connections whose clusters agents may read. The identity behind
+  such a connection (bab's own, or the connection's `service_account`) needs three
+  things. On the project: a role that lists its clusters (`roles/container.clusterViewer`,
+  or `roles/container.viewer`, which also carries the third). On the project the
+  clusters' fleet is in: `roles/gkehub.gatewayReader`, with the Connect Gateway API
+  (`connectgateway.googleapis.com`) enabled there. Inside each cluster: read access to
+  the kinds above and to pod logs, from `roles/container.viewer` on the cluster's
+  project, or from a Kubernetes role binding for that identity (the built-in `view`
+  ClusterRole covers most of them; nodes and persistent volumes need a ClusterRole of
+  their own). A cluster has to be registered to a fleet to be reached.
+  For this, `tools_gcp._send` takes `accept` (the form of answer asked for) and `narrow`
+  (how to make an answer that was too large smaller), and `tools_gcp._named` takes the
+  toolset's name. The defaults are what the `gcp` toolset sent before.
 
 ## [0.4.41] - 2026-12-21
 
