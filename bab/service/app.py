@@ -10,12 +10,13 @@ import base64
 import inspect
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
@@ -242,6 +243,17 @@ class ReviewersBody(BaseModel):
     security: list[str] = Field(default_factory=list, max_length=500)
 
 
+class RulesBody(BaseModel):
+    """A connection's rules, by themselves: which permissions open which of its tools
+    (`tool_rules`) and which fields of which tools the carrier signs (`sign`). One given as
+    null, or left out, is one the connection no longer has."""
+
+    # Any shape is taken here: the two checks a connection's save runs answer a wrong one
+    # in a sentence.
+    tool_rules: Any = None
+    sign: Any = None
+
+
 class TopologyBody(BaseModel):
     """What the room knows: its agents (with the pod identity that is each one) and its teams.
     The same shape `bab sync topology` reads from a file; here the room pushes it."""
@@ -256,6 +268,8 @@ class TopologyBody(BaseModel):
 # and nothing else of the server's reaches the caller.
 MCP_REQUEST_HEADERS = ("content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id")
 MCP_RESPONSE_HEADERS = ("content-type", "mcp-session-id", "cache-control")
+# The most tool names an `integration.rules` event lists for each of the two rules.
+RULES_EVENT_TOOLS = 100
 MCP_PATH = "/mcp"
 # What is carried: any MCP server a room connects, and these vendors' own hosted servers.
 MCP_CARRIED = ("mcp", "amplitude", "github", "datadog", "atlassian")
@@ -334,32 +348,85 @@ def _field(message: dict, name: str):
     return found[0] if found else None
 
 
+def named_tool(tools: dict, tool: str) -> str | None:
+    """The name among `tools` that a call for `tool` goes by, or None when it is none of them."""
+    # A server may read a tool's name more loosely than it lists it, so a name that differs
+    # from a named tool only by case or by the space around it takes that tool's rule.
+    loose = tool.strip().casefold()
+    return tool if tool in tools else next((t for t in tools if t.strip().casefold() == loose), None)
+
+
 def tool_is_open(rules: dict, tool: str, held: list[str]) -> bool:
     """Whether a connection's `tool_rules` open `tool` to an agent that holds `held`. A tool
     the rules name (`tools`) takes any one of the permissions listed for it, and an empty
     list is nobody. Every other tool takes any one of `default`, and none listed is nobody."""
     tools = rules.get("tools")
     tools = tools if isinstance(tools, dict) else {}
-    # A server may read a tool's name more loosely than it lists it, so a name that differs
-    # from a named tool only by case or by the space around it takes that tool's rule.
-    loose = tool.strip().casefold()
-    known = tool if tool in tools else next((t for t in tools if t.strip().casefold() == loose), None)
+    known = named_tool(tools, tool)
     named = tools[known] if known is not None else rules.get("default")
     return isinstance(named, list) and any(p in held for p in named if isinstance(p, str))
 
 
-def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: str, integration: str) -> dict | list | None:
-    """What the carrier answers in the server's place, or None when the body goes on as it
-    came. `rules` is the connection's `tool_rules`; None is a connection that must have
+# The one name a signature is written with: an agent's, as the room spells it.
+SIGNS_AS = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+# The most text one `sign` rule carries.
+SIGN_TEXT_MAX = 4000
+
+
+def sign_call(params: dict, fields: dict, agent: str, tool: str, integration: str) -> str | None:
+    """Signs one `tools/call` in place by a connection's `sign` rules for its tool, or says
+    in a sentence why it cannot be signed. A `before` rule opens the field with its text,
+    `{agent}` filled in with the agent's name, then the field's own text, trimmed; with
+    `once`, a field that already opens with that text is left alone; a field with no text
+    becomes the opening text alone. A `value` rule sets the field, whatever was sent."""
+    if not SIGNS_AS.fullmatch(agent):
+        return f"{agent[:64]!r} is not a name {integration} can sign {tool[:64]} with"
+    arguments = _field(params, "arguments")
+    if arguments is None:
+        arguments = params["arguments"] = {}
+    elif not isinstance(arguments, dict):
+        return f"{agent}'s call to {tool[:64]} on {integration} cannot be signed: its arguments are not an object"
+    for name, rule in fields.items():
+        # An argument is read by its name in any case, as a message's own fields are, and is
+        # written back under the spelling it came with.
+        spelled = [k for k in arguments if k.casefold() == name.casefold()]
+        if len(spelled) > 1:
+            raise _SaidTwice
+        key = spelled[0] if spelled else name
+        if "value" in rule:
+            arguments[key] = rule["value"]
+            continue
+        # Plain replacement: the text is the room's own words, braces and all.
+        opening, own = rule["before"].replace("{agent}", agent), arguments.get(key)
+        if own is None or (isinstance(own, str) and not own.strip()):
+            arguments[key] = opening.rstrip()
+        elif not isinstance(own, str):
+            return f"{agent}'s call to {tool[:64]} on {integration} cannot be signed: {name[:64]} is not text"
+        elif not (rule.get("once") is True and own.startswith(opening)):
+            arguments[key] = opening + own.strip()
+    return None
+
+
+def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: str, integration: str,
+                  sign: dict | None = None, ruled: bool = True) -> tuple[dict | list | None, bytes]:
+    """What the carrier answers in the server's place, or None, and the body that goes on.
+    `rules` is the connection's `tool_rules`; None is a connection that must have
     them and has none yet, which opens no tool. Only `tools/call` is held to the rules:
     every other method goes on. A body that is not JSON is answered here. A batch goes on whole
-    or not at all: one call in it that is not open refuses every request in it."""
+    or not at all: one call in it that is not open refuses every request in it.
+    `sign` is the connection's `sign`: a call the rules open, for a tool `sign` names, is
+    signed (`sign_call`), and one that cannot be signed is refused the same way. The body
+    that goes on is the one that came, byte for byte, unless a call in it was signed: then
+    it is the signed one, written as JSON again. `ruled` False is a connection that signs
+    and has no rules: every tool is open on it."""
+    unread = mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
     try:
         said = json.loads(content, object_pairs_hook=_said_once)
     except (_SaidTwice, RecursionError, ValueError):
         # A POST to an MCP server is JSON. One the carrier cannot read is not sent on.
-        return mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
+        return unread, content
     asked: list[tuple[object, str | None]] = []  # each request's id, and why it is refused if it is
+    signed = False
     try:
         for message in said if isinstance(said, list) else [said]:
             method = _field(message, "method") if isinstance(message, dict) else None
@@ -369,24 +436,36 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
             if method == "tools/call":
                 params = _field(message, "params")
                 tool = _field(params, "name") if isinstance(params, dict) else None
-                if not isinstance(tool, str) or not tool:
+                named = isinstance(tool, str) and bool(tool)
+                if not ruled:
+                    pass  # nothing to hold the call to
+                elif not named:
                     why = f"{agent} named no tool to call on {integration}"
                 elif rules is None:
                     why = f"{integration} has no tool rules yet, so {agent} may not call {tool[:64]} on it"
                 elif not tool_is_open(rules, tool, held):
                     why = f"{agent} may not call {tool[:64]} on {integration}"
+                fields = sign.get(named_tool(sign, tool)) if sign and named and why is None else None
+                if fields:
+                    why = sign_call(params, fields, agent, tool, integration)
+                    signed = True
             request_id = _field(message, "id")
             usable = isinstance(request_id, (str, int, float)) and not isinstance(request_id, bool)
             asked.append((request_id if usable else None, why))
     except _SaidTwice:
-        return mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
+        return unread, content
     first = next((why for _, why in asked if why), None)
     if first is None:
-        return None
+        try:
+            # Written again it is JSON a server reads, or it is not sent: a number JSON has
+            # no way to write stops here.
+            return None, json.dumps(said, allow_nan=False).encode() if signed else content
+        except (RecursionError, ValueError):
+            return unread, content
     errors = [mcp_error(request_id, why or first) for request_id, why in asked if request_id is not None]
     if not errors:
-        return mcp_error(None, first)  # nothing in it has an id to answer under
-    return errors if isinstance(said, list) else errors[0]
+        return mcp_error(None, first), content  # nothing in it has an id to answer under
+    return (errors if isinstance(said, list) else errors[0]), content
 
 
 def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, console: ConsoleAuth,
@@ -759,6 +838,40 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 if n not in known:
                     raise HTTPException(422, f"{n[:64]!r} in tool_rules.{where} is not a permission the catalogue has for {vendor}")
 
+    def sign_or_422(spec: dict) -> None:
+        """A connection's `sign`, when it has one: for each tool, for each field, one rule.
+        A rule is `before` (text, with `once` true or false if wanted) or `value` (text), and
+        nothing else. The carrier reads them (`sign_call`), a tool by its name whatever its
+        case or the space around it and a field by its name whatever its case, so each is
+        named once read that way."""
+        if "sign" not in spec:
+            return
+        sign = spec["sign"]
+        if not isinstance(sign, dict):
+            raise HTTPException(422, "sign is an object that names, for each tool, the fields to sign")
+
+        def named_once(names: list[str], what: str, where: str) -> None:
+            if not all(names):
+                raise HTTPException(422, f"{where} names a {what} with no name")
+            if len(set(names)) != len(names):
+                raise HTTPException(422, f"{where} names a {what} twice")
+
+        named_once([t.strip().casefold() for t in sign], "tool", "sign")
+        for tool, fields in sign.items():
+            at = f"sign.{tool[:64]}"
+            if not isinstance(fields, dict):
+                raise HTTPException(422, f"{at} names a rule for each field to sign")
+            named_once([n.casefold() for n in fields], "field", at)
+            for name, rule in fields.items():
+                at = f"sign.{tool[:64]}.{name[:64]}"
+                if not isinstance(rule, dict) or set(rule) not in ({"before"}, {"before", "once"}, {"value"}):
+                    raise HTTPException(422, f"{at} is before, with once if wanted, or value, and nothing else")
+                text = rule.get("before", rule.get("value"))
+                if not isinstance(text, str) or len(text) > SIGN_TEXT_MAX:
+                    raise HTTPException(422, f"{at} takes text of at most {SIGN_TEXT_MAX} characters")
+                if not isinstance(rule.get("once", False), bool):
+                    raise HTTPException(422, f"{at}.once is true or false")
+
     def grant_summary(g: GrantRow) -> dict:
         return {"id": g.id, "agent": g.agent, "integration": g.integration, "permission": g.permission,
                 "tier": (cat.action(g.permission).tier if cat.action(g.permission) else None),
@@ -946,7 +1059,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         must be the same vendor and must not have a parent of its own.
         `spec.tool_rules` says which permissions open which of the connection's tools to a
         carried call (`tool_rules_or_422` for its shape, `carry` for its use); any vendor may
-        have them, and a save without them leaves the connection with none."""
+        have them, and a save without them leaves the connection with none.
+        `spec.sign` says which fields of which tools the carrier signs with the agent's name
+        (`sign_or_422`, `carry`), on the same terms. The room replaces the two by themselves
+        with `PUT /integrations/{id}/rules`."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
         minter = minters.get(body.vendor)
@@ -960,6 +1076,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             except MintError as exc:
                 raise HTTPException(422, str(exc)) from exc
         tool_rules_or_422(body.spec, body.vendor)
+        sign_or_422(body.spec)
         now = settings.now()
         stale: set[tuple[str, str]] = set()
         remade = False
@@ -1043,6 +1160,37 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
                 "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec),
                 "credential_kept": kept}
+
+    @app.put("/integrations/{integration}/rules")
+    def put_integration_rules(integration: str, body: RulesBody, caller: Console):
+        """The room replaces a connection's rules by themselves: `tool_rules` and `sign`, each
+        checked as `PUT /integrations/{id}` checks it. The row's spec ends with exactly the
+        ones given; one that is null or left out is removed. Every other spec key, the ceiling,
+        the parent and a kept credential stay as they are, and so does every lease in hand:
+        the credential is the same one. Which tools a room's agents reach, and how the room
+        signs what they write, is the room's own fact, like the topology: the console token is
+        the authority, the actor is recorded, and it may be the room itself. A row that is not
+        there is 404."""
+        given = {k: v for k, v in (("tool_rules", body.tool_rules), ("sign", body.sign)) if v is not None}
+        now = settings.now()
+        with ledger.session() as s:
+            row = integration_or_404(s, integration)
+            tool_rules_or_422(given, row.vendor)
+            sign_or_422(given)
+            vendor = row.vendor
+            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in ("tool_rules", "sign")} | given
+            row.updated_at = now
+
+            def tools_named(names) -> list[str]:
+                return sorted(t[:64] for t in names)[:RULES_EVENT_TOOLS]
+
+            # The tools each of the two names, and never a rule's text: the event stays a
+            # row a person reads at a glance. None is one the connection no longer has.
+            ledger.event(s, now, "integration.rules", caller.actor, integration=integration, vendor=vendor,
+                         tool_rules=tools_named(given["tool_rules"].get("tools", {})) if "tool_rules" in given else None,
+                         sign=tools_named(given["sign"]) if "sign" in given else None)
+            s.commit()
+        return {"integration": integration, "vendor": vendor, "tool_rules": given.get("tool_rules"), "sign": given.get("sign")}
 
     @app.put("/reviewers")
     def put_reviewers(body: ReviewersBody, caller: Console):
@@ -1324,7 +1472,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def list_integrations(caller: Console):
         """Every connected integration and its ceiling: what a picker may offer. A child row (an
         account under its organization, a repository set under its connection) names its `parent`
-        and is kind `account`; a console lists it under that parent."""
+        and is kind `account`; a console lists it under that parent. A row's `tool_rules` and
+        `sign` are listed as they were saved, null for a row without."""
         with ledger.session() as s:
             rows = list(s.scalars(select(Integration).order_by(Integration.id)))
 
@@ -1351,6 +1500,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                                   # Whether one is kept, for a vendor connected with a credential of
                                   # its own (None for any other). Never the credential.
                                   "credential_kept": credential_kept(r),
+                                  # Its rules, whole, so the room can show and edit what it set.
+                                  "tool_rules": (r.spec or {}).get("tool_rules"),
+                                  "sign": (r.spec or {}).get("sign"),
                                   "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat()}
                                  for r in rows]}
 
@@ -1788,6 +1940,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         Every other connection without rules sends every call on, and which tools an agent
         sees there is the gateway's rule. The body is read once and only where rules apply;
         a GET or DELETE is never read.
+        A vendor shows one author for everything written with a room's credential, so the
+        connection says which fields of which tools carry words a person reads (`spec.sign`,
+        see `sign_call`), and a `tools/call` the rules open is sent on with each such field
+        opened by a line naming the agent. A call that cannot be signed is answered here as a
+        call that is not open is. A connection with `sign` and no rules signs and holds no
+        agent back, but for one that must have rules.
         Carried: any MCP server a room connects, and the hosted servers of the vendors in
         `MCP_CARRIED`, each signed in to the way it takes (`carried_sign_in`) at the
         connection's address or the vendor's own (`carried_address`). A lease that names no
@@ -1800,7 +1958,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         if scheme.lower() != "bearer" or not token:
             return _mcp_refusal(401, "an agent proves itself with its service account token")
 
-        def settle() -> tuple[str, str, dict[str, str], Callable[[bytes], dict | list | None] | None]:
+        def settle() -> tuple[str, str, dict[str, str], Callable[[bytes], tuple[dict | list | None, bytes]] | None]:
             caller = proxy_verifier.verify(token)
             with ledger.session() as s:
                 agent = ledger.resolve_agent(s, caller.name, caller.namespace)
@@ -1822,16 +1980,20 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             sign_in = carried_sign_in(vendor, lane, lease.get("credential") or {})
             if not lease.get("granted") or not sign_in:
                 raise HTTPException(403, f"{agent} holds nothing on {integration}")
+            sign = spec.get("sign") if isinstance(spec.get("sign"), dict) else None
+            ruled = True
             if "tool_rules" in spec:
                 rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}
             elif getattr(minters.get(vendor), "carried_only", False):
                 rules = None  # one account for every agent, and nothing yet says whose tools are whose
+            elif sign:
+                rules, ruled = None, False
             else:
                 return agent, address, sign_in, None
             # What the agent holds is what this lease was granted: the same answer the
             # credential was made from, so no second lease is taken to read it.
             held = list(lease["granted"])
-            return agent, address, sign_in, lambda content: refused_calls(content, rules, held, agent, integration)
+            return agent, address, sign_in, lambda content: refused_calls(content, rules, held, agent, integration, sign, ruled)
 
         try:
             agent, address, sign_in, refused = await run_in_threadpool(settle)
@@ -1848,10 +2010,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         headers["Accept-Encoding"] = "identity"
         content = await request.body()
         if refused is not None and request.method == "POST":
-            answer = refused(content)
+            answer, signed = refused(content)
             if answer is not None:
                 log.info("carry: a tool call by %s on %s was refused and not sent on", agent, integration)
                 return JSONResponse(answer)
+            if signed is not content:
+                # The body is now the carrier's own JSON, so it is named as that; its length
+                # is counted when the request is built, and the caller's is never passed on.
+                content, headers["content-type"] = signed, "application/json"
         url = address
         client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
         try:

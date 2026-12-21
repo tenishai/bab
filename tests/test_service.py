@@ -2018,6 +2018,186 @@ def test_the_carrier_holds_an_agent_to_the_tools_its_permissions_open(monkeypatc
     assert sent_on("pay", call("drop_thing"))[1] == refusal(7, "ledger may not call drop_thing on pay")
 
 
+def test_the_carrier_signs_what_an_agent_writes(monkeypatch):
+    """Wire shape of a connection's `spec.sign` on `/mcp/<integration>`: a `tools/call` for a
+    tool `sign` names reaches the server with each named field as its rule says. `before`
+    opens the field with its text, `{agent}` filled in, then the field's own text trimmed;
+    with `once` a field that already opens with it is left alone; a field with no text is
+    the opening text alone; `value` sets the field whatever was sent. The body that goes on
+    is the signed one and its length is the server's to trust. A field that is not text
+    refuses the call, a batch is signed call by call or not sent at all, and a call the
+    tool rules refuse is neither signed nor sent. `sign` is checked when it is saved."""
+    import json
+
+    import httpx
+
+    c, *_ = connections_room(carries=True)
+    seen = []
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc": "2.0", "id": 1, "result": {}}'
+
+    def server(request):
+        seen.append(request)
+        return httpx.Response(200, stream=Answer(), headers={"content-type": "application/json"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(server), **kw))
+    mine = {"Authorization": "Bearer ledger-pod"}
+    card = "**{agent}** · room agent\n\n---\n\n"
+    sign = {"create_thing": {"summary": {"before": "[{agent}] ", "once": True}, "description": {"before": card},
+                             "contentFormat": {"value": "markdown"}},
+            "add_comment": {"body": {"before": "<b>{agent}</b> {0}: "}}}
+    pay = {"vendor": "mcp", "ceiling": ["mcp_tools_read", "mcp_tools_write"], "credential": {"token": "tok-pay"},
+           "spec": {"url": "https://mcp.pay.example", "sign": sign,
+                    "tool_rules": {"default": ["mcp_tools_read"], "tools": {"drop_thing": []}}}}
+    assert c.put("/integrations/pay", json=pay, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "pay", ["mcp_tools_read"])
+
+    def call(tool, arguments, rid=7):
+        return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+    def refusal(rid, said):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": said}}
+
+    def carried(body, path="pay"):
+        """What the server was sent for this call (None when nothing was), and the answer."""
+        before = len(seen)
+        r = c.post(f"/mcp/{path}", json=body, headers=mine)
+        assert r.status_code == 200 and len(seen) - before in (0, 1), r.text
+        return (json.loads(seen[-1].content) if len(seen) > before else None), r.json()
+
+    # Each field as its rule says, in the agent's name; a field no rule names is as it came.
+    sent, _ = carried(call("create_thing", {"summary": "  Fix the build ", "description": "It broke.\n", "contentFormat": "adf",
+                                            "labels": ["{agent}"]}))
+    assert sent == call("create_thing", {"summary": "[ledger] Fix the build", "description": "**ledger** · room agent\n\n---\n\nIt broke.",
+                                         "contentFormat": "markdown", "labels": ["{agent}"]})
+    # What goes on is the signed body, named as JSON, and its length is that body's.
+    assert int(seen[-1].headers["content-length"]) == len(seen[-1].content) and seen[-1].headers["content-type"] == "application/json"
+    assert seen[-1].headers["x-agent"] == "ledger" and seen[-1].headers["authorization"] == "Bearer tok-pay"
+    # Signed once already: left alone. No text of its own, or no field at all: the opening text alone.
+    sent, _ = carried(call("create_thing", {"summary": "[ledger] Fix the build", "description": ""}))
+    assert sent["params"]["arguments"] == {"summary": "[ledger] Fix the build", "description": "**ledger** · room agent\n\n---",
+                                           "contentFormat": "markdown"}
+    assert carried(call("create_thing", {"description": None}))[0]["params"]["arguments"] == {
+        "summary": "[ledger]", "description": "**ledger** · room agent\n\n---", "contentFormat": "markdown"}
+    # The text is the room's own words: only `{agent}` is filled in, and a tool is known by its name in any case.
+    assert carried(call(" Add_Comment ", {"body": "done"}))[0]["params"]["arguments"] == {"body": "<b>ledger</b> {0}: done"}
+    # A field that is not text: the call is refused and the server is sent nothing.
+    assert carried(call("add_comment", {"body": {"type": "doc"}})) == (
+        None, refusal(7, "ledger's call to add_comment on pay cannot be signed: body is not text"))
+    # A batch is signed call by call, and the rest of it goes on as it came.
+    batch = [call("add_comment", {"body": "one"}, 1), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+             call("create_thing", {"summary": "two"}, 3), call("list_things", {"body": "three"}, 4)]
+    sent, _ = carried(batch)
+    assert [m.get("params", {}).get("arguments") for m in sent] == [
+        {"body": "<b>ledger</b> {0}: one"}, None,
+        {"summary": "[ledger] two", "description": "**ledger** · room agent\n\n---", "contentFormat": "markdown"}, {"body": "three"}]
+    # One call in it that cannot be signed, or that the rules do not open: nothing is sent.
+    said = "ledger's call to add_comment on pay cannot be signed: body is not text"
+    assert carried([call("add_comment", {"body": "one"}, 1), call("add_comment", {"body": 2}, 2)]) == (
+        None, [refusal(1, said), refusal(2, said)])
+    assert carried(call("drop_thing", {"summary": "x"})) == (None, refusal(7, "ledger may not call drop_thing on pay"))
+    assert c.put("/integrations/pay", json={**pay, "spec": {**pay["spec"], "tool_rules": {"default": []}}}, headers=ADMIN).status_code == 200
+    assert carried(call("add_comment", {"body": "one"})) == (None, refusal(7, "ledger may not call add_comment on pay"))
+    # Every other method goes on byte for byte, and so does a call for a tool `sign` does not name.
+    for body in ({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"name": "add_comment"}}):
+        raw = json.dumps(body, indent=1).encode()
+        assert c.post("/mcp/pay", content=raw, headers={**mine, "Content-Type": "application/json"}).status_code == 200
+        assert seen[-1].content == raw
+    # A connection with `sign` and no rules signs and holds no agent back.
+    assert c.put("/integrations/pay", json={**pay, "spec": {"url": "https://mcp.pay.example", "sign": sign}}, headers=ADMIN).status_code == 200
+    assert carried(call("add_comment", {"body": "one"}))[0]["params"]["arguments"] == {"body": "<b>ledger</b> {0}: one"}
+    assert carried(call("drop_thing", {"summary": "x"}))[0] == call("drop_thing", {"summary": "x"})
+    # One that must have rules still opens no tool until it has them.
+    atlassian = {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"], "spec": {"sign": sign},
+                 "credential": {"email": "bot@example.com", "token": "atl-s3cret"}}
+    assert c.put("/integrations/atlassian", json=atlassian, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "atlassian", ["atlassian_jira_issues_read"])
+    assert carried(call("add_comment", {"body": "one"}), "atlassian") == (
+        None, refusal(7, "atlassian has no tool rules yet, so ledger may not call add_comment on it"))
+    # `sign` is saved only in its shape.
+    for bad, said in ((["create_thing"], "sign is an object that names, for each tool, the fields to sign"),
+                      ({"": {}}, "sign names a tool with no name"),
+                      ({"add_comment": {}, " Add_Comment ": {}}, "sign names a tool twice"),
+                      ({"add_comment": ["body"]}, "sign.add_comment names a rule for each field to sign"),
+                      ({"add_comment": {"": {"value": "x"}}}, "sign.add_comment names a field with no name"),
+                      ({"add_comment": {"body": "by {agent}"}}, "sign.add_comment.body is before, with once if wanted, or value, and nothing else"),
+                      ({"add_comment": {"body": {"before": "a", "value": "b"}}},
+                       "sign.add_comment.body is before, with once if wanted, or value, and nothing else"),
+                      ({"add_comment": {"body": {"value": "b", "once": True}}},
+                       "sign.add_comment.body is before, with once if wanted, or value, and nothing else"),
+                      ({"add_comment": {"body": {"before": 7}}}, "sign.add_comment.body takes text of at most 4000 characters"),
+                      ({"add_comment": {"body": {"value": "x" * 4001}}}, "sign.add_comment.body takes text of at most 4000 characters"),
+                      ({"add_comment": {"body": {"before": "a", "once": "yes"}}}, "sign.add_comment.body.once is true or false")):
+        r = c.put("/integrations/pay", json={**pay, "spec": {**pay["spec"], "sign": bad}}, headers=ADMIN)
+        assert (r.status_code, r.json()["detail"]) == (422, said), bad
+
+
+def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_shows_them():
+    """Wire shape of `PUT /integrations/{id}/rules`: the room's own call, any actor the
+    console token vouches for, the room itself included. The row's `tool_rules` and `sign`
+    become exactly the two given (null or left out is removed), checked as a connection's
+    save checks them. Everything else of the row is as it was, and so is the lease in hand.
+    One `integration.rules` event names the tools and none of the text. `GET /integrations`
+    lists both for every row."""
+    c, _, _, _, ledger = connections_room()
+    room = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "room@acme"}
+    rules = {"default": ["mcp_tools_read"], "tools": {"create_thing": ["mcp_tools_write"]}}
+    sign = {"create_thing": {"summary": {"before": "[{agent}] ", "once": True}}, "add_comment": {"body": {"before": "{agent}: " + "x" * 3000}}}
+    pay = {"vendor": "mcp", "ceiling": ["mcp_tools_read", "mcp_tools_write"], "credential": {"token": "tok-pay"},
+           "spec": {"url": "https://mcp.pay.example", "label": "Pay", "tool_rules": {"default": []}}}
+    assert c.put("/integrations/pay", json=pay, headers=ADMIN).status_code == 200
+    assert c.put("/integrations/plain", json={"vendor": "mcp", "spec": {"url": "https://plain.example"}}, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "pay", ["mcp_tools_read"])
+    ask = {"agent": "ledger", "integration": "pay"}
+    lease = c.post("/leases/for-agent", json=ask, headers=GATEWAY).json()
+
+    def row(name):
+        return next(i for i in c.get("/integrations", headers=ADMIN).json()["integrations"] if i["integration"] == name)
+
+    def spec(name):
+        with ledger.session() as s:
+            return dict(s.get(Integration, name).spec)
+
+    was = row("pay")
+    assert (was["tool_rules"], was["sign"], row("plain")["tool_rules"], row("plain")["sign"]) == ({"default": []}, None, None, None)
+    # The room replaces both as itself: no reviewer is asked.
+    r = c.put("/integrations/pay/rules", json={"tool_rules": rules, "sign": sign}, headers=room)
+    assert (r.status_code, r.json()) == (200, {"integration": "pay", "vendor": "mcp", "tool_rules": rules, "sign": sign}), r.text
+    assert c.put("/integrations/pay/rules", json={"sign": sign}, headers={"X-Bab-Console-Token": "wrong", "X-Bab-Actor": "room@acme"}).status_code == 401
+    now = row("pay")
+    assert (now["tool_rules"], now["sign"]) == (rules, sign)
+    assert spec("pay") == {"url": "https://mcp.pay.example", "label": "Pay", "tool_rules": rules, "sign": sign}
+    same = ("vendor", "ceiling", "kind", "parent", "name", "credential_kept", "created_at")
+    assert {k: now[k] for k in same} == {k: was[k] for k in same} and now["credential_kept"] is True
+    # The credential is the same one, so the lease in hand is too.
+    again = c.post("/leases/for-agent", json=ask, headers=GATEWAY).json()
+    assert (again["reused"], again["lease_id"], again["credential"]) == (True, lease["lease_id"], lease["credential"])
+    # One event: who, and the tools each of the two names. None of a rule's text.
+    events = [e for e in c.get("/events", headers=ADMIN).json()["events"] if e["kind"] == "integration.rules"]
+    assert [(e["actor"], e["detail"]) for e in events] == [("room@acme", {
+        "integration": "pay", "vendor": "mcp", "tool_rules": ["create_thing"], "sign": ["add_comment", "create_thing"]})]
+    # One left out is removed, and one given as null is too; the rest of the spec stays.
+    assert c.put("/integrations/pay/rules", json={"sign": sign}, headers=room).status_code == 200
+    assert spec("pay") == {"url": "https://mcp.pay.example", "label": "Pay", "sign": sign}
+    assert c.put("/integrations/pay/rules", json={"tool_rules": rules, "sign": None}, headers=OWNER).status_code == 200
+    assert spec("pay") == {"url": "https://mcp.pay.example", "label": "Pay", "tool_rules": rules}
+    assert c.get("/events", headers=ADMIN).json()["events"][0]["detail"] == {
+        "integration": "pay", "vendor": "mcp", "tool_rules": ["create_thing"], "sign": None}
+    # Each is checked as a connection's save checks it, and a refused one changes nothing.
+    for bad, said in (({"sign": {"add_comment": {"body": {"after": "x"}}}},
+                       "sign.add_comment.body is before, with once if wanted, or value, and nothing else"),
+                      ({"sign": ["add_comment"]}, "sign is an object that names, for each tool, the fields to sign"),
+                      ({"tool_rules": {"default": ["atlassian_jira_issues_read"]}},
+                       "'atlassian_jira_issues_read' in tool_rules.default is not a permission the catalogue has for mcp")):
+        r = c.put("/integrations/pay/rules", json=bad, headers=room)
+        assert (r.status_code, r.json()["detail"]) == (422, said), bad
+    assert spec("pay") == {"url": "https://mcp.pay.example", "label": "Pay", "tool_rules": rules}
+    assert c.put("/integrations/nope/rules", json={"sign": sign}, headers=room).status_code == 404
+
+
 def test_an_atlassian_account_is_kept_and_never_shown_again():
     """Atlassian is connected with an account's email and API token, both and nothing else.
     The carrier alone signs a call in with the pair; a listing says one is kept and nothing
