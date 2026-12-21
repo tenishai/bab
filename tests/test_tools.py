@@ -1,0 +1,484 @@
+"""bab's own tools: the MCP wire they are served on, and AWS on it.
+
+A room with two AWS accounts, a real `AwsMinter` over a stand-in for STS, and a stand-in
+for every botocore client. The tests read what reached AWS (service, region, action,
+params, whose keys), what the agent was answered, and what the ledger wrote.
+"""
+
+import dataclasses
+import datetime
+import json
+import threading
+
+import pytest
+from botocore.exceptions import ClientError
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from bab import catalogue
+from bab.catalogue import Action
+from bab.service import tools, tools_aws
+from bab.service.app import Settings, create_app
+from bab.service.identity import ConsoleAuth, StaticVerifier
+from bab.service.ledger import Base, Ledger
+from bab.service.minters import AwsMinter
+from bab.service.tools import Tool, Toolset
+from bab.service.tools_aws import TOOLSET
+from bab.store import Tuple
+from tests.conftest import FakeStore
+
+T0 = datetime.datetime(2026, 10, 27, 12, 0, tzinfo=datetime.UTC)
+ADMIN = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "kyle@example.com"}
+OWNER = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "owner@example.com"}
+LEDGER = {"Authorization": "Bearer ledger-token"}
+PROD, DEV = "111111111111", "222222222222"
+
+
+class CountingStore(FakeStore):
+    def __init__(self, tuples=()):
+        super().__init__(tuples)
+        self.checks = 0
+
+    def check(self, user, relation, object, context=None):
+        self.checks += 1
+        return super().check(user, relation, object, context)
+
+
+class FakeSts:
+    """STS as the AwsMinter's `assume`: a new session each time, and a record of the
+    session policy each was asked with."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.assumed: list[dict] = []
+
+    def assume(self, role_arn, token, name, seconds, policy):
+        n = len(self.assumed) + 1
+        self.assumed.append({"role": role_arn, "name": name, "policy": policy})
+        account, role = role_arn.split(":")[4], role_arn.rsplit("/", 1)[1]
+        return {"Credentials": {"AccessKeyId": f"ASIAKEY{n}", "SecretAccessKey": f"secret-key-{n}",
+                                "SessionToken": f"session-token-{n}",
+                                "Expiration": self.clock["now"].timestamp() + seconds},
+                "AssumedRoleUser": {"Arn": f"arn:aws:sts::{account}:assumed-role/{role}/{name}"}}
+
+
+class FakeAws:
+    """Stands in for every botocore client: records each call, answers from a script keyed
+    by `service:Action` (a list is answered one item a call)."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, str, dict, str]] = []
+        self.answers: dict = {}
+
+    def client(self, credential, service, region):
+        from botocore import xform_name
+
+        with tools_aws._session_lock:
+            real = tools_aws._botocore().get_service_model(service)
+        fake = self
+
+        class Client:
+            class meta:  # botocore's own spelling
+                service_model = real
+
+            def __getattr__(self, method):
+                def run(**params):
+                    action = next(n for n in real.operation_names if xform_name(n) == method)
+                    fake.calls.append((service, region, action, params, credential["aws_access_key_id"]))
+                    answer = fake.answers.get(f"{service}:{action}", {})
+                    if isinstance(answer, list):
+                        answer = answer.pop(0) if len(answer) > 1 else answer[0]
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return dict(answer, ResponseMetadata={"RequestId": "r"})
+                return run
+
+        return Client()
+
+
+@dataclasses.dataclass
+class Room:
+    c: TestClient
+    app: object
+    store: CountingStore
+    sts: FakeSts
+    aws: FakeAws
+    ledger: Ledger
+    clock: dict
+
+    def rpc(self, method, params=None, *, toolset="aws", headers=LEDGER, request_id=1):
+        body = {"jsonrpc": "2.0", "id": request_id, "method": method, **({} if params is None else {"params": params})}
+        return self.c.post(f"/tools/{toolset}", json=body, headers=headers)
+
+    def call(self, tool, arguments=None, **kwargs):
+        """One `tools/call`: whether it is an error, and what it said (JSON read when it is JSON)."""
+        r = self.rpc("tools/call", {"name": tool, "arguments": arguments or {}}, **kwargs)
+        assert r.status_code == 200, r.text
+        result = r.json()["result"]
+        text = result["content"][0]["text"]
+        return result["isError"], text if result["isError"] else json.loads(text)
+
+    def connect(self, name, account_id, ceiling):
+        spec = {"role_arn": f"arn:aws:iam::{account_id}:role/RoomAccess", "account_id": account_id, "name": name.title()}
+        r = self.c.put(f"/integrations/{name}", json={"vendor": "aws", "spec": spec, "ceiling": ceiling}, headers=ADMIN)
+        assert r.status_code == 200, r.text
+
+    def grant(self, agent, integration, permissions):
+        rid = self.c.post("/requests", json={"agent": agent, "integration": integration, "permissions": permissions},
+                          headers=OWNER).json()["id"]
+        out = self.c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
+        assert out["status"] == "approved" and set(out["outcome"].values()) == {"granted"}, out
+
+    def events(self, kind):
+        return [e["detail"] for e in self.c.get(f"/events?kind={kind}", headers=ADMIN).json()["events"]]
+
+    def written_down(self) -> str:
+        """Every ledger row and every listing a person can read, as one string."""
+        with self.ledger.session() as s:
+            rows = [repr(tuple(r)) for t in Base.metadata.sorted_tables for r in s.execute(select(t))]
+        return "\n".join(rows + [self.c.get(p, headers=ADMIN).text for p in ("/integrations", "/events", "/leases", "/requests")])
+
+
+def room(monkeypatch, *, toolsets=(TOOLSET,), workers=8, forwards=True, cat=None) -> Room:
+    clock = {"now": T0}
+    store = CountingStore({Tuple("user:kyle@example.com", "member", "team:admins"),
+                           Tuple("team:sre", "team", "agent:ledger"), Tuple("team:sre", "team", "agent:watson")})
+    sts, aws, ledger = FakeSts(clock), FakeAws(), Ledger()
+    monkeypatch.setattr(tools_aws, "_client", aws.client)
+    verifier = StaticVerifier({"ledger-token": "ledger", "watson-token": "watson"})
+    app = create_app(store, cat or catalogue.load("catalogues/room.yaml"), ledger, verifier, ConsoleAuth("console-secret"),
+                     {"aws": AwsMinter(token_source=lambda audience: "identity-token", assume=sts.assume)},
+                     Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"],
+                              tools_workers=workers),
+                     proxy_verifier=verifier if forwards else None, toolsets=toolsets)
+    return Room(TestClient(app), app, store, sts, aws, ledger, clock)
+
+
+@pytest.fixture
+def one(monkeypatch):
+    """A room where `ledger` holds two read permissions on one AWS account."""
+    r = room(monkeypatch)
+    r.connect("aws-prod", PROD, ["aws_ec2_read", "aws_cloudtrail_read", "aws_ecs_read", "aws_ecs_update_service"])
+    r.grant("ledger", "aws-prod", ["aws_ec2_read", "aws_cloudtrail_read"])
+    return r
+
+
+# ---- the wire ----------------------------------------------------------------------
+
+def test_a_toolset_is_an_mcp_server_one_message_a_post(one):
+    r = one.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})
+    assert r.status_code == 200 and r.headers["content-type"] == "application/json"
+    assert "mcp-session-id" not in r.headers
+    out = r.json()
+    assert out["id"] == 1 and out["result"]["protocolVersion"] == "2025-06-18"
+    assert out["result"]["capabilities"] == {"tools": {}} and out["result"]["serverInfo"]["name"] == "bab-aws"
+    # A version this server does not speak is answered with the newest it does.
+    assert one.rpc("initialize", {"protocolVersion": "1999-01-01"}).json()["result"]["protocolVersion"] == tools.PROTOCOL_VERSIONS[0]
+    assert one.rpc("ping", request_id="p-1").json() == {"jsonrpc": "2.0", "id": "p-1", "result": {}}
+
+    listed = one.rpc("tools/list").json()["result"]["tools"]
+    assert [t["name"] for t in listed] == ["whoami", "call", "operations", "cloudtrail_lake_query"]
+    assert listed == [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in TOOLSET.tools]
+
+    r = one.c.post("/tools/aws", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=LEDGER)
+    assert (r.status_code, r.content) == (202, b"")
+    assert one.rpc("resources/list").json()["error"]["code"] == -32601
+    assert one.rpc("tools/call", {"name": "nope", "arguments": {}}).json()["error"]["code"] == -32602
+    r = one.c.post("/tools/aws", content=b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "method": "tools/list"}', headers=LEDGER)
+    assert r.status_code == 400 and r.json()["error"]["code"] == -32700
+    for method in (one.c.get, one.c.delete):
+        assert method("/tools/aws", headers=LEDGER).status_code == 405
+
+
+def test_every_method_needs_the_agents_forwarded_token(one, monkeypatch):
+    for method in ("initialize", "tools/list", "tools/call", "notifications/initialized"):
+        for headers in ({}, {"Authorization": "Bearer nobody"}, {"Authorization": "Basic ledger-token"}):
+            r = one.rpc(method, headers=headers)
+            assert r.status_code == 401 and r.json()["error"]["code"] == -32001 and r.json()["id"] is None
+    # A toolset this service was not started with is not there, and without an audience
+    # for forwarded tokens no toolset is served.
+    assert one.rpc("tools/list", toolset="gcp").status_code == 404
+    closed = room(monkeypatch, forwards=False)
+    assert closed.rpc("tools/list").status_code == 501
+    assert closed.c.get("/tools/cards", headers=ADMIN).json() == {"cards": []}
+    assert room(monkeypatch, toolsets=()).rpc("tools/list").status_code == 404
+
+
+def test_the_cards_are_the_toolsets_that_are_on_for_the_console(one):
+    assert one.c.get("/tools/cards").status_code == 401
+    cards = one.c.get("/tools/cards", headers=OWNER).json()["cards"]
+    assert [(c["name"], c["path"]) for c in cards] == [("aws", "/tools/aws")]
+    card = cards[0]["card"]
+    assert {k: v for k, v in card.items() if k != "tools"} == {
+        "handler": "aws", "description": TOOLSET.description, "required_scope": "aws:read", "labels": {"vendor": "aws"}}
+    assert [(t["name"], t["permissions"], t["risk"]) for t in card["tools"]] == [
+        ("whoami", ["*"], "low"), ("call", ["*"], "irreversible"), ("operations", ["*"], "low"),
+        ("cloudtrail_lake_query", ["*"], "low")]
+    assert all(set(t) == {"name", "description", "permissions", "risk"} for t in card["tools"])
+    # A tool with a scope of its own says so; one with the toolset's does not repeat it.
+    other = Toolset("x", "x", "x:read", "", (Tool("a", "", {}, run=dict), Tool("b", "", {}, run=dict, scope="x:write")))
+    assert [t.get("required_scope") for t in other.card()["tools"]] == [None, "x:write"]
+
+
+def test_a_full_pool_answers_busy_and_the_health_route_keeps_answering(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(call):
+        entered.set()
+        release.wait(10)
+        return {"done": True}
+
+    held = Toolset("slow", "aws", "aws:read", "", (Tool("wait", "", {"type": "object"}, run=slow),))
+    r = room(monkeypatch, toolsets=(held,), workers=1)
+    first: dict = {}
+    other = TestClient(r.app)
+    thread = threading.Thread(target=lambda: first.update(
+        answer=other.post("/tools/slow", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "wait"}},
+                          headers=LEDGER).json()))
+    thread.start()
+    try:
+        assert entered.wait(10)
+        assert r.call("wait", toolset="slow") == (True, tools.BUSY)
+        assert r.c.get("/healthz").status_code == 200
+        assert r.rpc("tools/list", toolset="slow").status_code == 200
+    finally:
+        release.set()
+        thread.join(10)
+    assert first["answer"]["result"] == {"content": [{"type": "text", "text": '{"done": true}'}], "isError": False}
+    assert r.call("wait", toolset="slow") == (False, {"done": True})
+
+
+def test_a_long_answer_is_cut_with_a_note():
+    assert tools.bounded("short") == "short"
+    out = json.loads(tools.bounded("x" * 900, cap=500))
+    assert out["truncated"] is True and out["characters"] == 900 and len(out["head"]) == 500 and "narrow the call" in out["note"]
+
+
+def test_bab_tools_names_the_toolsets_that_are_on(monkeypatch):
+    assert tools.named("") == () and tools.named(" aws, AWS ,") == ("aws",)
+    assert tools.load(("aws",)) == (TOOLSET,)
+    with pytest.raises(tools.ToolsetError, match="BAB_TOOLS names 'jira'; the toolsets bab has are: aws"):
+        tools.load(("jira",))
+    monkeypatch.setitem(__import__("sys").modules, "botocore.session", None)
+    with pytest.raises(tools.ToolsetError, match=r"botocore is not installed: install bab with the \[aws\] extra"):
+        tools.load(("aws",))
+
+
+# ---- aws: the lease and the call ---------------------------------------------------
+
+def test_a_call_takes_the_agents_own_lease_in_process_and_calls_aws_with_it(one, caplog):
+    caplog.set_level("INFO")
+    one.aws.answers["ec2:DescribeInstances"] = {"Reservations": [{"Instances": [
+        {"InstanceId": "i-1", "LaunchTime": datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)}]}]}
+    ask = {"service": "ec2", "action": "DescribeInstances", "params": {"MaxResults": 5}, "region": "us-east-2"}
+    failed, out = one.call("call", ask)
+    assert failed is False, out
+    assert out == {"Reservations": [{"Instances": [{"InstanceId": "i-1", "LaunchTime": "2026-01-02T00:00:00+00:00"}]}]}
+    assert one.aws.calls == [("ec2", "us-east-2", "DescribeInstances", {"MaxResults": 5}, "ASIAKEY1")]
+    # The lease is the one any caller gets: one session, narrowed to what the agent holds, one ledger row.
+    assert [(a["role"], a["name"]) for a in one.sts.assumed] == [(f"arn:aws:iam::{PROD}:role/RoomAccess", "bab-ledger")]
+    allowed = one.sts.assumed[0]["policy"]["Statement"][0]["Action"]
+    assert "ec2:Describe*" in allowed and "cloudtrail:StartQuery" in allowed and "ecs:UpdateService" not in allowed
+    rows = one.c.get("/leases", headers=ADMIN).json()["leases"]
+    assert [(r["agent"], r["integration"], r["via"], r["permissions"]) for r in rows] == [
+        ("ledger", "aws-prod", "tools", ["aws_ec2_read", "aws_cloudtrail_read"])]
+    # A second call right after uses the lease in hand: no store check, no new session, no new row.
+    checks = one.store.checks
+    assert one.call("call", {**ask, "account": "aws-prod"})[0] is False
+    assert one.store.checks == checks and len(one.sts.assumed) == 1
+    assert len(one.c.get("/leases", headers=ADMIN).json()["leases"]) == 1
+    # One log line a call: who, what, where, how it ended. Never what was asked or answered.
+    lines = [r.getMessage() for r in caplog.records if r.name == "bab.service.tools"]
+    assert len(lines) == 2 and lines[0].startswith("tool aws.call by ledger on aws-prod (ec2:DescribeInstances): ok in ")
+    assert "MaxResults" not in "".join(lines) and "i-1" not in "".join(lines)
+
+
+def test_whoami_reads_what_the_agent_holds_and_calls_nothing(one):
+    # One account: named or not, it is that one.
+    assert one.call("whoami") == (False, {"accounts": [
+        {"account": "aws-prod", "name": "Aws-Prod", "account_id": PROD,
+         "permissions": ["aws_ec2_read", "aws_cloudtrail_read"], "can_change_things": False}]})
+    assert one.sts.assumed == []
+    failed, out = one.call("whoami", {"account": "aws-prod"})
+    assert failed is False and out == {
+        "account": "aws-prod", "name": "Aws-Prod", "permissions": ["aws_ec2_read", "aws_cloudtrail_read"],
+        "account_id": PROD, "role": "RoomAccess", "session": "bab-ledger", "expires_at": "2026-10-27T13:00:00Z",
+        "can_change_things": False}
+    # Several: whoami lists them, and a call names one, by the room's name or the account's id.
+    one.connect("aws-dev", DEV, ["aws_ec2_read", "aws_ecs_update_service"])
+    one.grant("ledger", "aws-dev", ["aws_ec2_read", "aws_ecs_update_service"])
+    failed, out = one.call("whoami")
+    assert [(a["account"], a["account_id"], a["can_change_things"]) for a in out["accounts"]] == [
+        ("aws-dev", DEV, True), ("aws-prod", PROD, False)]
+    ask = {"service": "ec2", "action": "DescribeInstances"}
+    assert one.call("call", ask) == (
+        True, f"ledger holds more than one AWS account, so name one as account: aws-dev ({DEV}), aws-prod ({PROD})")
+    assert one.call("call", {**ask, "account": DEV})[0] is False
+    assert one.call("call", {**ask, "account": "aws-prod"})[0] is False
+    assert [(c[2], c[4]) for c in one.aws.calls] == [("DescribeInstances", "ASIAKEY2"), ("DescribeInstances", "ASIAKEY1")]
+    assert [a["role"].split(":")[4] for a in one.sts.assumed] == [PROD, DEV]
+    # An account the agent holds nothing on is a sentence, whether or not the room has it.
+    for stranger in ("aws-other", "333333333333"):
+        failed, said = one.call("call", {**ask, "account": stranger})
+        assert failed and said.startswith(f"ledger holds nothing on AWS account {stranger}; its owner can ask for it")
+    assert one.call("whoami", headers={"Authorization": "Bearer watson-token"})[1]["accounts"] == []
+    assert len(one.aws.calls) == 2
+
+
+@pytest.mark.parametrize("service,action,says", [
+    ("s3", "GetObject", "reads data, not configuration"),
+    ("kms", "GenerateDataKeyWithoutPlaintext", "reads data, not configuration"),
+    ("sts", "AssumeRole", "hands back a credential"),
+    ("ecr", "GetAuthorizationToken", "hands back a credential"),
+    ("ecs", "UpdateService", "is not a read, and you hold only read permissions on aws-prod"),
+])
+def test_what_is_settled_before_aws_is_a_sentence_and_a_ledger_event(one, service, action, says):
+    failed, said = one.call("call", {"service": service, "action": action})
+    assert failed is True and f"{service}:{action} {says}" in said
+    assert one.aws.calls == []
+    assert one.events("tool.refused") == [
+        {"agent": "ledger", "toolset": "aws", "tool": "call", "integration": "aws-prod", "reason": said}]
+
+
+def test_a_change_is_sent_once_a_permission_above_the_read_tier_is_held(one, monkeypatch):
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 0)
+    ask = {"service": "ecs", "action": "UpdateService", "params": {"service": "web", "desiredCount": 2}}
+    assert one.call("call", ask)[0] is True and one.aws.calls == []
+    one.grant("ledger", "aws-prod", ["aws_ecs_update_service"])
+    failed, out = one.call("call", ask)
+    assert failed is False, out
+    assert [c[2] for c in one.aws.calls] == ["UpdateService"]
+    assert "ecs:UpdateService" in one.sts.assumed[-1]["policy"]["Statement"][0]["Action"]
+    # The data deny rides in the session whatever is held, and the tool still settles it first.
+    assert "s3:GetObject" in one.sts.assumed[-1]["policy"]["Statement"][1]["Action"]
+    assert one.call("call", {"service": "s3", "action": "GetObject"})[0] is True
+
+
+@pytest.mark.parametrize("service,action", [
+    ("cloudtrail", "StartQuery"), ("logs", "StartQuery"), ("logs", "FilterLogEvents"),
+    ("iam", "GenerateCredentialReport"), ("iam", "SimulatePrincipalPolicy"),
+    ("cloudformation", "DetectStackDrift"), ("config", "SelectResourceConfig"), ("apigateway", "GetRestApis"),
+])
+def test_the_reads_aws_names_like_changes_count_as_reads(service, action):
+    """Every action the catalogue's read permissions carry passes on a read lease."""
+    assert tools_aws.is_read(service, action)
+    tools_aws.gate(service, action, "aws-prod", changes=False)
+
+
+def test_a_session_is_used_only_when_a_session_policy_narrows_it(monkeypatch):
+    cat = catalogue.load("catalogues/room.yaml")
+    bare = Action("aws_bare_read", "read", "a permission that lists no IAM actions", vendor="aws")
+    r = room(monkeypatch, cat=dataclasses.replace(cat, actions=(*cat.actions, bare)))
+    r.connect("aws-prod", PROD, ["aws_bare_read"])
+    r.grant("ledger", "aws-prod", ["aws_bare_read"])
+    for tool, arguments in (("call", {"service": "ec2", "action": "DescribeInstances"}),
+                            ("whoami", {"account": "aws-prod"}),
+                            ("cloudtrail_lake_query", {"sql": "SELECT 1 FROM x"})):
+        failed, said = r.call(tool, arguments)
+        assert failed is True and "aws_bare_read" in said and "no session policy would narrow the session" in said
+    assert r.sts.assumed == [] and r.aws.calls == []
+    assert r.c.get("/leases", headers=ADMIN).json()["leases"] == []
+    assert len(r.events("tool.refused")) == 3
+
+
+def _denied(why: str) -> ClientError:
+    arn = f"arn:aws:sts::{PROD}:assumed-role/RoomAccess/bab-ledger"
+    return ClientError({"Error": {"Code": "AccessDenied", "Message":
+                                  f"User: {arn} is not authorized to perform: rds:DescribeDBInstances {why}"}}, "Any")
+
+
+@pytest.mark.parametrize("why,says", [
+    ("because no session policy allows the rds:DescribeDBInstances action",
+     "none of the permissions you hold there (aws_ec2_read, aws_cloudtrail_read) covers it"),
+    ("because no identity-based policy allows the rds:DescribeDBInstances action",
+     "the role the room uses in that account does not allow it"),
+    ("with an explicit deny in a session policy", "it is denied outright there"),
+    ("", "either none of the permissions you hold there"),
+])
+def test_an_aws_refusal_says_whose_move_it_is(one, why, says):
+    one.aws.answers["rds:DescribeDBInstances"] = _denied(why)
+    failed, said = one.call("call", {"service": "rds", "action": "DescribeDBInstances"})
+    assert failed is True and said.startswith("aws.call: AWS refused rds:DescribeDBInstances on aws-prod") and says in said
+    assert "arn:aws" not in said
+    assert one.events("tool.refused") == []  # AWS's own answer is in AWS's log, not the ledger
+
+
+def test_a_session_aws_says_has_ended_is_asked_for_once_more(one):
+    ended = ClientError({"Error": {"Code": "ExpiredToken", "Message": "expired"}}, "DescribeInstances")
+    one.aws.answers["ec2:DescribeInstances"] = [ended, {"Reservations": []}]
+    assert one.call("call", {"service": "ec2", "action": "DescribeInstances"}) == (False, {"Reservations": []})
+    assert [c[4] for c in one.aws.calls] == ["ASIAKEY1", "ASIAKEY2"]
+    one.aws.answers["ec2:DescribeInstances"] = [ended]
+    failed, said = one.call("call", {"service": "ec2", "action": "DescribeInstances"})
+    assert failed is True and said == "aws.call: the hour's lease on aws-prod ended mid-call; try again"
+    assert len(one.aws.calls) == 4
+
+
+def test_operations_lists_and_describes_with_no_account_and_no_lease(monkeypatch):
+    r = room(monkeypatch)  # nothing connected, nothing granted
+    failed, names = r.call("operations", {"service": "cloudtrail", "prefix": "Start"})
+    assert failed is False and "StartQuery" in names["actions"] and names["truncated"] is False
+    failed, one = r.call("operations", {"service": "cloudtrail", "action": "StartQuery"})
+    assert failed is False and "QueryStatement?" in one["params"] and one["read"] is True
+    assert r.call("operations", {"service": "ec2", "action": "DescribeEverything"})[0] is True
+    assert r.call("operations", {"service": "not a service"})[0] is True
+    assert r.sts.assumed == [] and r.aws.calls == [] and r.events("tool.refused") == []
+
+
+# ---- aws: CloudTrail Lake ----------------------------------------------------------
+
+SQL = "SELECT eventName, count(*) AS n FROM f9459ee0 WHERE eventTime > '2026-01-01 00:00:00' GROUP BY eventName"
+
+
+def test_a_lake_query_starts_waits_and_returns_rows(one, monkeypatch):
+    monkeypatch.setattr(tools_aws, "QUERY_POLL_SEC", 0)
+    one.aws.answers["cloudtrail:StartQuery"] = {"QueryId": "q-1"}
+    one.aws.answers["cloudtrail:DescribeQuery"] = [
+        {"QueryStatus": "RUNNING"},
+        {"QueryStatus": "FINISHED", "QueryStatistics": {"EventsMatched": 2, "EventsScanned": 900}}]
+    one.aws.answers["cloudtrail:GetQueryResults"] = {"QueryResultRows": [
+        [{"eventName": "AssumeRole"}, {"n": "7"}], [{"eventName": "GetCallerIdentity"}, {"n": "3"}]]}
+    failed, out = one.call("cloudtrail_lake_query", {"sql": SQL + ";", "region": "us-east-2"})
+    assert failed is False, out
+    assert out["rows"] == [{"eventName": "AssumeRole", "n": "7"}, {"eventName": "GetCallerIdentity", "n": "3"}]
+    assert out["matched"] == 2 and out["more"] is False
+    assert [(c[1], c[2]) for c in one.aws.calls] == [
+        ("us-east-2", "StartQuery"), ("us-east-2", "DescribeQuery"), ("us-east-2", "DescribeQuery"),
+        ("us-east-2", "GetQueryResults")]
+    assert one.aws.calls[0][3] == {"QueryStatement": SQL}
+    assert len(one.sts.assumed) == 1
+
+
+def test_a_lake_query_still_running_is_handed_back_by_id_and_a_failed_one_says_why(one, monkeypatch):
+    monkeypatch.setattr(tools_aws, "QUERY_WAIT_SEC", 0)
+    one.aws.answers["cloudtrail:StartQuery"] = {"QueryId": "q-2"}
+    one.aws.answers["cloudtrail:DescribeQuery"] = {"QueryStatus": "RUNNING"}
+    failed, out = one.call("cloudtrail_lake_query", {"sql": SQL})
+    assert failed is False and out["query_id"] == "q-2" and out["status"] == "RUNNING" and "GetQueryResults" in out["note"]
+    one.aws.answers["cloudtrail:DescribeQuery"] = {"QueryStatus": "FAILED", "ErrorMessage": "column nope not found"}
+    assert one.call("cloudtrail_lake_query", {"sql": SQL}) == (
+        True, "aws.cloudtrail_lake_query: the query ended FAILED: column nope not found")
+
+
+@pytest.mark.parametrize("sql", ["", "DELETE FROM x", "SELECT 1; SELECT 2"])
+def test_a_lake_query_is_one_select(one, sql):
+    assert one.call("cloudtrail_lake_query", {"sql": sql})[0] is True
+    assert one.aws.calls == [] and one.sts.assumed == []
+
+
+# ---- what is kept out of every answer ----------------------------------------------
+
+def test_a_credential_is_in_no_answer_no_log_line_and_no_ledger_row(one, caplog):
+    caplog.set_level("DEBUG")
+    one.aws.answers["rds:DescribeDBInstances"] = _denied("because no session policy allows it")
+    answers = [one.rpc("tools/call", {"name": tool, "arguments": arguments}).text for tool, arguments in (
+        ("whoami", {}), ("whoami", {"account": PROD}),
+        ("call", {"service": "ec2", "action": "DescribeInstances"}),
+        ("call", {"service": "rds", "action": "DescribeDBInstances"}),
+        ("call", {"service": "s3", "action": "GetObject", "params": {"Bucket": "b", "Key": "k"}}),
+        ("call", {"service": "ec2", "action": "DescribeInstances", "account": "aws-other"}),
+        ("cloudtrail_lake_query", {"sql": "DELETE FROM x"}))]
+    assert len(one.sts.assumed) == 1 and one.events("tool.refused")
+    everything = "\n".join([*answers, one.written_down(), caplog.text])
+    for secret in ("ASIAKEY1", "secret-key-1", "session-token-1", "identity-token"):
+        assert secret not in everything

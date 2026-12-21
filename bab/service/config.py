@@ -55,6 +55,26 @@ def proxy_verifier():
     return verifier
 
 
+def own_toolsets():
+    """bab's own tools that are on: `BAB_TOOLS`, comma separated, none by default. A name
+    bab does not have, or a toolset that lacks what it needs here, stops the start with one line."""
+    from bab.service import tools
+
+    try:
+        return tools.load(tools.named(os.environ.get("BAB_TOOLS", "")))
+    except tools.ToolsetError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _workers() -> int:
+    raw = os.environ.get("BAB_TOOLS_WORKERS", "").strip()
+    if not raw:
+        return 8
+    if not raw.isdigit() or int(raw) < 1:
+        raise SystemExit(f"BAB_TOOLS_WORKERS {raw!r}: a whole number, 1 or more")
+    return int(raw)
+
+
 def build_app():
     cat = cat_mod.load(os.environ.get("BAB_CATALOGUE", "catalogues/room.yaml"))
     url, token = _required("BAB_FGA_URL"), os.environ.get("BAB_FGA_TOKEN") or None
@@ -74,6 +94,6 @@ def build_app():
                         security_team=_required("BAB_SECURITY_TEAM"),
                         gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None,
                         reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"),
-                        reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"))
+                        reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"), tools_workers=_workers())
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
-                      default_minters(), settings, proxy_verifier=proxy_verifier())
+                      default_minters(), settings, proxy_verifier=proxy_verifier(), toolsets=own_toolsets())

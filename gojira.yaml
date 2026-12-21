@@ -36,6 +36,12 @@ env:
   # The tool gateway's service account (namespace/name): the one caller the
   # gateway lane (POST /leases/for-agent) accepts.
   BAB_GATEWAY_SERVICE_ACCOUNT: liminal/liminal
+  # Optional, none by default: the tools bab serves itself at /tools/<name>,
+  # comma separated (aws). They take the agent's token as a gateway forwards
+  # it, so BAB_PROXY_TOKEN_AUDIENCE must name that gateway's audience.
+  # BAB_TOOLS_WORKERS is how many tool calls run at once (default 8).
+  # BAB_TOOLS: aws
+  # BAB_TOOLS_WORKERS: "8"
   # Optional, off by default: a reviewer may not approve a request they
   # raised themselves. For a room with more than one reviewer.
   # BAB_REVIEWER_NOT_REQUESTER: "1"

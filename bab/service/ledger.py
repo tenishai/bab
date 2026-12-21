@@ -108,6 +108,7 @@ class Lease(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     handle: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)  # what the minter needs to end it early
     # None: the agent asked with its own token. "gateway": the tool gateway asked for it.
+    # "proxy": a carried MCP call needed it. "tools": one of bab's own tools took it.
     via: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 

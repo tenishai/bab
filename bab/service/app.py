@@ -117,6 +117,8 @@ class Settings:
     # with no directory to sync them from. Off, those two teams are only what a directory sync
     # wrote, and the room's push is refused.
     reviewers_from_room: bool = False
+    # How many of bab's own tool calls run at once (`BAB_TOOLS_WORKERS`); one more is told to try again.
+    tools_workers: int = 8
 
     def team(self, name: str) -> str:
         return name if ":" in name else f"team:{name}"
@@ -469,7 +471,7 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
 
 
 def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, console: ConsoleAuth,
-               minters: dict[str, Minter], settings: Settings, proxy_verifier=None) -> FastAPI:
+               minters: dict[str, Minter], settings: Settings, proxy_verifier=None, toolsets=()) -> FastAPI:
     from importlib.metadata import version as _v
 
     app = FastAPI(title="bab", version=_v("tenish-bab"))
@@ -1754,8 +1756,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
 
     def lease_for(agent: str, body: LeaseBody, via: str | None, after: BackgroundTasks | None = None) -> dict:
         """One lease, for `agent`: the grant checks, the live-credential cache, the mint and the
-        ledger row are the same whether the agent asked with its own token (via None) or the
-        tool gateway asked for it (via "gateway"). The caller is settled before this runs."""
+        ledger row are the same whether the agent asked with its own token (via None), the
+        tool gateway asked for it (via "gateway"), a carried call needed it (via "proxy") or
+        one of bab's own tools did (via "tools"). The caller is settled before this runs."""
         now = settings.now()
         context = {"current_time": rfc3339(now)}
         if after is not None:
@@ -1925,6 +1928,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def _mcp_refusal(status: int, said: str) -> JSONResponse:
         return JSONResponse(status_code=status, content=mcp_error(None, said))
 
+    def proxied_agent(authorization: str) -> str:
+        """Which agent a call a gateway forwarded is from: the agent's own token, as the
+        gateway passed it on, names a service account, and the room's topology says which
+        agent that is. `IdentityError` when the token is missing, not accepted, or not an
+        agent's. Shared by the carrier and bab's own tools."""
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise IdentityError("an agent proves itself with its service account token")
+        caller = proxy_verifier.verify(token)
+        with ledger.session() as s:
+            agent = ledger.resolve_agent(s, caller.name, caller.namespace)
+        if agent is None:
+            raise IdentityError(f"{caller.namespace}/{caller.name} is not an agent this room knows")
+        return agent
+
     async def carry(integration: str, lane: str | None, request: HttpRequest, authorization: str):
         """A connection's MCP server, as a tool gateway reaches it: the gateway forwards the
         agent's own token, bab leases the agent the connection's credential exactly as
@@ -1954,16 +1972,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         the default lane asks GitHub's server to read only, the `write` lane does not."""
         if proxy_verifier is None:
             return _mcp_refusal(501, "this service is not set up to carry MCP calls (BAB_PROXY_TOKEN_AUDIENCE)")
-        scheme, _, token = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not token:
-            return _mcp_refusal(401, "an agent proves itself with its service account token")
 
         def settle() -> tuple[str, str, dict[str, str], Callable[[bytes], tuple[dict | list | None, bytes]] | None]:
-            caller = proxy_verifier.verify(token)
+            agent = proxied_agent(authorization)
             with ledger.session() as s:
-                agent = ledger.resolve_agent(s, caller.name, caller.namespace)
-                if agent is None:
-                    raise IdentityError(f"{caller.namespace}/{caller.name} is not an agent this room knows")
                 integ = integration_or_404(s, integration)
                 vendor, spec = integ.vendor, dict(integ.spec or {})
             if lane is not None and lane not in MCP_LANES.get(vendor, ()):
@@ -2151,6 +2163,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             ledger.event(s, now, "sweep", caller.actor, tuples=len(dead), leases_ended=ended)
             s.commit()
         return {"expired_tuples_deleted": len(dead), "leases_ended": ended}
+
+    # bab's own tools (`BAB_TOOLS`). Imported here because the module reads this one's helpers.
+    from bab.service.tools import mount as mount_tools
+
+    mount_tools(app, tuple(toolsets), proxied_agent=proxied_agent if proxy_verifier is not None else None,
+                console=console_caller, lease_for=lease_for, forget_live=forget_live, ledger=ledger, cat=cat,
+                now=settings.now, workers=settings.tools_workers)
 
     _ = Verdict  # re-exported through /check's verdict values
     # Once at start: a new release may carry a catalogue with permissions the connections
