@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.44] - 2026-12-21
+
 ### Added
 
 - **Levels: one permission that stands for several.** A catalogue action may carry
