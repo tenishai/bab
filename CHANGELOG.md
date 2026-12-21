@@ -6,8 +6,6 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.4.40] - 2026-12-21
-
 ### Added
 
 - **The service serves tools of its own, and AWS is the first.** bab mints every cloud
@@ -51,6 +49,10 @@ All notable changes to bab are documented here. The format follows
   waits up to 45 seconds and returns up to 200 rows. A session AWS says has ended is
   dropped and asked for once more. With `aws` in `BAB_TOOLS` and botocore not installed
   (the `[aws]` extra), the service stops at start with one line.
+
+## [0.4.40] - 2026-12-21
+
+### Added
 
 - **The service signs what an agent writes.** A vendor shows one author for everything
   written with a room's credential, so a connection can say which fields of which tools
