@@ -61,7 +61,7 @@ vendors:
       agent_in_user_agent: true
       page: {link: [after]}
       error_text: errorSummary
-  # Google Workspace is data alone too: bab's `gworkspace` toolset is this block and the two
+  # Google Workspace is data alone too: bab's `gworkspace` toolset is this block and the
   # gworkspace permissions below. No token is kept for it. `lease` says the vendor's own
   # minter makes a token for each lease, here for the agent's own Google address (`who` is
   # the field of a lease that names it), so `hosts` are Google's own, named whole: a
@@ -1685,7 +1685,7 @@ actions:
   - {name: wiz_cost_read, tier: read, vendor: wiz, group: Cost, label: "Cost",
      description: "Read cost analysis, cost by resource and by cluster, and cost optimization opportunities"}
 
-  # ---- gworkspace: Drive, Docs, Sheets and Slides, two levels. A lease is a token for the
+  # ---- gworkspace: Drive, Docs, Sheets and Slides: two levels, and a write shape. A lease is a token for the
   # agent's own Google address, so what it opens is what people share with that address.
   # `extra.scopes` are Google's scope names, short form; the minter takes no other.
   # `extra.rest` is what each level opens to bab's `gworkspace` toolset, in the shape the

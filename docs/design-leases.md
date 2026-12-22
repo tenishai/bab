@@ -400,6 +400,96 @@ grant is minutes old) bab asks directly, as before, and the lease note says the
 cloud's log does not name the agent. A new grant took about a minute and a half
 to count when this was first run against Google (2026-11-24).
 
+## Scoped grants: a change that is granted for what it is for
+
+Read access is granted by permission. A change is granted more narrowly: for
+the things it is for. A permission above the read tier may carry a **write
+shape** in the catalogue (`extra.shape`), and is then never granted whole. A
+request names the shape and a **scope**: for each of the shape's dimensions,
+the values the change is for.
+
+```
+POST /requests/check            console, for a person
+{ "agent": "ledger", "integration": "workspace", "shape": "gworkspace_sheet_write",
+  "scope": { "spreadsheet": ["1AbC..."], "range": ["Totals!A1:D50"] },
+  "reason": "Ledger posts the weekly numbers." }
+
+200 { "ok": true, "problems": [], "suggestions": [], "flags": [],
+      "said": "Change cells of Totals!A1:D50 in Budget 2027",
+      "opens": [ { "service": "sheets", "method": "PUT",
+                   "path": "spreadsheets/1AbC.../values/{text}", "text": ["Totals!A1:D50"], "body": {...} } ],
+      "does_not_open": [ "Any other spreadsheet, and any Doc, Slides file or other file.", ... ],
+      "days": null, "expires": null, "term": "no end date" }
+```
+
+**The shape.** `say` is one plain line a reviewer reads, with a place for
+each dimension. `not` lists what the change does not open. Each dimension
+says how its values are given: `listed` (real values, read with the
+connection's own access for the agent: for Google Workspace, the files the
+agent's own Google address can edit), `enum`, or `pattern` (text held to a
+rule, such as a range of cells). `required` and `max` say what a request is
+guided to. `bind` says how a scope holds the permission's own rules, under
+the name of the family that enforces them. A shape that is the wrong form,
+or that sits where nothing is ever opened or written, stops the catalogue
+from being read, in one line.
+
+**One check.** The same function answers `POST /requests/check`, decides at
+`POST /requests`, and checks what a reviewer narrows to. It refuses what is
+not a real request: a shape that is not offered, a value of a listed
+dimension that is not there, a scope or a pattern that cannot be read, no
+reason, days outside 1 to 365. Everything else is guidance. A request that
+is wider than it needs to be (a dimension left out, every value asked for,
+more values than a request is meant to name) may still be filed: the check
+suggests the narrower request, with real values to offer, and the request
+carries a flag its reviewer is shown. A dimension that is left out is the
+whole of it, and the line says so ("every spreadsheet the agent can edit").
+
+**Review.** A person approves. `POST /requests/decide` on one scoped request
+may carry `scope`, the request's own with values taken away or with a
+dimension it left open held to values, and `days`. A reviewer never adds a
+value to a dimension the request named. What was asked is kept beside what
+was granted (`outcome.narrowed_from`).
+
+**Term.** A scoped grant has no end unless one is asked for or a reviewer
+sets one: it was reviewed, and every credential made under it is short
+lived. `days` is 1 to 365 on the request, and a reviewer may set, change or
+clear it. The tier table above still governs a permission that is granted
+whole.
+
+**Every connection of the vendor takes its shapes.** A change is a layer on
+top of whatever an agent reads, and the reviewer's approval is the control,
+so a connection made for reading accepts a scoped request. A connection's
+ceiling gains its vendor's shapes when it is saved and when the service
+starts.
+
+**One tuple, many grants.** An agent may hold several scoped grants of one
+shape on one connection, each with a scope and an end of its own. OpenFGA
+holds one tuple for a subject, a relation and an object, so those grants
+share one: it stands while any of them is in force, with the latest end
+among them or none when one of them has none, and goes when the last one
+does. The tuple says that some grant is in force. The ledger row says what
+it opens and until when.
+
+**Enforcement.** Whatever enforces a shape reads the scopes in force from the
+ledger on every call, not from the lease. In the REST engine a change is
+sent only when it matches a rule of the shape and fits one of those scopes:
+each `*` of the rule's path is a value the scope names, its `{text}` lies
+within one, a bound value of its body is one. A grant that was revoked or
+ran out allows nothing on the next call, whether that call's lease is new or
+one used again. A shape with no scope in force opens nothing. Where the
+scope is held by bab's own tools and by nothing in the credential, a
+credential for the shape is leased to those tools alone. Each change is on
+record as `tool.wrote` with the id of the grant it was made under.
+
+| Method | Path | Who | Purpose |
+|---|---|---|---|
+| GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its dimensions, `offered` and `why_not` |
+| POST | `/integrations/{id}/scope-values` | console | up to 50 real values of one dimension for one agent, `{value, label}`, and `truncated` |
+| POST | `/requests/check` | console | what a scoped request would be: `ok`, `problems`, `suggestions`, `flags`, `said`, `opens`, `does_not_open`, `days`, `expires`, `term`. Writes nothing |
+| POST | `/requests` with `scope` | console (owner) | file one scoped request: `permissions` names one shape; `reason`, `days`, `widened_because` |
+| POST | `/requests/decide` with `scope`, `days` | console (reviewer) | approve one scoped request as filed or narrower, with or without an end |
+| DELETE | `/grants/{id}` | console (reviewer, or the room as itself) | end one scoped grant; the others of its shape keep working |
+
 ## Runtime
 
 The agent runtime's integration tools stop reading a mounted secret and ask
@@ -570,7 +660,7 @@ token, a logging endpoint, a dictionary's items or a secret store, and no row
 uploads VCL, activates a version or purges a whole service.
 
 The `gworkspace` toolset has no module either: Google Drive, Docs and Sheets
-from `vendors.gworkspace.rest` and the two Google Workspace permissions, read
+from `vendors.gworkspace.rest` and the Google Workspace permissions, read
 by the same engine, with the same three tools. A lease is what it was: a
 token for the agent's own Google address, with the scopes of the permissions
 the agent holds, made for each lease and never kept. So the block says
@@ -579,7 +669,8 @@ the agent holds, made for each lease and never kept. So the block says
 `slides.googleapis.com`): a permission's address is on one of them, and
 nothing else is called. The lease is still given to any caller that asks for
 the agent, so a gateway that has tools of its own for Workspace keeps
-working beside these.
+working beside these. The one permission left out of such a lease is a write
+shape, whose scope these tools hold (see "Scoped grants").
 
 `gworkspace_files_read` finds files with Drive's own query, reads one file's
 name, kind and link, and reads a file as text: a Doc as Markdown, the first
@@ -587,7 +678,10 @@ sheet of a Sheet as CSV, a Slides file or a plain file as text. A file is
 named by its id. It also reads a spreadsheet's sheet names and the cells of
 a range. `gworkspace_files_write` reads the same and makes four changes:
 write cells, add rows, add text at the end of a Doc or replace text in it,
-and make a new Doc, Sheet or Slides file in a shared drive folder. Nothing
+and make a new Doc, Sheet or Slides file in a shared drive folder. It is kept
+for the grants that name it and is no longer offered. A change to a sheet is
+asked for as `gworkspace_sheet_write`, a write shape: cells of the
+spreadsheets a request names, and of the ranges it names in them. Nothing
 deletes a file, shares one, copies one or changes who can open it, and who a
 file is shared with is left out of every answer.
 

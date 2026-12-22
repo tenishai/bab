@@ -6,6 +6,70 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A change is asked for one scope at a time.** A permission above the read tier may carry
+  a write shape in the catalogue (`extra.shape`). It is then never granted whole: a request
+  names the shape and a scope, the values of each dimension the change is for, a person
+  approves it, and every call is held to what was approved.
+  - **The shape.** `say` is the one line a reviewer reads, `not` what the change does not
+    open, and each of `dimensions` says how its values are given: `listed` (real values,
+    read with the connection's own access for the agent), `enum`, or `pattern` (a `regex`,
+    or the form `a1`, a range of cells). `required` and `max` say what a request is guided
+    to, and `absent` what leaving a dimension out means. `bind` says how a scope holds the
+    permission's write rules: which dimension each `*` of a path is one of, which a
+    `{text}` lies within, which body value it narrows. A shape that is the wrong form is one
+    line when the catalogue is read, and none may sit where nothing is ever opened or
+    written.
+  - **One check.** `POST /requests/check` says what a request would be before it is filed:
+    `ok`, `problems`, `suggestions`, `flags`, `said`, `opens`, `does_not_open`, `days`,
+    `expires`, `term`. It refuses what is not a real request (a shape that is not offered, a
+    value that is not there, a scope that cannot be read, no reason, days outside 1 to
+    365). A request that is wider than it needs to be may still be filed: the check
+    suggests the narrower one, with real values to offer, and flags it for its reviewer.
+    The same function decides at `POST /requests`.
+  - **The real values.** `POST /integrations/{id}/scope-values` lists up to 50 values of
+    one dimension for one agent, each `{value, label}`, with `truncated`. `GET
+    /integrations/{id}/shapes` lists the changes a connection can take, each with
+    `offered` and `why_not`.
+  - **Filing and review.** `POST /requests` takes `scope`, `reason`, `days` and
+    `widened_because`; the request is of kind `scoped`. `POST /requests/decide` on one
+    scoped request takes `scope`, to take values away or to hold a dimension the request
+    left open, and `days`. A reviewer never adds a value to a dimension the request named.
+    What was asked is kept in `outcome.narrowed_from`.
+  - **No end unless one is set.** A scoped grant has no end date unless the request asks
+    for `days` (1 to 365) or a reviewer sets them. A reviewer may also clear them.
+  - **Listings.** A scoped request in `GET /requests` and a scoped grant in `GET
+    /agents/{agent}/grants` say `shape`, `scope`, `said`, `opens`, `does_not_open`, `flags`,
+    `days` and `term`; a grant also says `kind: scoped`, `reason` and `requested_by`. `GET
+    /catalogue/{vendor}` marks a shape's row `shape: true`.
+  - **Several grants, each its own.** An agent may hold several scoped grants of one shape
+    on one connection, each with a scope and an end of its own. `DELETE /grants/{id}` ends
+    one and the others keep working.
+  - **Held on every call.** bab's own tools read the scopes in force from the ledger for
+    each call. A change is sent only when it fits one of them, and a grant that was revoked
+    or ran out allows nothing on the next call. The refusal says what is open. A credential
+    for a shape is leased to bab's own tools alone.
+  - **On record.** `request.created` and `request.decided` carry the scope as filed and as
+    granted. `tool.wrote` names the grant a change was made under. `scope.listed` says who
+    read which dimension for which agent, and how many values, never one of them.
+- **Google Workspace: cells of the Sheets a request names.** `gworkspace_sheet_write` is
+  the first shape. `spreadsheet` is listed from the Sheets the agent's own Google address
+  can edit, and `range` is cells in A1 form with the sheet's name first, or a sheet's name
+  for the whole sheet. Values are written inside the range, and rows are added where a
+  whole sheet is named.
+
+### Changed
+
+- **`gworkspace_files_write` is no longer offered.** It is `hidden` in the room's
+  catalogue. A grant that names it works as before and runs to its own end.
+- **A connection takes its vendor's shapes.** A connection with a ceiling gains the
+  vendor's write shapes when it is saved and when the service starts, whichever tiers it
+  was saved with, so a connection made for reading accepts a scoped request. Nothing
+  else is added to a ceiling that was not added before.
+- **A lease names a permission once.** A lease on everything an agent holds lists each
+  permission once, however many grants name it.
+
 ## [0.4.53] - 2026-12-22
 
 ### Added

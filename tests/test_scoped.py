@@ -122,6 +122,9 @@ def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_ea
     assert {k: v for k, v in cells.items() if k != "about"} == {
         "name": "range", "required": False, "values": "pattern", "max": 5, "wildcard": "refused",
         "pattern": {"form": "a1"}, "under": "spreadsheet", "when_absent": "any sheet", "example": "Sheet1!A1:D50"}
+    # The catalogue marks it, so a picker of permissions leaves it out; no other row carries the key.
+    rows = [p for g in r.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]]
+    assert [(p["name"], p["hidden"], p.get("shape")) for p in rows] == [(READ, False, None), (WRITE, True, None), (SHEET, False, True)]
     # Nothing was asked of Google to say it, and it is the console's to read, not an agent's.
     assert r.google.sent == [] and r.c.get("/integrations/workspace/shapes").status_code == 401
     assert r.c.get("/integrations/nope/shapes", headers=OWNER).status_code == 404

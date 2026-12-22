@@ -1561,7 +1561,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             groups.setdefault(a.group or "General", []).append(
                 {"name": a.name, "tier": a.tier, "label": a.label or None, "description": a.description,
                  "room_default": a.room_default, "covers": list(a.covers), "level": a.level or None,
-                 "hidden": a.hidden})
+                 "hidden": a.hidden,
+                 # A write shape is asked for with a scope and never ticked: a picker leaves it
+                 # out, and `GET /integrations/{id}/shapes` says what a request for it names.
+                 **({"shape": True} if a.shape is not None else {})})
         if not groups:
             raise HTTPException(404, f"the catalogue has no permissions for {vendor!r}")
         v = cat.vendor(vendor)
