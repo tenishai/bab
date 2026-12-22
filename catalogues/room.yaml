@@ -1146,7 +1146,7 @@ actions:
         - service: fastly
           base: "https://api.fastly.com"
           allow:
-            ["service", "service/*", "service/*/details", "service/*/domain", "service/*/version",
+            ["service", "service/*", "service/*/domain", "service/*/version",
              "service/*/version/*", "service/*/version/*/backend", "service/*/version/*/domain",
              "service/*/version/*/domain/check_all", "service/*/version/*/healthcheck",
              "service/*/version/*/header", "service/*/version/*/condition", "service/*/version/*/director",
@@ -1166,10 +1166,6 @@ actions:
               path: "service/search"
               query: {name: "www.example.com"}
               keep: [id, name, type, versions.number, versions.active]
-            - about: "One service with its active version whole: backends, domains, health checks, headers and
-                conditions in one answer. The text of VCL is left out; it is read under the VCL permission."
-              path: "service/SU1Z0isxPaozGVKXdv0eY/details"
-              keep: [id, name, active_version.number, active_version.backends, active_version.domains]
             - about: "The versions of a service: which is active, which are locked, and each one's comment."
               path: "service/SU1Z0isxPaozGVKXdv0eY/version"
               keep: [number, active, locked, comment, updated_at]

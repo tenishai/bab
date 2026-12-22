@@ -222,7 +222,7 @@ def test_a_connection_is_one_token_kept_with_no_host_and_its_card_is_listed_once
 
 def test_every_worked_example_reaches_fastlys_one_address_with_the_token_in_fastlys_own_header(one):
     examples = [e for p in one.call("api")[1]["permissions"] for e in p["opens"][0]["examples"]]
-    assert len(examples) == 19
+    assert len(examples) == 18
     for example in examples:
         failed, out = one.call("read", {k: example[k] for k in ("path", "query", "keep", "text") if k in example})
         assert failed is False, (example, out)
@@ -301,8 +301,8 @@ def test_the_service_reads_leave_out_a_private_key_and_the_text_of_vcl_which_is_
                                     "ssl_client_cert": "a certificate"}],
         "vcls": [{"name": "main", "main": True, "content": "sub vcl_recv { }"}],
         "snippets": [{"name": "block", "type": "recv", "content": "error 403;"}]}}
-    r.fastly.answers[f"GET service/{SERVICE}/details"] = detail
-    failed, out = r.call("read", {"path": f"service/{SERVICE}/details"})
+    r.fastly.answers[f"GET service/{SERVICE}"] = detail
+    failed, out = r.call("read", {"path": f"service/{SERVICE}"})
     assert failed is False and out == {"id": SERVICE, "name": "www", "active_version": {
         "number": 12, "backends": [{"name": "origin", "address": "origin.example.com", "ssl_client_cert": "a certificate"}],
         "vcls": [{"name": "main", "main": True}], "snippets": [{"name": "block", "type": "recv"}]}}
