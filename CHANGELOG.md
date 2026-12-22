@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.53] - 2026-12-22
+
 ### Added
 
 - **Azure is a cloud bab serves itself, in the shape Google Cloud has.** Name `azure` in
