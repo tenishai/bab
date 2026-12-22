@@ -50,8 +50,8 @@ log = logging.getLogger(__name__)
 # The toolsets bab has, by the name `BAB_TOOLS` turns one on with, and the module each lives
 # in. A module is imported only when its toolset is on, so what it needs (botocore for aws)
 # is needed only then.
-OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp", "k8s": "bab.service.tools_k8s",
-       "github-clone": "bab.service.tools_github_clone"}
+OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp", "azure": "bab.service.tools_azure",
+       "k8s": "bab.service.tools_k8s", "github-clone": "bab.service.tools_github_clone"}
 # The one audience a toolset can name (`Toolset.audience`): an agent that runs its own
 # code, as the room's topology says it (`own_code`).
 OWN_CODE = "own-code"
