@@ -304,6 +304,15 @@ class CarriedFamily:
                         "line": f"{tool}, with {'; '.join(said)}" if said else f"{tool}, with any arguments"})
         return out
 
+    def marks(self, action: Any) -> dict:
+        """What a listing of shapes says of this one besides: the tools it can open, by the
+        names the server lists them under. For a shape whose tools the catalogue cannot
+        know, none, and `tools_named_by`: the dimension whose values are the tools."""
+        bind = action.shape.bind
+        if bind["named_by"]:
+            return {"tools": [], "tools_named_by": bind["named_by"]}
+        return {"tools": list(bind["tools"])}
+
     def notes(self, extra: dict, shape: Shape, where: dict) -> list[str]:
         """What a reviewer is told of every request of the shape, whatever its scope."""
         return [UNHELD] if shape.bind["named_by"] else []

@@ -667,6 +667,14 @@ held to its scope again as it leaves. A carried call a scoped grant opened
 is on record as `tool.wrote`, with the tool's name, how the call ended and
 the grant's id, and never an argument.
 
+**What a listing says, which the room reads.** A request row, a grant row
+and the check's answer say what a carried scope opens as `opens`, one entry
+a tool: `{tool, arguments, line}`. `tool` is the tool's name. A change for
+named tools that leaves the tools open has one entry, and its `tool` is
+`"*"`: every tool. A row of a custom change, of any family, carries
+`custom: true`; no other row has the key. Both are held by a contract test
+(tests/test_carried_vendors.py), so neither changes by accident.
+
 **Where the vendor holds the scope too.** A shape may say the credential
 itself is made for the scope (`bind.carried.credential`). GitHub's shapes
 do: a call a scope opens is sent with an installation token for the
@@ -879,7 +887,7 @@ shape.
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
-| GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its dimensions, `offered` and `why_not` |
+| GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its `family`, its dimensions, `offered` and `why_not`; a carried shape with its `tools` (or `tools_named_by`), a custom one with `custom`; with `?agent=`, `ask_on` names that agent's own set where a change is asked for there |
 | POST | `/integrations/{id}/scope-values` | console | up to 50 real values of one dimension for one agent, `{value, label}`, and `truncated` |
 | POST | `/requests/check` | console | what a scoped request would be: `ok`, `problems`, `suggestions`, `flags`, `said`, `opens`, `does_not_open`, `days`, `expires`, `term`. Writes nothing |
 | POST | `/requests` with `scope` | console (owner) | file one scoped request: `permissions` names one shape; `reason`, `days`, `widened_because` |

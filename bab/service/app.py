@@ -1158,7 +1158,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         wider than it needs to be, and how long it lasts."""
         return {"shape": permission, "scope": doc, **shapes.shown(cat.action(permission), doc),
                 "flags": list(doc.get("flags") or []), "days": doc.get("days"),
-                "term": shapes.term(doc.get("days"), expires_at)}
+                "term": shapes.term(doc.get("days"), expires_at),
+                # A custom change says so on its own row, whichever family holds it, so a
+                # page can label it without asking what shapes there are.
+                **({"custom": True} if is_custom(permission) else {})}
+
+    def is_custom(permission: str) -> bool:
+        """Whether a permission is a custom change: a shape whose family marks it as one."""
+        action = cat.action(permission)
+        if action is None or action.shape is None:
+            return False
+        return bool(getattr(shapes.family_of(action.shape), "marks", lambda _action: {})(action).get("custom"))
 
     def grant_summary(g: GrantRow, s=None) -> dict:
         """A grant as a listing shows it. A scoped one (`s` is the session it was read in)
@@ -2331,25 +2341,44 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return out
 
     @app.get("/integrations/{integration}/shapes")
-    def integration_shapes(integration: str, _: Console):
+    def integration_shapes(integration: str, _: Console, agent: str | None = Query(default=None, max_length=100)):
         """The write shapes a connection could take: the changes that are asked for one
-        scope at a time. Each says what it is (`label`, `say`, `does_not_open`), what a
-        request names (`dimensions`: how values are given, how many a request is meant to
-        name, what leaving one out means, an example), how long a grant may last (`days`),
-        and whether it can be asked for here (`offered`, with `why_not` in a sentence when it
-        cannot). A vendor with no shape answers an empty list and says so in `why_not`."""
+        scope at a time. Each says what it is (`label`, `say`, `does_not_open`), the family
+        that holds it (`family`: `rest`, `aws` or `carried`), what a request names
+        (`dimensions`: how values are given, how many a request is meant to name, what
+        leaving one out means, an example), how long a grant may last (`days`), and whether
+        it can be asked for here (`offered`, with `why_not` in a sentence when it cannot).
+        A carried shape says the tools it can open (`tools`), or for one whose tools are
+        the scope's own values, the dimension that names them (`tools_named_by`). A vendor
+        with no shape answers an empty list and says so in `why_not`.
+
+        With `agent`, a shape that is asked for on an agent's own set and not on this
+        connection (a GitHub connection, which keeps no set of repositories) names that
+        agent's own set: the row and the answer carry its id as `ask_on`, null when the
+        agent has no set there yet, and `why_not` says which. Without `agent` the answer
+        says only that it is asked for on an agent's own set, and has no `ask_on`."""
+        asked_for = (agent or "").strip()
         with ledger.session() as s:
             integ = integration_or_404(s, integration)
             vendor, kind, held = integ.vendor, integ.kind, list(integ.ceiling or [])
             mint_spec = mint_spec_of(s, integ)
+            # The agent's own set under this connection, as the room names one: `<connection>-<agent>`.
+            own = s.get(Integration, f"{integration}-{asked_for}") if asked_for else None
+            own_set = own.id if own is not None and own.parent == integration and own.vendor == vendor else None
         label = cat.vendor(vendor).label or vendor
         found = cat.shapes_for(vendor)
+        elsewhere: set[str] = set()  # the shapes that are asked for on the agent's own set
 
         def why_not(action) -> str | None:
             if kind == "org":
                 return f"{integration} is an organization: a change is asked for on one of the accounts under it"
             # A family may say a shape has nothing to be held to on this row (`unset_why`).
             unset = getattr(shapes.family_of(action.shape), "unset_why", lambda *_: None)(action.shape, integration, mint_spec)
+            if unset and asked_for:
+                elsewhere.add(action.name)
+                lead = unset.split(": ", 1)[0]
+                return (f"{lead}: for {asked_for} it is asked for on {own_set}" if own_set else
+                        f"{lead}: {asked_for} has no set of its own under {integration} yet")
             if unset:
                 return unset
             if action.name not in held:
@@ -2362,10 +2391,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             why = why_not(action)
             # What a family says of a shape besides: a custom change is marked, and comes last.
             marks = getattr(shapes.family_of(action.shape), "marks", lambda _action: {})(action)
-            out.append({**shapes.described(action), **marks, "offered": why is None, "why_not": why})
+            out.append({**shapes.described(action), "family": action.shape.family, **marks, "offered": why is None,
+                        "why_not": why, **({"ask_on": own_set} if action.name in elsewhere else {})})
         out.sort(key=lambda row: bool(row.get("custom")))
         return {"integration": integration, "vendor": vendor, "shapes": out,
-                "why_not": None if found else f"{label} has no change that can be asked for this way yet"}
+                "why_not": None if found else f"{label} has no change that can be asked for this way yet",
+                **({"ask_on": own_set if elsewhere else None} if asked_for else {})}
 
     @app.post("/integrations/{integration}/scope-values")
     def integration_scope_values(integration: str, body: ScopeValuesBody, caller: Console):

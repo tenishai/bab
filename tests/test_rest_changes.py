@@ -295,6 +295,12 @@ def test_a_custom_request_is_read_whole_shown_as_it_will_be_held_and_flagged_as_
     filed = r.c.post("/requests", json={"agent": "ledger", "integration": "gcp-prod", "permissions": [GCP_CUSTOM],
                                         "scope": CUSTOM_SCOPE, "reason": WHY}, headers=OWNER)
     assert filed.status_code == 201 and filed.json()["flags"] == [CUSTOM_FLAG, BODY_FREE]
+    # The row says it is custom, in the queue and on the grant; a described change's row does not.
+    assert filed.json()["custom"] is True and r.c.get("/requests", headers=ADMIN).json()["requests"][0]["custom"] is True
+    assert approved(r, "gcp-prod", GCP_CUSTOM, CUSTOM_SCOPE)["custom"] is True
+    assert "custom" not in approved(r, "gcp-prod", GCP_DNS, ZONE_SCOPE)
+    assert [(s["shape"], s["family"]) for s in r.c.get("/integrations/gcp-prod/shapes", headers=OWNER).json()["shapes"]] == [
+        (GCP_DNS, "rest"), (GCP_CUSTOM, "rest")]
 
 
 @pytest.mark.parametrize("scope,dimension,says", [

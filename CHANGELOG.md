@@ -156,6 +156,19 @@ All notable changes to bab are documented here. The format follows
 - **`opens` for a carried shape.** Each entry is `{tool, arguments, line}`: the tool, what
   each held argument is held to (`one_of`, or `like` for a pattern), and one plain line
   that says it.
+  The room renders from this, so it is a contract held by a test: every entry of
+  `opens` in a request row, a grant row and the check's answer names its `tool`, and a
+  change for named tools that leaves the tools open has one entry whose `tool` is `"*"`.
+- **A custom change says so on its own row.** A request and a grant of a custom change
+  carry `custom: true`, in `GET /requests`, in the answer to filing and in an agent's
+  grants, for every family that has one. Any other row has no such key.
+- **The shapes route says more.** Each shape of `GET /integrations/{id}/shapes` names its
+  `family` (`rest`, `aws`, `carried`). A carried shape lists the `tools` it can open; one
+  whose tools are the scope's own values lists none and names the dimension under
+  `tools_named_by`. With `?agent=<name>`, a shape that is asked for on an agent's own
+  repository set says which set that agent's is: `why_not` names it, and the shape and
+  the answer carry its id as `ask_on` (`null` when the agent has no set there yet).
+  Without `agent` the answer is as it was.
 - **`spec.tools` on a connection.** `{read, write}`, each a list of tools, a tool its
   name or `{name, description}`. It is checked when the connection is saved.
   `POST /integrations/{id}/scope-values` lists `write` for `mcp_tools_call`.
