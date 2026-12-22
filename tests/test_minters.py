@@ -1494,7 +1494,8 @@ def test_every_gworkspace_permission_names_scopes_the_minter_takes():
     from bab.service.minters import GWORKSPACE_SCOPES, default_minters
 
     acts = catalogue.load("catalogues/room.yaml").for_vendor("gworkspace")
-    assert [(a.name, a.tier) for a in acts] == [("gworkspace_files_read", "read"), ("gworkspace_files_write", "mutate")]
+    assert [(a.name, a.tier) for a in acts] == [("gworkspace_files_read", "read"), ("gworkspace_files_write", "mutate"),
+                                                ("gworkspace_sheet_write", "mutate")]
     for a in acts:
         assert a.extra["scopes"] and set(a.extra["scopes"]) <= GWORKSPACE_SCOPES, a.name
     assert all(s.endswith(".readonly") for s in acts[0].extra["scopes"])

@@ -92,7 +92,8 @@ class Request(Base):
     permissions: Mapped[list] = mapped_column(JSON, nullable=False)
     requested_by: Mapped[str] = mapped_column(String(320), nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="standing")  # standing | lease | repositories
+    # standing | lease | repositories | scoped
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="standing")
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)  # + withdrawn
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -102,6 +103,11 @@ class Request(Base):
     # kind repositories: what an owner's pick would change on a set that carries grants,
     # {"added": [...], "removed": [...]}; a reviewer's approval applies it to the integration.
     proposal: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # kind scoped: what the one write shape in `permissions` is asked for (bab/shapes.py):
+    # {"v", "where": {dimension: [values]}, "labels", "flags", "widened_because", "days"}. A
+    # dimension `where` leaves out is the whole of it. Once a reviewer narrows it, this is
+    # what was granted and `outcome.narrowed_from` what was asked.
+    scope: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class GrantRow(Base):
@@ -117,6 +123,11 @@ class GrantRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    # A grant of a write shape: the scope it was approved for, as `Request.scope` has it.
+    # None on any other grant. Several rows may name one shape for one agent on one
+    # integration, each with a scope and an end of its own; the store holds one tuple for
+    # them all, and this row says what the grant opens and until when.
+    scope: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class Lease(Base):
@@ -183,6 +194,13 @@ class Ledger:
         if "proposal" not in have:
             with self.engine.begin() as conn:
                 conn.execute(text("ALTER TABLE requests ADD COLUMN proposal JSON"))
+        if "scope" not in have:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE requests ADD COLUMN scope JSON"))
+        have = {c["name"] for c in inspect(self.engine).get_columns("grants")}
+        if "scope" not in have:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE grants ADD COLUMN scope JSON"))
         have = {c["name"] for c in inspect(self.engine).get_columns("agents")}
         if "own_code" not in have:
             with self.engine.begin() as conn:
@@ -241,3 +259,15 @@ class Ledger:
         if integration:
             q = q.where(GrantRow.integration == integration)
         return list(s.scalars(q.order_by(GrantRow.id)))
+
+    def live_scopes(self, s: Session, agent: str, integration: str, cutoff: str) -> dict[str, list[dict]]:
+        """The scoped grants `agent` holds on `integration` that are in force at `cutoff`
+        (RFC 3339): not revoked, not gated, not past their end. By permission, each
+        `{"grant": id, "scope": the scope, "expires_at": its end or None}`, oldest first.
+        What enforces a write shape reads this on every call: the row says what is open."""
+        out: dict[str, list[dict]] = {}
+        for g in self.active_grants(s, agent, integration):
+            if not isinstance(g.scope, dict) or g.gated or (g.expires_at and g.expires_at <= cutoff):
+                continue
+            out.setdefault(g.permission, []).append({"grant": g.id, "scope": g.scope, "expires_at": g.expires_at})
+        return out

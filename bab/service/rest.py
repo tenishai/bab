@@ -67,6 +67,7 @@ from typing import Any
 
 import httpx
 
+from bab import shapes
 from bab.catalogue import AUTH_HEADERS, Catalogue
 from bab.service.tools import (
     OUTPUT_CAP,
@@ -81,6 +82,7 @@ from bab.service.tools import (
     expanded,
     shown,
 )
+from bab.shapes import ALWAYS_REDACTED, NEVER_OPENED, NEVER_WRITTEN
 
 TIMEOUT_SEC = 30
 # An answer from a vendor is read up to this many bytes and no further.
@@ -111,22 +113,10 @@ TEXT_BYTES = MAX_BYTES
 TEXT_TYPES = ("application/json", "application/xml", "application/yaml", "application/x-yaml")
 
 # ---- what a toolset that is data alone is held to, whatever its catalogue says -----
-# A catalogue is data, and these are not its to change. Path segments that are never
-# opened: where an API keeps credentials, sessions, sign-in factors and admin roles, and
-# where an account's life is changed. A whole segment, in any case: `tokens` is closed,
-# `tokensettings` is another word.
-NEVER_OPENED = ("tokens", "api-tokens", "keys", "secret", "secrets", "credentials", "factors", "sessions",
-                "lifecycle", "roles", "authn", "oauth2", "grants")
-# Keys whose values are never in an answer, by the key's own name and not the end of a
-# longer one: a name is compared in lower case with `_` and `-` left out, so `client_secret`
-# is also `clientSecret`.
-ALWAYS_REDACTED = ("password", "secret", "client_secret", "private_key", "access_token", "refresh_token", "id_token",
-                   "api_key")
-# Keys a body schema may never list, so no rule can let an agent write them: a credential,
-# and under `profile` what a person signs in or recovers an account with. A dotted name is
-# matched at the end of the key's path from the top of the body.
-NEVER_WRITTEN = (*ALWAYS_REDACTED, "credentials", "profile.login", "profile.email", "profile.secondEmail",
-                 "profile.mobilePhone", "profile.primaryPhone")
+# A catalogue is data, and these are not its to change: `NEVER_OPENED` (path segments that
+# are never opened), `ALWAYS_REDACTED` (keys whose values are never in an answer) and
+# `NEVER_WRITTEN` (keys a body schema may never list). They are bab/shapes.py's, since a
+# write shape is held to them when the catalogue is read, and are read from here as before.
 # The methods a write rule may name. DELETE is for a permission of the destroy tier alone.
 WRITE_METHODS = ("POST", "PUT", "PATCH")
 DESTROY_METHODS = ("DELETE",)
@@ -2025,10 +2015,20 @@ def api(profile: Profile, call: Call) -> dict[str, Any]:
     writes = any(rest.writes for rest in mine)
     free = _takes_text({"": tuple(mine)})
     texts = any(rest.texts for rest in mine)
+    scoped = row.get("scopes") or {}
+
+    def approved(name: str) -> dict:
+        """What a write shape is approved for on this connection: each scope in force, in a line."""
+        shape = getattr(cat.action(name), "shape", None)
+        if shape is None:
+            return {}
+        return {"approved_for": [{"change": shapes.said(shape, held.get("scope") or {}),
+                                  "ends": held.get("expires_at") or shapes.NO_END} for held in scoped.get(name) or []]}
+
     return {"connection": row["id"], "name": row["name"],
             "permissions": [{"permission": levels[name].label or name, "covers": list(levels[name].covers)}
                             if name in levels else
-                            {"permission": name, "opens": _opens_data(profile, found.get(name, ()))}
+                            {"permission": name, "opens": _opens_data(profile, found.get(name, ())), **approved(name)}
                             for name in row["expanded"]],
             **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
             "note": f"pass a path to {profile.toolset}.read with the query parameters listed for it; * in a path is "
@@ -2039,7 +2039,9 @@ def api(profile: Profile, call: Call) -> dict[str, Any]:
                        "listed for it; a text too long for one answer is cut, and start reads on from there"
                        if texts else "")
                     + (f". A change is {profile.toolset}.write with a method, a path and a body one of the writes "
-                       "listed allows; each * in its path must match its segment" if writes else "")}
+                       "listed allows; each * in its path must match its segment" if writes else "")
+                    + (". A permission that lists approved_for allows its changes for those and nothing else"
+                       if any(getattr(cat.action(name), "shape", None) for name in row["expanded"]) else "")}
 
 
 @dataclass(frozen=True)
@@ -2152,11 +2154,33 @@ def _body_of(rule: Write, body: Any) -> tuple[dict | None, str | None]:
 
 
 def allowed_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
-                  method: str, path: str, body: Any, key: str, cat: Catalogue | None = None) -> tuple[str, Rest, Write, dict | None]:
+                  method: str, path: str, body: Any, key: str, cat: Catalogue | None = None, *,
+                  scopes: dict[str, list[dict]] | None = None, text: Any = None) -> tuple[str, Rest, Write, dict | None]:
     """The rule among `permissions` that allows this change, and the body it sends:
     `(permission, entry, rule, body)`. Anything else is the sentence that says why not:
     no rule in the room, a rule the agent does not hold, an id that is not an id, a rule
-    with nothing listed for it, a body that is not the shape the rule says."""
+    with nothing listed for it, a body that is not the shape the rule says, a change
+    outside every scope a write shape was approved for (`scoped_write`)."""
+    return scoped_write(profile, found, where, permissions, service, method, path, body, key, cat, scopes=scopes,
+                        text=text)[:4]
+
+
+def scoped_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
+                 method: str, path: str, body: Any, key: str, cat: Catalogue | None = None, *,
+                 scopes: dict[str, list[dict]] | None = None, text: Any = None) -> tuple[str, Rest, Write, dict | None, int | None]:
+    """`allowed_write`, and the grant the change is made under: `(permission, entry, rule,
+    body, grant)`, the grant None for a permission that is granted whole.
+
+    A permission that is a write shape (catalogue.py `Action.shape`) is granted for a
+    scope, so a rule of it allows a change only when the change fits one of the agent's
+    scoped grants of that shape in force on the connection: `scopes`, by permission, each
+    `{grant, scope}` as the ledger has them now (tools.py `Call.scopes`), and `text` what
+    the call's `{text}` stands for. Each `*` of the path is a value the scope names, the
+    `{text}` lies within one, a bound value of the body is one (bab/shapes.py
+    `RestFamily.fits`); a dimension the scope leaves out holds nothing. A shape with no
+    scope in force opens nothing, whatever the store says the agent holds. A rule of any
+    other permission the agent holds is tried as it always was, so a grant made before
+    shapes allows what it allowed."""
     what = f"{method} {_shown(path)}"
     lister = f"{profile.toolset}.{profile.lister}"
     rules_held = writing(profile, found, permissions, service, method, path, key)
@@ -2171,12 +2195,36 @@ def allowed_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: s
             raise _lacking(cat, f"{service} {what}", list(dict.fromkeys(name for name, _, _ in others)), where)
         raise Refused(f"no permission in the room allows {what} on {service}; {lister} lists the changes yours allow")
     why = ""
+    outside: list[tuple[Any, list[dict]]] = []  # the shapes whose rule takes the body and whose scopes do not hold the change
     for name, rest, rule in rules_held:
         if rule.kind == "schema" and _takes_nothing(rule.body):
             continue
-        sent, why = _body_of(rule, body)
-        if why is None:
-            return name, rest, rule, sent
+        sent, unfit = _body_of(rule, body)
+        if unfit is not None:
+            why = unfit
+            continue
+        action = cat.action(name) if cat is not None else None
+        if action is None or action.shape is None:
+            return name, rest, rule, sent, None
+        stars = _captured(rule.glob, profile.placeholder, key).fullmatch(path).groups()
+        live = list((scopes or {}).get(name) or [])
+        family = shapes.family_of(action.shape)
+        held = next((row for row in live if family.fits(action.shape, row.get("scope"), rule=f"{rule.method} {rule.glob}",
+                                                        stars=stars, text=text, body=sent)), None)
+        if held is not None:
+            return name, rest, rule, sent, held.get("grant")
+        unread = family.unread(action.shape, [row.get("scope") for row in live], rule=f"{rule.method} {rule.glob}", text=text)
+        if unread:
+            raise Invalid(f"{action.label or action.name} on {where} {unread}; {lister} lists what is approved")
+        outside.append((action, live))
+    if outside:
+        action, live = outside[0]
+        label = action.label or action.name
+        if not live:
+            raise Refused(f"{label} is held on {where} with no approved scope in force, so it opens nothing; {ASK}")
+        may = shapes.may(action.shape, [row.get("scope") or {} for row in live])
+        raise Refused(f"{service} {what} is outside what was approved on {where}: this agent may {may} only; its owner "
+                      "can ask for more")
     if not why:
         name, _, rule = rules_held[0]
         raise Refused(f"{method} {rule.glob} is carried by {name} with nothing listed for it in this room, so it "
@@ -2189,7 +2237,11 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     connection allows. It is decided on the row and then on the lease, like a read; what is
     sent is put on record (`call.wrote`) with its method, the rule's own path and the
     vendor's status, and never its body or the text of a `{text}` segment. The one query
-    it is sent with is the rule's own."""
+    it is sent with is the rule's own. A change under a write shape is held to the scoped
+    grants in force (`scoped_write`), read from the ledger for the row and read again when
+    it is decided on the lease, whether that lease was just made or is one used again: a
+    grant that was revoked or ran out since the last call allows nothing on this one. Its
+    record names the grant."""
     arguments = call.arguments
     method = arguments.get("method")
     if not isinstance(method, str) or method.strip().upper() not in (*WRITE_METHODS, *DESTROY_METHODS):
@@ -2210,19 +2262,23 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     call.integration = where = row["id"]
     shaped(path, profile, found)
     never(profile, service, path)
-    allowed_write(profile, found, where, row["expanded"], service, method, path, body, "", call.catalogue)
+    said = arguments.get("text") if TEXT in path else None
+    allowed_write(profile, found, where, row["expanded"], service, method, path, body, "", call.catalogue,
+                  scopes=row.get("scopes"), text=said)
     lease = Lease(profile, call, row)
 
     def once() -> dict[str, Any]:
         # Decided again on what the lease granted: a grant that closed since the row was
         # read sends nothing.
-        name, rest, rule, sent = allowed_write(profile, found, where, lease.granted, service, method, path, body,
-                                               lease.key, call.catalogue)
+        # The scopes are the ledger's as they are now, not the lease's as it was made.
+        name, rest, rule, sent, grant = scoped_write(profile, found, where, lease.granted, service, method, path, body,
+                                                     lease.key, call.catalogue, scopes=call.scopes(where), text=said)
         call.operation = f"{service}:{method} {rule.glob}"
         address = _address(profile, rest, lease, path, filled)
         # On record from the moment it may have been sent: a change the vendor never
         # answered may still have been made, and is there with no status.
-        record = {"integration": where, "permission": name, "method": method, "glob": rule.glob, "status": None}
+        record = {"integration": where, "permission": name, "method": method, "glob": rule.glob, "status": None,
+                  **({"grant": grant} if grant is not None else {})}
         call.wrote.append(record)
         try:
             status, kind, raw, _ = _exchange(profile, method, address, list(rule.query), lease.token, sent,
@@ -2241,11 +2297,96 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     return lease.ask(once)
 
 
-def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
-    """The toolset of a vendor whose API the catalogue describes (`vendors.<vendor>.rest`),
-    made from that and from what each of the vendor's permissions says it opens
-    (`extra.rest`): `api`, `read`, and `write` when a permission holds a write rule. Nothing
-    here is the vendor's own. A catalogue that cannot serve it is a `ToolsetError` with one line."""
+# ---- the real values of a write shape's dimension ------------------------------------
+
+# One listing answers at most this many values; past them it says it was cut.
+SCOPE_VALUES_MAX = 50
+LABEL_MAX = 200
+
+
+def _label(value: Any) -> str:
+    """A value's label as it is kept and shown: one line of plain text, cut short."""
+    return " ".join(_TEXT_BAD_RE.sub(" ", str(value or "")).split())[:LABEL_MAX]
+
+
+def _kept(item: Any, keep: dict[str, str]) -> bool:
+    return isinstance(item, dict) and all(shapes._scalar(shapes._dig(item, key)) == want for key, want in keep.items())
+
+
+def scope_values(cat: Catalogue, vendor: str, where: str, agent: str, credential: dict, listing: dict, *,
+                 value: str | None = None, search: str = "", within: str = "") -> Any:
+    """The real values of a `listed` dimension of a write shape, read as its `list` says
+    (bab/shapes.py `RestFamily`) with `credential`: what the connection's minter made for
+    `agent` with the list's `through` permission, so the values are the ones that access
+    reaches. With `value`: that one value's label when it is there ("" when it has none),
+    None when it is not. Without: `(values, truncated)`, each value `{value, label}`, at
+    most `SCOPE_VALUES_MAX`. `search` narrows a listing as the list says, and `within` is
+    the value of the dimension this one is under.
+
+    It is one GET on a path the `through` permission opens, sent the way a read is: the
+    same hosts, the same query the room sets, the same keys left out of the answer. What
+    cannot be read is a `shapes.ListError` with the sentence. The credential is in one
+    header of that request and in nothing this returns or raises."""
+    one = value is not None
+    said = listing["one"] if one else listing
+    through, service, path = listing["through"], listing["service"], said["path"]
+    try:
+        profile = profile_for(cat, vendor)
+        found = rules(profile, cat)
+    except ToolsetError as exc:
+        raise shapes.ListError(f"the catalogue cannot read {vendor} values: {exc}") from None
+    if "{within}" in path:
+        if not shapes.SEGMENT.match(within or ""):
+            raise shapes.ListError("these are listed inside one value of the dimension they are under: name it as within")
+        path = path.replace("{within}", within)
+    if one:
+        if not shapes.SEGMENT.match(value):
+            return None
+        path = path.replace("*", value)
+    call = Call(agent=agent, arguments={}, catalogue=cat, held=lambda _vendor: [],
+                lease=lambda *_a, **_k: {"credential": credential, "granted": [through]})
+    try:
+        shaped(path, profile, found)
+        never(profile, service, path)
+        lease = Lease(profile, call, {"id": where})
+        hit = opened(profile, found, [through], service, path, lease.key)
+        if hit is None:
+            raise Failed(f"{through} does not open {service} {_shown(said['path'])}")
+        pairs = dict(said["query"])
+        if search and not one:
+            pairs.update({key: text.replace("{search}", search) for key, text in listing["search"].items()})
+        sent = settled(profile, list(pairs.items()), hit.rest, service, lease.key)
+        status, kind, raw, headers = _exchange(profile, "GET", _address(profile, hit.rest, lease, path), sent,
+                                               lease.token, None, accept=getattr(hit.rest, "accept", ACCEPTS[0]),
+                                               agent=agent)
+        if one and status == 404:
+            return None
+        at = _at(call, f"{service} {said['path']}", lease, through)
+        data = cleaned(profile, hit.rest, answered(profile, status, kind, raw, at, lease.token))
+    except ToolError as exc:
+        raise shapes.ListError(str(exc)) from None
+    if one:
+        if not _kept(data, said["keep"]) or shapes._scalar(shapes._dig(data, listing["value"])) != value:
+            return None
+        return _label(shapes._dig(data, listing["label"])) if listing["label"] else ""
+    rows = shapes._dig(data, listing["items"]) if listing["items"] else data
+    if not isinstance(rows, list):
+        raise shapes.ListError(f"{profile.api} answered {service} {_shown(path)} with no list of values")
+    values: dict[str, dict] = {}
+    for item in rows:
+        named = shapes._scalar(shapes._dig(item, listing["value"])) if _kept(item, listing["keep"]) else None
+        if named and shapes.SEGMENT.match(named) and named not in values:
+            values[named] = {"value": named,
+                             "label": _label(shapes._dig(item, listing["label"])) if listing["label"] else ""}
+    more = bool(profile.page_token and isinstance(data, dict) and data.get(profile.page_token)) \
+        or bool(next_cursor(profile, headers)) or len(values) > SCOPE_VALUES_MAX
+    return list(values.values())[:SCOPE_VALUES_MAX], more
+
+
+def profile_for(cat: Catalogue, vendor: str) -> Profile:
+    """The profile of a vendor whose API the catalogue describes (`vendors.<vendor>.rest`):
+    what `toolset_for` reads the vendor through, and what reads the real values of a write
+    shape's dimension (`scope_values`). The same catalogue and vendor make an equal profile."""
     entry = cat.vendor(vendor)
     said = entry.api
     if said is None:
@@ -2262,12 +2403,22 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
              {"sample": "", "hosts": (), "fixed_hosts": said.hosts, **kept} if said.fixed else
              {"sample": f"acme{said.hosts[0]}", "hosts": said.hosts, "host_field": "host", "host_of": said.host_of,
               **kept})
-    profile = Profile(
+    return Profile(
         vendor=vendor, toolset=vendor, label=label, api=label, noun="connection", lister="api", data=True,
         placeholder="{host}", auth=said.auth, token_field="token", tie_field="",
         agent_in_user_agent=said.agent_in_user_agent, never_open=NEVER_OPENED, always_redact=ALWAYS_REDACTED,
         page_token=said.page_token, page_link=said.page_link, error_text=said.error_text,
         service_example=vendor, query_examples="limit, after", narrow=smaller, shorten=smaller, **token)
+
+
+def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
+    """The toolset of a vendor whose API the catalogue describes (`vendors.<vendor>.rest`),
+    made from that and from what each of the vendor's permissions says it opens
+    (`extra.rest`): `api`, `read`, and `write` when a permission holds a write rule. Nothing
+    here is the vendor's own. A catalogue that cannot serve it is a `ToolsetError` with one line."""
+    profile = profile_for(cat, vendor)
+    said = cat.vendor(vendor).api
+    label = cat.vendor(vendor).label or vendor
     try:
         found = rules(profile, cat)
     except ToolsetError as exc:

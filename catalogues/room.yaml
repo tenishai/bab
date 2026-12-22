@@ -61,7 +61,7 @@ vendors:
       agent_in_user_agent: true
       page: {link: [after]}
       error_text: errorSummary
-  # Google Workspace is data alone too: bab's `gworkspace` toolset is this block and the two
+  # Google Workspace is data alone too: bab's `gworkspace` toolset is this block and the
   # gworkspace permissions below. No token is kept for it. `lease` says the vendor's own
   # minter makes a token for each lease, here for the agent's own Google address (`who` is
   # the field of a lease that names it), so `hosts` are Google's own, named whole: a
@@ -1685,7 +1685,7 @@ actions:
   - {name: wiz_cost_read, tier: read, vendor: wiz, group: Cost, label: "Cost",
      description: "Read cost analysis, cost by resource and by cluster, and cost optimization opportunities"}
 
-  # ---- gworkspace: Drive, Docs, Sheets and Slides, two levels. A lease is a token for the
+  # ---- gworkspace: Drive, Docs, Sheets and Slides: two levels, and a write shape. A lease is a token for the
   # agent's own Google address, so what it opens is what people share with that address.
   # `extra.scopes` are Google's scope names, short form; the minter takes no other.
   # `extra.rest` is what each level opens to bab's `gworkspace` toolset, in the shape the
@@ -1784,10 +1784,13 @@ actions:
                 A sheet's name alone reads the whole sheet."
               path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}"
               text: "Sheet1!A1:C10"
+  # Kept for the grants that name it and no longer offered: a change to a sheet's cells is
+  # asked for as `gworkspace_sheet_write` below, for the spreadsheets it names.
   - name: gworkspace_files_write
     tier: mutate
     vendor: gworkspace
     group: Files
+    hidden: true
     label: "Change shared files"
     description: "Edit the Docs, Sheets and Slides shared with the agent as an editor, and make files in a shared drive"
     extra:
@@ -1800,7 +1803,8 @@ actions:
         - *gworkspace_export
         - *gworkspace_sheet
         - *gworkspace_cells
-        - service: sheets
+        - &gworkspace_sheet_changes
+          service: sheets
           base: "https://sheets.googleapis.com/v4"
           write:
             - method: PUT
@@ -1911,6 +1915,81 @@ actions:
                 body: {name: "Notes", mimeType: "application/vnd.google-apps.document",
                        parents: ["1AbCdEfGhIjKlMnOpQrStUvWxYz012345"]}
 
+  # A WRITE SHAPE: a change that is never granted whole (`extra.shape`, bab/shapes.py). A
+  # request names the shape and a scope, the values of each `dimension` the change is for;
+  # a reviewer approves that scope, and bab's tools hold every call to it. `say` is the one
+  # line a reviewer reads, `not` what the change does not open. A dimension left out is the
+  # whole of it, said as its `absent` says: `required` and `max` are what a request is
+  # guided to, and one that is wider is flagged for its reviewer. A `listed` dimension's
+  # values are real ones, read as `list` says with the access the connection has for the
+  # agent; a `pattern` dimension is text held to its `pattern`. `bind.rest` says how a
+  # scope holds the write rules under `rest`: which dimension each `*` of a path must be
+  # one of, which a `{text}` must lie within, which rules can land past their `{text}`
+  # and so are opened only by a value that is a whole sheet, and which key of the body is
+  # the table written there, so the table is held to the range and not only its first cell.
+  - name: gworkspace_sheet_write
+    tier: mutate
+    vendor: gworkspace
+    group: Files
+    label: "Change cells in a Sheet"
+    description: "Write values into the cells of the Google Sheets a request names, and add rows to them"
+    extra:
+      scopes: ["spreadsheets"]
+      rest:
+        - *gworkspace_sheet_changes
+      shape:
+        say: "Change cells of {range} in {spreadsheet}"
+        not:
+          - "Any other spreadsheet, and any Doc, Slides file or other file."
+          - "Deleting, renaming, moving or sharing a spreadsheet, or changing who can open it."
+          - "Adding, deleting or renaming a sheet, and changing formatting, charts or protected ranges."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: spreadsheet
+            about: "The Google Sheets the agent may change, by id. Each must be shared with the agent's own Google
+              address as an editor."
+            required: true
+            max: 3
+            absent: "every spreadsheet the agent can edit"
+            values: listed
+            list:
+              through: gworkspace_files_read
+              service: drive
+              path: "files"
+              query:
+                q: "mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false"
+                fields: "files(id,name,capabilities/canEdit),nextPageToken"
+                orderBy: "modifiedTime desc"
+                pageSize: 100
+                corpora: allDrives
+              search:
+                q: "mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false and name contains '{search}'"
+              items: files
+              value: id
+              label: name
+              keep: {capabilities.canEdit: true}
+              one:
+                path: "files/*"
+                query: {fields: "id,name,mimeType,capabilities/canEdit"}
+                keep: {mimeType: "application/vnd.google-apps.spreadsheet", capabilities.canEdit: true}
+            example: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF"
+          - name: range
+            about: "The cells the agent may change, in A1 form with the sheet's name first: Sheet1!A1:D50, or a
+              sheet's name alone for the whole sheet. Each range holds in every spreadsheet named. Left out, the
+              whole spreadsheet. Rows are added only where a whole sheet is named."
+            required: false
+            max: 5
+            values: pattern
+            pattern: {form: a1}
+            under: spreadsheet
+            absent: "any sheet"
+            example: "Sheet1!A1:D50"
+        bind:
+          rest:
+            path: [spreadsheet]
+            text: range
+            unbounded: ["POST spreadsheets/*/values/{text}:append"]
+            table: values
   # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
   # every server, granted per connection: holding one on a server says nothing about the
   # next. The server sees the connection's one token; the gateway reads the grant and decides

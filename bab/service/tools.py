@@ -118,9 +118,14 @@ class Call:
     neither is ever made from an argument's value.
     A tool that changes something at a vendor says so by adding to `wrote`, once for each
     request it sent: `{integration, permission, method, glob, status}`, the status the
-    vendor answered with or None when it did not answer. Each is one `tool.wrote` event,
-    written whether the tool then returns or raises. Never a path as it was called, and
-    never a body."""
+    vendor answered with or None when it did not answer, and `grant` when the change was
+    made under a scoped grant: that grant's id. Each is one `tool.wrote` event, written
+    whether the tool then returns or raises. Never a path as it was called, and never a body.
+    `scopes(integration)` is the scoped grants the agent holds there that are in force
+    now, by permission, each `{grant, scope, expires_at}`: read from the ledger each time
+    it is asked, never from a lease, so a grant that was revoked or ran out is not there
+    on the next call whatever lease the call is made with. A row of `held` carries the
+    same under `scopes` when the agent holds any."""
 
     agent: str
     arguments: dict
@@ -130,6 +135,7 @@ class Call:
     integration: str | None = None
     operation: str | None = None
     wrote: list[dict] = field(default_factory=list)
+    scopes: Callable[[str], dict[str, list[dict]]] = field(default=lambda _integration: {})
 
 
 @dataclass(frozen=True)
@@ -305,24 +311,38 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         """The vendor's rows `agent` holds an active grant on, read from the ledger the way
         a lease reads them: each with its id, name, kind, the key that names it among its
         organization's accounts, the catalogue permissions held, those with what a level
-        among them covers (`expanded`), and the ones that wait for a person's yes each time."""
+        among them covers (`expanded`), the ones that wait for a person's yes each time, and
+        under `scopes` the scoped grants in force there, when there are any."""
         cutoff = rfc3339(now())
         names: dict[str, tuple[list[str], list[str]]] = {}
         with ledger.session() as s:
             for g in ledger.active_grants(s, agent):
                 if cat.action(g.permission) is None or (g.expires_at and g.expires_at <= cutoff):
                     continue
-                names.setdefault(g.integration, ([], []))[1 if g.gated else 0].append(g.permission)
+                # Once, however many grants name it: a write shape may be held several
+                # times on one integration, each grant for a scope of its own.
+                listed = names.setdefault(g.integration, ([], []))[1 if g.gated else 0]
+                if g.permission not in listed:
+                    listed.append(g.permission)
             rows = []
             for iid in sorted(names):
                 integ = s.get(Integration, iid)
                 if integ is None or integ.vendor != vendor:
                     continue
                 spec = integ.spec or {}
+                scoped = ledger.live_scopes(s, agent, iid, cutoff)
                 rows.append({"id": iid, "name": str(spec.get("name") or iid), "kind": integ.kind,
                              "key": child_key(spec), "permissions": names[iid][0],
-                             "expanded": list(cat.expanded(names[iid][0])), "waiting": names[iid][1]})
+                             "expanded": list(cat.expanded(names[iid][0])), "waiting": names[iid][1],
+                             **({"scopes": scoped} if scoped else {})})
         return rows
+
+    def scopes(agent: str, integration: str) -> dict[str, list[dict]]:
+        """The scoped grants `agent` holds on `integration` that are in force now, by
+        permission (`Ledger.live_scopes`). One read of the ledger each time it is asked:
+        nothing here or in a lease remembers the answer."""
+        with ledger.session() as s:
+            return ledger.live_scopes(s, agent, integration, rfc3339(now()))
 
     def lease(call: Call, integration: str, fresh: bool = False, permissions=None, task: str | None = None) -> dict:
         """The agent's lease on `integration`: everything it holds there, or with
@@ -375,8 +395,9 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     def on_wrote(toolset: Toolset, agent: str, call: Call) -> None:
         """One `tool.wrote` event for each request a tool sent that changes something: who,
         through which toolset, on which integration, under which permission, the method, the
-        rule's own path glob and the vendor's status. A ledger that cannot take the row is a
-        log line: the change is made by then, and the agent is still told how it went."""
+        rule's own path glob and the vendor's status, and the grant's id when the change
+        was made under a scoped grant. A ledger that cannot take the row is a log line: the
+        change is made by then, and the agent is still told how it went."""
         if not call.wrote:
             return
         try:
@@ -384,7 +405,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                 for sent in call.wrote:
                     ledger.event(s, now(), "tool.wrote", agent, agent=agent, toolset=toolset.name,
                                  integration=sent.get("integration"), permission=sent.get("permission"),
-                                 method=sent.get("method"), glob=sent.get("glob"), status=sent.get("status"))
+                                 method=sent.get("method"), glob=sent.get("glob"), status=sent.get("status"),
+                                 **({"grant": sent["grant"]} if sent.get("grant") is not None else {}))
                 s.commit()
         except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
             log.warning("%d change(s) %s made through %s were not put on record: %s", len(call.wrote), agent,
@@ -408,7 +430,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         call = Call(agent=agent, arguments=arguments, catalogue=cat,
                     lease=lambda integration, fresh=False, permissions=None, task=None: lease(
                         call, integration, fresh, permissions, task),
-                    held=lambda vendor: held(agent, vendor))
+                    held=lambda vendor: held(agent, vendor),
+                    scopes=lambda integration: scopes(agent, integration))
         try:
             if not meant_for(toolset, agent):
                 label = cat.vendor(toolset.vendor).label or toolset.vendor

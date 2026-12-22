@@ -39,3 +39,35 @@ def test_sweep_deletes_only_what_has_expired():
     store = FakeStore({live, dead, standing})
     assert grants.sweep(store, NOW) == [dead]
     assert store.tuples == {live, standing}
+
+
+def test_the_scoped_grants_of_a_shape_share_one_tuple_that_stands_while_any_is_in_force():
+    """One tuple for a subject, a relation and an object: several grants of a write shape
+    settle on it, with the latest end among them, or none when one has none."""
+    store = FakeStore({Tuple("agent:other", "sheet_write", "integration:docs"),
+                       Tuple("agent:ledger", "files_read", "integration:docs")})
+    kept = set(store.tuples)
+    key = ("agent:ledger", "sheet_write", "integration:docs")
+
+    def mine():
+        return sorted((t for t in store.tuples if t.key == key), key=str)
+
+    early, late = "2026-11-03T12:00:00Z", "2026-11-26T12:00:00Z"
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", [early]) == Tuple(*key, early)
+    # A second grant that ends later moves the end; one that ends sooner leaves it.
+    assert grants.settle_shape_tuple(store, "agent:ledger", "sheet_write", "integration:docs", [early, late]) == Tuple(*key, late)
+    assert mine() == [Tuple(*key, late)]
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", [late, early]) == Tuple(*key, late)
+    # One with no end: the tuple has none. It ended, the tuple runs to the latest that is left.
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", [early, None, late]) == Tuple(*key)
+    assert mine() == [Tuple(*key)]
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", [early]) == Tuple(*key, early)
+    assert mine() == [Tuple(*key, early)]
+    # Whatever else stands under the key goes, so the store holds one however it got more.
+    store.write([Tuple(*key, late), Tuple(*key)])
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", [early], have=store.read_all()) == Tuple(*key, early)
+    assert mine() == [Tuple(*key, early)]
+    # None in force: no tuple, and nothing else in the store was touched.
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", []) is None
+    assert mine() == [] and store.tuples == kept
+    assert grants.settle_shape_tuple(store, "ledger", "sheet_write", "integration:docs", []) is None
