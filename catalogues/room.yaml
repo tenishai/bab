@@ -336,6 +336,62 @@ actions:
               - {dimension: record_type, key: "route53:ChangeResourceRecordSetsRecordTypes", set: all}
               - {dimension: change_action, key: "route53:ChangeResourceRecordSetsActions", set: all,
                  absent: [CREATE, UPSERT]}
+  # A CUSTOM CHANGE: a change no shape above describes. The request itself names the IAM
+  # actions, the ARNs and any conditions (`bind.aws.custom`), bab checks each one (a real
+  # action name, never a whole service, never one that is refused above; an ARN of this
+  # account, or one that names no account), and the reviewer reads them as they will be
+  # sent, with a flag that says the change is custom. It is enforced the way a described
+  # change is: a session of its own whose policy is what was approved. Offered last.
+  - name: aws_custom_change
+    tier: mutate
+    vendor: aws
+    group: Custom
+    label: "Custom change"
+    description: "A change that no described change covers: the request names the exact AWS actions, the resources
+      and any conditions, and a reviewer reads them as they will be sent. Prefer a described change whenever one
+      fits, and ask for this only for a change the list does not have."
+    extra:
+      shape:
+        say: "Custom change: {action} on {resource} {condition}"
+        not:
+          - "Any action and any resource the request does not name."
+          - "Identity, credentials, the AWS organization and billing: IAM, STS, Organizations, the account's own
+            settings and the billing services are never changed through the room."
+          - "Reading data, and any action whose answer is a credential."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: action
+            about: "The AWS actions the change is, each as service:Action in IAM's own spelling. Name each one: a
+              whole service, as s3:*, is not taken."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "no action"
+            example: "route53:ChangeResourceRecordSets"
+          - name: resource
+            about: "The ARNs of the resources the change is for, in this account. Name each one the action can be
+              held to. Left out, or given as *, the change is for every resource the action reaches, and is flagged."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "every resource the action reaches in this account"
+            example: "arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"
+          - name: condition
+            about: "Conditions that narrow the change further, each an object with operator (an AWS condition
+              operator, as StringEquals), key (an AWS condition key) and values (a list of text)."
+            required: false
+            max: 5
+            values: pattern
+            pattern: {regex: '^\{.*\}$'}
+            wildcard: flagged
+            absent: "with no condition"
+            example: '{"operator":"StringEquals","key":"aws:ResourceTag/team","values":["platform"]}'
+        bind:
+          aws: {custom: true}
 
   # ---- gcp: levels, as for aws. A level has no `roles` and no `rest` of its own: it opens
   # what the reads it covers open. `gcp_vertex_ai_user` is covered by none of them. ----

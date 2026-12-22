@@ -707,3 +707,199 @@ def test_an_account_whose_role_does_not_carry_the_change_policy_is_flagged_and_s
                                             "reason": WHY}, headers=OWNER).json()
     assert (lab["ok"], lab["flags"]) == (True, [])
     assert aws_changes.NO_BOUNDARY.format(name="bab-changes") == flag["sentence"]
+
+
+# ---- a custom change: what the request itself names ---------------------------------------
+
+CUSTOM = "aws_custom_change"
+SERVICE = f"arn:aws:ecs:us-east-1:{PROD}:service/main/web"
+TEAM = {"operator": "StringEquals", "key": "aws:ResourceTag/team", "values": ["platform"]}
+TEAM_TEXT = '{"operator":"StringEquals","key":"aws:ResourceTag/team","values":["platform"]}'
+IS_CUSTOM = {"dimension": None, "sentence": "custom change: not one of the room's described changes"}
+EVERY = {"dimension": "resource", "sentence": "no resource named: every resource the action reaches in this account",
+         "value": "*"}
+NO_REASON = {"dimension": None, "sentence": "no reason given for the wider scope"}
+CUSTOM_POLICY = ('{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecs:UpdateService"],'
+                 '"Resource":["arn:aws:ecs:us-east-1:111111111111:service/main/web"],'
+                 '"Condition":{"StringEquals":{"aws:ResourceTag/team":["platform"]}}}]}')
+
+
+def custom(actions=("ecs:UpdateService",), resources=(SERVICE,), conditions=(), **more) -> dict:
+    return {"actions": list(actions), **({"resources": list(resources)} if resources is not None else {}),
+            **({"conditions": list(conditions)} if conditions else {}), **more}
+
+
+def sentences(found, key="problems") -> list[str]:
+    return [p["sentence"] for p in found[key]]
+
+
+def test_a_custom_change_is_a_shape_whose_scope_is_the_actions_the_resources_and_the_conditions():
+    change = ROOM.action(CUSTOM)
+    assert (change.tier, change.vendor, change.shape.family, change.extra.get("iam")) == ("mutate", "aws", "aws", None)
+    assert change.shape.bind == {"custom": True, "actions": [], "resource": None, "conditions": []}
+    assert [(d.name, d.required, d.values, d.wildcard) for d in change.shape.dimensions] == [
+        ("action", True, "pattern", "flagged"), ("resource", True, "pattern", "flagged"),
+        ("condition", False, "pattern", "flagged")]
+    assert [a.name for a in ROOM.shapes_for("aws")] == [DNS, CUSTOM]
+    # It says nothing else in its bind, and takes those three dimensions and no others.
+    raw = shaped(bind={"custom": True})
+    with pytest.raises(CatalogueError, match="bind.aws.custom is true, and says nothing else"):
+        Catalogue.from_dict(raw)
+    del raw["actions"][1]["extra"]["shape"]["bind"]["aws"]["actions"]
+    raw["actions"][1]["extra"]["shape"]["bind"]["aws"] = {"custom": True}
+    with pytest.raises(CatalogueError, match="a custom change takes the dimensions action, resource, condition"):
+        Catalogue.from_dict(raw)
+    # The line is made from what the scope names, with the account it is for.
+    doc = {"where": {"action": ["ecs:UpdateService", "ecs:TagResource", "ecs:UntagResource", "ecs:PutClusterCapacityProviders"],
+                     "resource": [SERVICE, SERVICE + "2"], "condition": [TEAM_TEXT]}, "account": {"name": "aws-prod"}}
+    said = aws_scopes.FAMILY.said(change.shape, doc)
+    assert said == ("Custom change in aws-prod: ecs:UpdateService, ecs:TagResource, ecs:UntagResource and 1 more on 2 "
+                    "resources, under 1 condition")
+    assert aws_scopes.FAMILY.said(change.shape, {"where": {"action": ["ecs:UpdateService"]}}) == (
+        "Custom change in the account: ecs:UpdateService on every resource it reaches")
+    assert aws_scopes.FAMILY.said(ROOM.action(DNS).shape, scope()) is None
+    # No data about AWS's actions rides in this build: the seam for it is empty.
+    assert aws_scopes.REFERENCE is None
+
+
+def test_a_custom_request_is_checked_whole_shown_as_it_will_be_sent_and_flagged_as_custom(r):
+    listed = r.c.get("/integrations/aws-prod/shapes", headers=OWNER).json()["shapes"]
+    assert [(x["shape"], x.get("custom"), x["offered"]) for x in listed] == [(DNS, None, True), (CUSTOM, True, True)]
+    assert listed[-1]["description"].endswith("Prefer a described change whenever one fits, and ask for this only for a "
+                                              "change the list does not have.")
+    out = check(r, custom(conditions=[TEAM]), CUSTOM)
+    assert (out["ok"], out["problems"], out["flags"]) == (True, [], [IS_CUSTOM])
+    assert out["said"] == "Custom change in aws-prod: ecs:UpdateService on 1 resource, under 1 condition"
+    assert out["opens"] == [{"service": "aws", "actions": ["ecs:UpdateService"], "resources": [SERVICE],
+                             "conditions": {"StringEquals": {"aws:ResourceTag/team": ["platform"]}}}]
+    assert out["scope"]["where"] == {"action": ["ecs:UpdateService"], "resource": [SERVICE], "condition": [TEAM_TEXT]}
+    assert policy_text(aws_scopes.FAMILY.policy(ROOM.action(CUSTOM).shape, [out["scope"]])) == CUSTOM_POLICY
+    # The singular names and a condition as its one line are the same request.
+    same = check(r, {"action": "ecs:UpdateService", "resource": [SERVICE], "condition": [TEAM_TEXT]}, CUSTOM)
+    assert same["scope"]["where"] == out["scope"]["where"] and same["opens"] == out["opens"]
+    # Two conditions on one key are one, and one on another operator is beside it.
+    merged = check(r, custom(conditions=[TEAM, {**TEAM, "values": ["data"]},
+                                         {"operator": "StringLike", "key": "ecs:cluster", "values": "arn:aws:ecs:*:*:cluster/main*"}]),
+                   CUSTOM)
+    assert merged["opens"][0]["conditions"] == {"StringEquals": {"aws:ResourceTag/team": ["platform", "data"]},
+                                                "StringLike": {"ecs:cluster": ["arn:aws:ecs:*:*:cluster/main*"]}}
+    assert merged["flags"] == [IS_CUSTOM]  # a pattern in a condition narrows: it is no wider request
+
+
+@pytest.mark.parametrize("where,dimension,says", [
+    (custom(actions=["UpdateService"]), "action",
+     "UpdateService is not an AWS action: one is written service:Action, as in route53:ChangeResourceRecordSets"),
+    (custom(actions=["*"]), "action", "* is not an AWS action"),
+    (custom(actions=["s3:*"]), "action",
+     "s3:* is every action of s3, which is not a change a reviewer can read: name each action the agent needs"),
+    (custom(actions=[]), "action", "a custom change names the AWS actions it is for, each as service:Action"),
+    (custom(actions=["iam:AttachRolePolicy"]), "action",
+     "iam:AttachRolePolicy cannot be asked for: iam decides who may sign in and as what, and is never changed through the room"),
+    (custom(actions=["iam:Pass*"]), "action", "iam:Pass* cannot be asked for: iam decides who may sign in"),
+    (custom(actions=["sts:AssumeRole"]), "action", "sts decides who may sign in and as what"),
+    (custom(actions=["organizations:LeaveOrganization"]), "action", "organizations is the AWS organization"),
+    (custom(actions=["account:DeleteAlternateContact"]), "action", "account is the AWS organization and the account's own standing"),
+    (custom(actions=["budgets:ModifyBudget"]), "action", "budgets is billing, and is never changed through the room"),
+    (custom(actions=["ce:UpdateCostCategoryDefinition"]), "action", "ce is billing"),
+    (custom(actions=["aws-portal:ModifyAccount"]), "action", "aws-portal is billing"),
+    (custom(actions=["s3:GetObject"]), "action", "s3:GetObject cannot be asked for: it reads data"),
+    (custom(actions=["s3:Get*"]), "action", "s3:Get* cannot be asked for: it reads data"),
+    (custom(actions=["ecr:GetAuthorizationToken"]), "action", "it hands back a credential"),
+    (custom(resources=["web"]), "resource", "web is not an ARN: one is written arn:partition:service:region:account:resource"),
+    (custom(resources=["arn:aws:ecs:us-east-1:222222222222:service/main/web"]), "resource",
+     "is in account 222222222222, and this connection is account 111111111111: a change is for this account"),
+    (custom(resources=["arn:aws:ecs:us-east-1:*:service/main/web"]), "resource",
+     "does not name one account: write this account's id, 111111111111, where the ARN takes one"),
+    (custom(resources=["arn:aws-cn:ecs:cn-north-1:111111111111:service/main/web"]), "resource",
+     "is in the aws-cn partition, and this account is in aws"),
+    (custom(resources=["arn:AWS:Ecs:us-east-1:111111111111:service/main/web"]), "resource", "is not an ARN AWS would read"),
+    (custom(conditions=[{"operator": "Sometimes", "key": "aws:ResourceTag/team", "values": ["x"]}]), "condition",
+     "Sometimes is not a condition operator this takes: one of StringEquals"),
+    (custom(conditions=[{"operator": "StringEquals", "key": "team", "values": ["x"]}]), "condition",
+     "team is not a condition key"),
+    (custom(conditions=[{"operator": "StringEquals", "key": "aws:ResourceTag/team", "values": []}]), "condition",
+     "the condition on aws:ResourceTag/team names no value it can be read with"),
+    (custom(conditions=['{"operator":"StringEquals"}']), "condition", "is not a condition: a condition is written"),
+    (custom(conditions=["{not json}"]), "condition", "cannot be read: a condition is written"),
+])
+def test_what_a_custom_change_may_not_name_is_a_problem_in_a_sentence_and_is_not_filed(r, where, dimension, says):
+    out = check(r, where, CUSTOM)
+    assert out["ok"] is False and out["opens"] == []
+    hit = next((p for p in out["problems"] if p["dimension"] == dimension and says in p["sentence"]), None)
+    assert hit is not None, out["problems"]
+    filed = ask(r, where, CUSTOM)
+    assert filed.status_code == 422 and filed.json()["detail"] == out["problems"][0]["sentence"]
+    assert r.c.get("/requests", headers=ADMIN).json()["requests"] == []
+
+
+def test_a_wide_custom_request_is_flagged_for_its_reviewer_and_may_still_be_filed(r):
+    # No resource, or every one: allowed, said in its own words, and it asks why.
+    for where in (custom(resources=None), custom(resources=["*"]), custom(resources=["*", SERVICE])):
+        out = check(r, where, CUSTOM)
+        assert (out["ok"], out["flags"]) == (True, [EVERY, IS_CUSTOM, NO_REASON]), where
+        assert out["opens"][0]["resources"] == ["*"] and "resource" not in out["scope"]["where"]
+        assert out["said"] == "Custom change in aws-prod: ecs:UpdateService on every resource it reaches"
+        assert "name the ARN of each resource the change is for, where the action can be held to one" in sentences(
+            out, "suggestions")
+    reasoned = check(r, custom(resources=["*"]), CUSTOM, widened_because="The service is created by the change itself.")
+    assert reasoned["flags"] == [EVERY, IS_CUSTOM]
+    # A pattern of actions or of resources stands for more than one: flagged as any wildcard is.
+    wild = check(r, custom(actions=["ecs:Update*"], resources=[f"arn:aws:ecs:*:{PROD}:service/main/*"]), CUSTOM,
+                 widened_because="Every service of one cluster.")
+    assert wild["ok"] is True and sentences(wild, "flags") == [
+        "action ecs:Update* stands for more than one action",
+        f"resource arn:aws:ecs:*:{PROD}:service/main/* stands for more than one resource", IS_CUSTOM["sentence"]]
+    # ARNs that name no account are this account's: a hosted zone, a bucket and its objects, an API.
+    free = check(r, custom(actions=["s3:PutBucketTagging", "apigateway:PATCH"],
+                           resources=["arn:aws:s3:::acme-logs", "arn:aws:s3:::acme-logs/*", "arn:aws:apigateway:us-east-1::/restapis/a1b2c3"]),
+                 CUSTOM, widened_because="The bucket's objects.")
+    assert free["ok"] is True and len(free["opens"][0]["resources"]) == 3
+    # Where a described change is the same action, the check says to ask for that one.
+    dns = check(r, custom(actions=["route53:ChangeResourceRecordSets"], resources=[f"arn:aws:route53:::hostedzone/{ZA}"]), CUSTOM)
+    assert dns["ok"] is True and dns["flags"] == [IS_CUSTOM] and sentences(dns, "suggestions")[-1] == (
+        "Change DNS records in a hosted zone (aws_route53_records_change) is a described change for "
+        "route53:ChangeResourceRecordSets: ask for that when it fits, and for a custom change only when it does not")
+    # Filed, the request carries its flags to the review listing, with what it opens as it will be sent.
+    filed = ask(r, custom(resources=["*"]), CUSTOM, widened_because="The service is created by the change itself.")
+    assert filed.status_code == 201, filed.text
+    row = r.c.get("/requests", headers=ADMIN).json()["requests"][-1]
+    assert (row["kind"], row["shape"], row["flags"]) == ("scoped", CUSTOM, [EVERY, IS_CUSTOM])
+    assert row["said"] == "Custom change in aws-prod: ecs:UpdateService on every resource it reaches"
+    assert row["opens"] == [{"service": "aws", "actions": ["ecs:UpdateService"], "resources": ["*"], "conditions": {}}]
+
+
+def test_a_custom_change_is_made_on_its_own_session_and_a_reviewer_may_narrow_it(r):
+    other = f"arn:aws:ecs:us-east-1:{PROD}:service/main/batch"
+    filed = ask(r, custom(resources=[SERVICE, other], conditions=[TEAM]), CUSTOM)
+    assert filed.status_code == 201, filed.text
+    # The reviewer takes one resource away, and gives it a week.
+    out = r.c.post("/requests/decide", headers=ADMIN, json={
+        "ids": [filed.json()["id"]], "verdict": "approve", "days": 7,
+        "scope": {"action": ["ecs:UpdateService"], "resource": [SERVICE], "condition": [TEAM_TEXT]}})
+    assert out.status_code == 200 and out.json()["results"][0]["status"] == "approved", out.text
+    grant = r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]
+    assert (grant["said"], grant["days"], grant["flags"]) == (
+        "Custom change in aws-prod: ecs:UpdateService on 1 resource, under 1 condition", 7, [IS_CUSTOM])
+    r.aws.answers["ecs:UpdateService"] = {"service": {"serviceName": "web", "desiredCount": 2}}
+    failed, said = r.call("call", {"service": "ecs", "action": "UpdateService",
+                                   "params": {"cluster": "main", "service": "web", "desiredCount": 2}})
+    assert failed is False, said
+    (made,) = changes(r)
+    assert policy_text(made["policy"]) == CUSTOM_POLICY and made["managed"] is None
+    assert wrote(r) == [{"agent": "ledger", "toolset": "aws", "integration": "aws-prod", "permission": CUSTOM,
+                         "method": "ecs:UpdateService", "glob": None, "status": 200, "grant": grant["id"]}]
+    # Another action is not this change; what it names AWS holds, and a refusal says what is approved.
+    assert r.call("call", {"service": "ecs", "action": "DeleteService", "params": {"service": "web"}})[1] == (
+        "ecs:DeleteService is not a change that was approved on aws-prod: this agent may make a custom change in aws-prod: "
+        "ecs:UpdateService on 1 resource, under 1 condition only; its owner can ask for more")
+    # A described change and a custom one for the same action are two sessions: the call goes to the one its zone fits.
+    approved(r, asked())
+    approved(r, custom(actions=["route53:ChangeResourceRecordSets"], resources=[f"arn:aws:route53:::hostedzone/{ZB}"]), CUSTOM)
+    assert change(r, ZB, "db.internal.example.net", "CNAME")[0] is False
+    assert [s["Resource"] for s in changes(r)[-1]["policy"]["Statement"]] == [[SERVICE], [f"arn:aws:route53:::hostedzone/{ZB}"]]
+    assert change(r, ZA)[0] is False and policy_text(changes(r)[-1]["policy"]) == ONE_SCOPE
+    assert [w["permission"] for w in wrote(r)] == [CUSTOM, CUSTOM, DNS]
+    # A scope kept by an older release that names what is refused now opens nothing: no statement is written for it.
+    stale = {"where": {"action": ["iam:CreateUser"], "resource": ["*"]}}
+    assert aws_scopes.FAMILY.statement(ROOM.action(CUSTOM).shape, stale) is None
+    assert aws_scopes.FAMILY.opens({}, ROOM.action(CUSTOM).shape, stale) == []

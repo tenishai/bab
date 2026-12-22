@@ -599,9 +599,16 @@ def approved_changes(call: Call, live: dict[str, list[dict]]) -> dict[str, list[
     return {"approved_changes": lines} if lines else {}
 
 
+def _open(shape: Any, rows: list[dict]) -> str:
+    """What one shape's scopes open, as the end of a sentence: "change DNS records in ...",
+    "make a custom change in ...". A custom change's line is a name, not a verb."""
+    said = shapes.may(shape.shape, [row["scope"] for row in rows])
+    return f"make a {said}" if shape.shape.bind.get("custom") else said
+
+
 def _may(held: list[tuple[Any, list[dict]]]) -> str:
     """What changes open, as the end of a sentence."""
-    return ", or ".join(shapes.may(a.shape, [row["scope"] for row in rows]) for a, rows in held)
+    return ", or ".join(_open(a, rows) for a, rows in held)
 
 
 def change(call: Call, row: dict, service: str, action: str, params: dict[str, Any], region: str) -> dict | None:
@@ -638,7 +645,7 @@ def change(call: Call, row: dict, service: str, action: str, params: dict[str, A
     refusal: Failed | None = None
     for a, rows, fits in fitting:
         ids = sorted(r["grant"] for r in rows)
-        approved = shapes.may(a.shape, [r["scope"] for r in rows])
+        approved = _open(a, rows)
         try:
             return jsonable(_change(call, account, a, ids, fits[0]["grant"], approved, service, action, params, region))
         except Failed as exc:
