@@ -11,9 +11,11 @@ import copy
 import datetime
 
 import pytest
+from botocore.exceptions import ClientError
 
 from bab import aws_scopes, catalogue
 from bab.catalogue import Action, Catalogue, CatalogueError
+from bab.service import aws_changes, tools
 from bab.service.minters import (
     CREDENTIAL_READS,
     DATA_PLANE_DENY,
@@ -25,6 +27,7 @@ from bab.service.minters import (
     policy_text,
     session_policy,
 )
+from tests.test_tools import ADMIN, LEDGER, OWNER, PROD, T0, Room, room
 
 UTC = datetime.UTC
 FLAT = {"role_arn": "arn:aws:iam::111111111111:role/RoomAccess"}
@@ -192,3 +195,515 @@ def test_an_aws_shape_is_read_with_what_binds_it_and_no_read_session_carries_its
     assert session_policy([change]) is None
     assert copy.deepcopy(change.extra).get("iam") is None and POLICY_MAX == aws_scopes.POLICY_MAX == 2048
     assert catalogue.load("catalogues/room.yaml").action("aws_ecs_update_service").shape is None
+
+
+# ---- a scope as a session policy --------------------------------------------------------
+
+ROOM = catalogue.load("catalogues/room.yaml")
+DNS = "aws_route53_records_change"
+ZA, ZB = "Z0AAAAAAAAAAAAAAAAAA", "Z0BBBBBBBBBBBBBBBBBB"
+NAMES, TYPES, DOES = ("route53:ChangeResourceRecordSetsNormalizedRecordNames", "route53:ChangeResourceRecordSetsRecordTypes",
+                      "route53:ChangeResourceRecordSetsActions")
+ONE_SCOPE = ('{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["route53:ChangeResourceRecordSets"],'
+             '"Resource":["arn:aws:route53:::hostedzone/Z0AAAAAAAAAAAAAAAAAA"],"Condition":{"ForAllValues:StringEquals":{'
+             '"route53:ChangeResourceRecordSetsNormalizedRecordNames":["app.example.com"],'
+             '"route53:ChangeResourceRecordSetsRecordTypes":["A","CNAME"],'
+             '"route53:ChangeResourceRecordSetsActions":["CREATE","UPSERT"]}}}]}')
+
+
+def scope(zone=ZA, names=("app.example.com",), types=("A", "CNAME"), does=None) -> dict:
+    """A scope as the ledger keeps it."""
+    where = {"hosted_zone": [zone] if zone else [], "record_name": list(names), "record_type": list(types),
+             "change_action": list(does or [])}
+    return {"v": 1, "where": {k: v for k, v in where.items() if v}, "labels": {}, "flags": []}
+
+
+def rows(*docs) -> dict:
+    return {DNS: [{"grant": n, "scope": doc, "expires_at": None} for n, doc in enumerate(docs, 1)]}
+
+
+def test_one_route_53_scope_is_one_statement_byte_for_byte():
+    """The zone is the resource, the names, types and actions are AWS's own condition
+    keys, and nothing else is in the session: no read, no deny, no space."""
+    shape = ROOM.action(DNS)
+    policy = aws_scopes.FAMILY.policy(shape.shape, [scope()], "111111111111", "aws")
+    assert isinstance(policy, aws_scopes.Policy) and policy_text(policy) == ONE_SCOPE and len(ONE_SCOPE) == 410
+    # Left out, a record may be created or replaced and never deleted; asked for, DELETE is said.
+    assert policy["Statement"][0]["Condition"]["ForAllValues:StringEquals"][DOES] == ["CREATE", "UPSERT"]
+    asked = aws_scopes.FAMILY.statement(shape.shape, scope(does=["DELETE"]))
+    assert asked["Condition"]["ForAllValues:StringEquals"][DOES] == ["DELETE"]
+    # A name is compared as AWS normalizes it: lower case, no trailing dot, other characters as octal codes.
+    assert [aws_scopes.dns(n) for n in ("App.Example.COM.", "_dmarc.example.com", "a b.example.com", "*.dev.example.com")] == [
+        "app.example.com", "_dmarc.example.com", "a\\040b.example.com", "*.dev.example.com"]
+    odd = aws_scopes.FAMILY.statement(shape.shape, scope(names=["App.Example.com."]))
+    assert odd["Condition"]["ForAllValues:StringEquals"][NAMES] == ["app.example.com"]
+    # A name with a * is held with StringLike, and the other keys as they were.
+    wide = aws_scopes.FAMILY.statement(shape.shape, scope(names=["*.dev.example.com", "app.example.com"], types=["TXT"]))
+    assert wide["Condition"] == {"ForAllValues:StringLike": {NAMES: ["*.dev.example.com", "app.example.com"]},
+                                 "ForAllValues:StringEquals": {TYPES: ["TXT"], DOES: ["CREATE", "UPSERT"]}}
+    # A dimension the scope leaves out holds nothing: every zone, any name, every type.
+    assert aws_scopes.FAMILY.statement(shape.shape, scope(zone=None, names=(), types=())) == {
+        "Effect": "Allow", "Action": ["route53:ChangeResourceRecordSets"], "Resource": ["arn:aws:route53:::hostedzone/*"],
+        "Condition": {"ForAllValues:StringEquals": {DOES: ["CREATE", "UPSERT"]}}}
+    # Another partition's ARN is its own; a scope that cannot be read opens nothing.
+    assert aws_scopes.FAMILY.statement(shape.shape, scope(), "111111111111", "aws-us-gov")["Resource"] == [
+        f"arn:aws-us-gov:route53:::hostedzone/{ZA}"]
+    assert aws_scopes.FAMILY.statement(shape.shape, {"where": "everything"}) is None
+    assert aws_scopes.FAMILY.policy(shape.shape, [], "111111111111") is None
+
+
+@pytest.mark.parametrize("spec,made_by", [(FLAT, "web-identity"), (SPOKE, "assume-role")])
+def test_a_session_for_a_change_is_its_scopes_and_nothing_else_for_fifteen_minutes_on_either_path(spec, made_by, caplog):
+    import logging
+
+    shape = ROOM.action(DNS)
+    calls = []
+    with caplog.at_level(logging.INFO, logger="bab.service.minters"):
+        made = sts(calls).mint("sherlock", "aws-prod", spec, [shape], 3600, scopes=rows(scope(), scope(ZB, types=["TXT"])))
+    kind, _role, name, seconds, policy, managed = calls[-1]
+    assert (kind, name, seconds, managed) == (made_by, "bab-sherlock", 900, None)
+    assert [s["Resource"] for s in policy["Statement"]] == [[f"arn:aws:route53:::hostedzone/{ZA}"], [f"arn:aws:route53:::hostedzone/{ZB}"]]
+    assert {s["Effect"] for s in policy["Statement"]} == {"Allow"} and all(set(s) == {"Effect", "Action", "Resource", "Condition"}
+                                                                           for s in policy["Statement"])
+    assert made.note == "session for one approved change: its policy is the scopes in force, and nothing else"
+    size = len(policy_text(policy))
+    assert caplog.records[-1].getMessage() == (
+        f"aws session policy for sherlock on aws-prod: {size} characters inline (STS takes 2048), 0 managed")
+    # The hop into a hub carries no policy, as before; the session that is the agent's always does.
+    assert [c[4] is None for c in calls] == ([False] if spec is FLAT else [True, False])
+    # A read is no part of it, whatever is handed over beside the shape, and a shape with no scope in force is no session.
+    calls.clear()
+    with pytest.raises(MintError, match="a session for a change on aws-prod is made for one change AWS holds to its scope"):
+        sts(calls).mint("sherlock", "aws-prod", spec, [shape, ROOM.action("aws_route53_read")], 3600, scopes=rows(scope()))
+    with pytest.raises(MintError, match="holds Change DNS records in a hosted zone on aws-prod with no approved scope in force"):
+        sts(calls).mint("sherlock", "aws-prod", spec, [shape], 3600, scopes={DNS: []})
+    assert calls == []
+
+
+@pytest.mark.parametrize("spec", [FLAT, SPOKE])
+def test_scopes_that_make_a_policy_longer_than_sts_takes_are_refused_before_sts_on_either_path(spec):
+    shape = ROOM.action(DNS)
+    many = [scope(f"Z0{n:018d}", names=[f"service-{n}-{k}.internal.example.com" for k in range(4)]) for n in range(5)]
+    assert len(policy_text(aws_scopes.FAMILY.policy(shape.shape, many[:4]))) <= POLICY_MAX
+    size = len(policy_text(aws_scopes.FAMILY.policy(shape.shape, many)))
+    calls = []
+    with pytest.raises(MintError) as refused:
+        sts(calls).mint("sherlock", "aws-prod", spec, [shape], 3600, scopes=rows(*many))
+    assert size > POLICY_MAX and calls == [] and str(refused.value) == (
+        f"sherlock holds too many approved changes of one kind on aws-prod for one session: the 5 in force make a "
+        f"session policy of {size:,} characters and AWS takes 2,048. Revoking one, or asking for one with fewer values "
+        "in its place, makes it fit")
+    assert sts(calls).mint("sherlock", "aws-prod", spec, [shape], 3600, scopes=rows(*many[:4])).handle == {}
+
+
+def test_the_read_session_is_the_size_it_was():
+    """A change is never part of the session reads run on, so that session's policy is
+    what it was before there were changes: the same text, the same 1,768 characters
+    under Full read access."""
+    held = [a for a in map(ROOM.action, ROOM.expanded(["aws_all_read"]))]
+    before = policy_text(session_policy(held))
+    assert len(before) == 1768
+    assert policy_text(session_policy([*held, ROOM.action(DNS)])) == before
+    assert not isinstance(session_policy(held), aws_scopes.Policy) and '", "' in before
+
+
+# ---- the room: a change asked for, approved, made and put on record ----------------------
+
+READ = "aws_all_read"
+ROLE = f"arn:aws:iam::{PROD}:role/RoomAccess"
+WHY = "Ledger keeps the records of the services it deploys."
+SAID = "Change DNS records in example.com: A and CNAME records named app.example.com (CREATE and UPSERT)"
+MAY = "change DNS records in example.com: A and CNAME records named app.example.com (CREATE and UPSERT)"
+# The managed policies each role has attached, by the role's name: what the stand-in for IAM answers.
+ATTACHED: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def iam(monkeypatch):
+    """IAM as the minter's one read of it: the policies attached to a role. Every role
+    carries the policy for changes unless a test says otherwise."""
+    ATTACHED.clear()
+    ATTACHED["RoomAccess"] = ["ReadOnlyAccess", "bab-changes"]
+
+    def attached(credential, role_name):
+        found = ATTACHED[role_name]
+        if isinstance(found, Exception):
+            raise found
+        return list(found)
+
+    monkeypatch.setattr(AwsMinter, "_list_attached", staticmethod(attached))
+
+
+def zones(r: Room) -> Room:
+    r.aws.answers["route53:ListHostedZones"] = {"IsTruncated": False, "HostedZones": [
+        {"Id": f"/hostedzone/{ZA}", "Name": "example.com.", "Config": {"PrivateZone": False}},
+        {"Id": f"/hostedzone/{ZB}", "Name": "internal.example.net.", "Config": {"PrivateZone": True}}]}
+    r.aws.answers["route53:ChangeResourceRecordSets"] = {"ChangeInfo": {"Id": "/change/C1", "Status": "PENDING"}}
+    return r
+
+
+@pytest.fixture
+def r(monkeypatch):
+    """One AWS account connected for reading, `ledger` holding Full read access there."""
+    made = room(monkeypatch)
+    made.connect("aws-prod", PROD, [READ])
+    made.grant("ledger", "aws-prod", [READ])
+    return zones(made)
+
+
+def check(r: Room, where, shape=DNS, **more):
+    out = r.c.post("/requests/check", json={"agent": "ledger", "integration": "aws-prod", "shape": shape, "scope": where,
+                                            "reason": WHY, **more}, headers=OWNER)
+    assert out.status_code == 200, out.text
+    return out.json()
+
+
+def ask(r: Room, where, shape=DNS, **more):
+    return r.c.post("/requests", json={"agent": "ledger", "integration": "aws-prod", "permissions": [shape],
+                                       "scope": where, "reason": WHY, **more}, headers=OWNER)
+
+
+def approved(r: Room, where, shape=DNS, **more) -> dict:
+    """File a scoped request and approve it as it is: the grant as it is listed."""
+    filed = ask(r, where, shape, **more)
+    assert filed.status_code == 201, filed.text
+    out = r.c.post("/requests/decide", json={"ids": [filed.json()["id"]], "verdict": "approve"}, headers=ADMIN)
+    assert out.status_code == 200 and out.json()["results"][0]["status"] == "approved", out.text
+    return r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]
+
+
+def asked(zone=ZA, names=("app.example.com",), types=("A", "CNAME"), **more) -> dict:
+    return {"hosted_zone": [zone], "record_name": list(names), "record_type": list(types), **more}
+
+
+def change(r: Room, zone=ZA, name="app.example.com", kind="A", does="UPSERT", **kwargs):
+    """One change of one record: whether it was an error, and what was said."""
+    batch = {"Changes": [{"Action": does, "ResourceRecordSet": {"Name": name, "Type": kind, "TTL": 60,
+                                                                 "ResourceRecords": [{"Value": "192.0.2.10"}]}}]}
+    return r.call("call", {"service": "route53", "action": "ChangeResourceRecordSets",
+                           "params": {"HostedZoneId": zone, "ChangeBatch": batch}}, **kwargs)
+
+
+def sessions(r: Room, name="bab-ledger") -> list[dict]:
+    """The sessions STS was asked for under one name."""
+    return [a for a in r.sts.assumed if a["name"] == name]
+
+
+def changes(r: Room) -> list[dict]:
+    """The sessions made for a change: the ones whose policy is an `aws_scopes.Policy`."""
+    return [a for a in r.sts.assumed if isinstance(a["policy"], aws_scopes.Policy)]
+
+
+def wrote(r: Room) -> list[dict]:
+    """Every change on record, oldest first."""
+    return list(reversed(r.events("tool.wrote")))
+
+
+def denied(why: str) -> ClientError:
+    arn = f"arn:aws:sts::{PROD}:assumed-role/RoomAccess/bab-ledger"
+    return ClientError({"Error": {"Code": "AccessDenied", "Message": (
+        f"User: {arn} is not authorized to perform: route53:ChangeResourceRecordSets on resource: "
+        f"arn:aws:route53:::hostedzone/{ZA} {why}")}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "ChangeResourceRecordSets")
+
+
+def test_an_account_connected_for_reading_takes_the_change_and_lists_its_real_hosted_zones(r):
+    row = next(i for i in r.c.get("/integrations", headers=ADMIN).json()["integrations"] if i["integration"] == "aws-prod")
+    assert DNS in row["ceiling"]
+    shape = next(x for x in r.c.get("/integrations/aws-prod/shapes", headers=OWNER).json()["shapes"] if x["shape"] == DNS)
+    assert (shape["label"], shape["offered"], shape["why_not"], shape.get("custom")) == (
+        "Change DNS records in a hosted zone", True, None, None)
+    assert shape["say"] == "Change DNS records in {hosted_zone}: {record_type} records named {record_name} ({change_action})"
+    assert [(d["name"], d["values"], d["required"], d["max"], d["wildcard"], d["when_absent"]) for d in shape["dimensions"]] == [
+        ("hosted_zone", "listed", True, 2, "refused", "every hosted zone in the account"),
+        ("record_name", "pattern", True, 5, "flagged", "anything"),
+        ("record_type", "enum", True, 4, "refused", "all"),
+        ("change_action", "enum", False, 3, "refused", "CREATE and UPSERT")]
+    assert r.sts.assumed == [] and r.aws.calls == []
+    # The zones are read with a session nobody is behind, held to the one action that lists them.
+    listed = r.c.post("/integrations/aws-prod/scope-values", json={"agent": "ledger", "shape": DNS, "dimension": "hosted_zone"},
+                      headers=OWNER)
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"integration": "aws-prod", "shape": DNS, "dimension": "hosted_zone", "truncated": False,
+                             "values": [{"value": ZA, "label": "example.com"}, {"value": ZB, "label": "internal.example.net"}]}
+    assert r.sts.assumed == [{"role": ROLE, "name": "bab-list", "managed": None, "policy": {
+        "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["route53:ListHostedZones"], "Resource": ["*"]}]}}]
+    assert r.aws.calls == [("route53", "us-east-1", "ListHostedZones", {}, "ASIAKEY1")]
+    # A search keeps the ones whose id or name holds the words; a list that goes on is read page by page.
+    found = r.c.post("/integrations/aws-prod/scope-values", headers=OWNER,
+                     json={"agent": "ledger", "shape": DNS, "dimension": "hosted_zone", "search": "internal"}).json()
+    assert found["values"] == [{"value": ZB, "label": "internal.example.net"}]
+    r.aws.answers["route53:ListHostedZones"] = [
+        {"IsTruncated": True, "NextMarker": "m2", "HostedZones": [{"Id": f"/hostedzone/{ZA}", "Name": "example.com."}]},
+        {"IsTruncated": False, "HostedZones": [{"Id": f"/hostedzone/{ZB}", "Name": "internal.example.net."}]}]
+    paged = r.c.post("/integrations/aws-prod/scope-values", headers=OWNER,
+                     json={"agent": "ledger", "shape": DNS, "dimension": "hosted_zone"}).json()
+    assert [v["value"] for v in paged["values"]] == [ZA, ZB] and paged["truncated"] is False
+    assert [c[3] for c in r.aws.calls[-2:]] == [{}, {"Marker": "m2"}]
+    # The other dimensions answer from the catalogue, or say they are written.
+    types = r.c.post("/integrations/aws-prod/scope-values", headers=OWNER,
+                     json={"agent": "ledger", "shape": DNS, "dimension": "change_action"}).json()
+    assert [v["value"] for v in types["values"]] == ["CREATE", "UPSERT", "DELETE"]
+    assert r.c.post("/integrations/aws-prod/scope-values", headers=OWNER,
+                    json={"agent": "ledger", "shape": DNS, "dimension": "record_name"}).status_code == 422
+    # What AWS refuses is said, with no key in it.
+    r.aws.answers["route53:ListHostedZones"] = ClientError({"Error": {"Code": "AccessDenied", "Message": "no ASIAKEY"}}, "x")
+    failed = r.c.post("/integrations/aws-prod/scope-values", headers=OWNER,
+                      json={"agent": "ledger", "shape": DNS, "dimension": "hosted_zone"})
+    assert (failed.status_code, failed.json()["detail"]) == (
+        502, "the hosted_zones could not be read: AWS refused route53:ListHostedZones on aws-prod: AccessDenied")
+    assert all(a["name"] == "bab-list" and a["policy"]["Statement"][0]["Action"] == ["route53:ListHostedZones"]
+               for a in r.sts.assumed)
+
+
+def test_the_check_says_the_statement_a_scope_would_be_and_guides_a_wider_one(r):
+    out = check(r, asked(names=["App.Example.com."], zone=f"/hostedzone/{ZA}"))
+    assert (out["ok"], out["problems"], out["flags"], out["said"], out["term"]) == (True, [], [], SAID, "no end date")
+    assert out["opens"] == [{"service": "aws", "actions": ["route53:ChangeResourceRecordSets"],
+                             "resources": [f"arn:aws:route53:::hostedzone/{ZA}"],
+                             "conditions": {"ForAllValues:StringEquals": {
+                                 NAMES: ["app.example.com"], TYPES: ["A", "CNAME"], DOES: ["CREATE", "UPSERT"]}}}]
+    # The scope is kept as it is compared, with the account it is for.
+    assert out["scope"]["where"] == {"hosted_zone": [ZA], "record_name": ["app.example.com"], "record_type": ["A", "CNAME"]}
+    assert out["scope"]["labels"] == {"hosted_zone": {ZA: "example.com"}}
+    assert out["scope"]["account"] == {"name": "aws-prod", "id": PROD, "partition": "aws"}
+    assert len(out["does_not_open"]) == 4 and r.c.get("/requests?status=all", headers=ADMIN).json()["requests"][1:] == []
+    # A zone that is not in the account, a type AWS has none of, text that is no name: not real requests.
+    for where, dimension, says in (
+            (asked(zone="Z0NOPE"), "hosted_zone", "Z0NOPE is not a hosted_zone this agent's access on aws-prod can change"),
+            (asked(types=["ALIAS"]), "record_type", "record_type is one of A, AAAA, CNAME, TXT, MX, SRV, CAA, NS, PTR"),
+            (asked(names=["app example.com"]), "record_name", "record_name app example.com cannot be asked for")):
+        found = check(r, where)
+        assert found["ok"] is False and found["problems"][0]["dimension"] == dimension and says in found["problems"][0]["sentence"]
+        assert ask(r, where).status_code == 422
+    # A wildcard label, a name outside its zone, a zone left out: each is flagged, guided and can be filed.
+    wide = check(r, asked(names=["*.dev.example.com", "app.example.org"]))
+    assert wide["ok"] is True and [(f["dimension"], f["sentence"]) for f in wide["flags"]] == [
+        ("record_name", "record_name *.dev.example.com stands for more than one record_name"),
+        ("record_name", "record_name app.example.org lies outside the hosted_zone asked for"),
+        (None, "no reason given for the wider scope")]
+    assert wide["opens"][0]["conditions"]["ForAllValues:StringLike"] == {NAMES: ["*.dev.example.com", "app.example.org"]}
+    open_zone = check(r, {"record_name": ["app.example.com"], "record_type": ["A"], "change_action": ["DELETE"]},
+                      widened_because="Ledger owns this name in every zone.")
+    assert open_zone["ok"] is True and [f["sentence"] for f in open_zone["flags"]] == [
+        "no hosted_zone named: this request is for every hosted zone in the account"]
+    assert open_zone["suggestions"][0]["values"] == [{"value": ZA, "label": "example.com"},
+                                                     {"value": ZB, "label": "internal.example.net"}]
+    assert open_zone["said"] == "Change DNS records in every hosted zone in the account: A records named app.example.com (DELETE)"
+    assert open_zone["opens"][0]["resources"] == ["arn:aws:route53:::hostedzone/*"]
+    assert ask(r, asked(names=["*.dev.example.com"])).status_code == 201
+
+
+def test_a_change_runs_on_a_session_of_its_own_and_is_on_record_under_its_grant(r, caplog):
+    caplog.set_level("INFO")
+    grant = approved(r, asked())
+    assert (grant["kind"], grant["said"], grant["expires_at"], grant["term"]) == ("scoped", SAID, None, "no end date")
+    before = len(r.sts.assumed)
+    failed, out = change(r)
+    assert failed is False and out == {"ChangeInfo": {"Id": "/change/C1", "Status": "PENDING"}}
+    # One new session, for the agent, whose whole policy is the one scope: no read, no managed policy.
+    (made,) = r.sts.assumed[before:]
+    assert (made["role"], made["name"], made["managed"]) == (ROLE, "bab-ledger", None)
+    assert policy_text(made["policy"]) == ONE_SCOPE
+    assert r.aws.calls[-1][:3] == ("route53", "us-east-1", "ChangeResourceRecordSets") and r.aws.calls[-1][4] == f"ASIAKEY{len(r.sts.assumed)}"
+    # The lease names that one shape, is bab's own tools' alone, and lasts fifteen minutes.
+    lease = r.c.get("/leases", headers=ADMIN).json()["leases"][0]
+    assert (lease["permissions"], lease["via"], lease["task"]) == ([DNS], "tools", "route53:ChangeResourceRecordSets")
+    assert lease["expires_at"].startswith((T0 + datetime.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M"))
+    # On record: the change under the grant it was made under, and never the zone, the name or the address.
+    assert wrote(r) == [{"agent": "ledger", "toolset": "aws", "integration": "aws-prod", "permission": DNS,
+                                      "method": "route53:ChangeResourceRecordSets", "glob": None, "status": 200,
+                                      "grant": grant["id"]}]
+    record = str(wrote(r)) + str(r.events("tool.called")) + caplog.text
+    assert "192.0.2.10" not in record and "app.example.com" not in "".join(
+        rec.getMessage() for rec in caplog.records if rec.name == "bab.service.tools")
+    # A read right after runs on the read session, which is what it was: AWS's ReadOnlyAccess and the same inline policy.
+    r.aws.answers["route53:ListResourceRecordSets"] = {"ResourceRecordSets": []}
+    assert r.call("call", {"service": "route53", "action": "ListResourceRecordSets", "params": {"HostedZoneId": ZA}})[0] is False
+    read = r.sts.assumed[-1]
+    assert read["managed"] == [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}] and len(policy_text(read["policy"])) == 1768
+    assert "route53:ChangeResourceRecordSets" not in policy_text(read["policy"])
+    assert [x["permissions"] for x in r.c.get("/leases", headers=ADMIN).json()["leases"]] == [[READ], [DNS]]
+    # The agent is told what is approved, with no call to AWS.
+    calls = len(r.aws.calls)
+    told = r.call("whoami")[1]["accounts"][0]
+    assert told["approved_changes"] == [{"change": SAID, "ends": "no end date"}] and told["can_change_things"] is True
+    assert r.call("whoami", {"account": "aws-prod"})[1]["approved_changes"] == told["approved_changes"]
+    assert len(r.aws.calls) == calls
+
+
+def test_a_change_in_another_zone_is_refused_before_aws_and_a_record_outside_the_scope_by_aws(r):
+    grant = approved(r, asked())
+    outside = (f"route53:ChangeResourceRecordSets is outside what was approved on aws-prod: this agent may {MAY} only; "
+               "its owner can ask for more")
+    assert change(r, ZB) == (True, outside) and change(r, f"/hostedzone/{ZB}") == (True, outside)
+    assert [c for c in r.aws.calls if c[2] == "ChangeResourceRecordSets"] == [] and changes(r) == []
+    assert r.events("tool.refused")[0] == {"agent": "ledger", "toolset": "aws", "tool": "call", "integration": "aws-prod",
+                                            "reason": outside}
+    # The zone as AWS lists it is the zone that was approved.
+    assert change(r, f"/hostedzone/{ZA}")[0] is False
+    # The names and types are AWS's to hold: the session says them, and a refusal is said with what is approved.
+    held = changes(r)[-1]["policy"]["Statement"][0]["Condition"]["ForAllValues:StringEquals"]
+    assert held == {NAMES: ["app.example.com"], TYPES: ["A", "CNAME"], DOES: ["CREATE", "UPSERT"]}
+    r.aws.answers["route53:ChangeResourceRecordSets"] = denied("because no session policy allows the action")
+    assert change(r, name="other.example.com") == (True, (
+        "aws.call: AWS refused route53:ChangeResourceRecordSets on aws-prod: it is outside what was approved there. "
+        f"This agent may {MAY} only; its owner can ask for more"))
+    # An account whose role does not take changes yet, and a rule of the account's own: each says whose move it is.
+    r.aws.answers["route53:ChangeResourceRecordSets"] = denied("because no identity-based policy allows the action")
+    assert "the change is approved, and the role the room uses in that account does not carry it" in change(r)[1]
+    r.aws.answers["route53:ChangeResourceRecordSets"] = denied("with an explicit deny in an identity-based policy")
+    assert "it is denied outright there" in change(r)[1]
+    # Each request that reached AWS is on record with how AWS answered; what was refused here never left.
+    assert [(w["status"], w["grant"]) for w in wrote(r)] == [(200, grant["id"])] + [(403, grant["id"])] * 3
+    # Another change altogether is not this one, and is said so.
+    said = r.call("call", {"service": "route53", "action": "DeleteHostedZone", "params": {"Id": ZA}})[1]
+    assert said == (f"route53:DeleteHostedZone is not a change that was approved on aws-prod: this agent may {MAY} only; "
+                    "its owner can ask for more")
+    # What is never sent is never sent, approved change or not.
+    assert "hands back a credential" in r.call("call", {"service": "iam", "action": "CreateAccessKey"})[1]
+
+
+def test_revoking_one_of_two_grants_leaves_the_other_working_and_a_lease_in_hand_is_not_used_for_it(r, monkeypatch):
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 3600)  # a lease a tool took is used again for as long as it lasts
+    first = approved(r, asked())
+    second = approved(r, asked(ZB, names=["db.internal.example.net"], types=["CNAME"]))
+    assert change(r)[0] is False and change(r, ZB, "db.internal.example.net", "CNAME")[0] is False
+    # Both grants are one session: a statement each, in the order they were approved.
+    (both,) = changes(r)
+    assert [s["Resource"] for s in both["policy"]["Statement"]] == [[f"arn:aws:route53:::hostedzone/{ZA}"],
+                                                                     [f"arn:aws:route53:::hostedzone/{ZB}"]]
+    assert [(w["grant"], w["grants"]) for w in wrote(r)] == [
+        (first["id"], [first["id"], second["id"]]), (second["id"], [first["id"], second["id"]])]
+    assert r.c.delete(f"/grants/{first['id']}", headers=ADMIN).status_code == 200
+    # The revoked zone is refused here on the next call, though the tools still hold the lease made with it.
+    said = change(r)[1]
+    assert said.startswith("route53:ChangeResourceRecordSets is outside what was approved on aws-prod: this agent may "
+                           "change DNS records in internal.example.net:") and len(changes(r)) == 1
+    # The other is made on a new session whose policy no longer says the revoked one.
+    assert change(r, ZB, "db.internal.example.net", "CNAME")[0] is False
+    assert len(changes(r)) == 2 and [s["Resource"] for s in changes(r)[-1]["policy"]["Statement"]] == [
+        [f"arn:aws:route53:::hostedzone/{ZB}"]]
+    assert wrote(r)[-1]["grant"] == second["id"] and "grants" not in wrote(r)[-1]
+    # With the last one gone nothing is approved, and nothing is sent.
+    assert r.c.delete(f"/grants/{second['id']}", headers=ADMIN).status_code == 200
+    sent = len(r.aws.calls)
+    assert change(r, ZB, "db.internal.example.net", "CNAME") == (True, (
+        "route53:ChangeResourceRecordSets is not a read, and you hold only read permissions on aws-prod; its owner can "
+        "ask for it"))
+    assert len(r.aws.calls) == sent and len(changes(r)) == 2
+
+
+def test_a_grant_that_runs_out_leaves_the_session_and_the_scopes_are_read_for_every_call(r, monkeypatch):
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 3600)
+    day = approved(r, asked(), days=1)
+    kept = approved(r, asked(ZB, names=["db.internal.example.net"], types=["CNAME"]))
+    assert day["expires_at"] == "2026-10-28T12:00:00Z" and kept["expires_at"] is None
+    # Five minutes before the day's grant ends: one session for both, good for fifteen minutes.
+    r.clock["now"] = T0 + datetime.timedelta(days=1) - datetime.timedelta(minutes=5)
+    assert change(r)[0] is False and change(r, ZB, "db.internal.example.net", "CNAME")[0] is False
+    assert len(changes(r)) == 1 and len(changes(r)[0]["policy"]["Statement"]) == 2
+    # Seven minutes on the grant has run out and the session has not. The scopes are read
+    # from the ledger for this call: its zone is refused here, and the grant that stands gets
+    # a session made without it, though the lease in hand had eight minutes left.
+    r.clock["now"] += datetime.timedelta(minutes=7)
+    assert "is outside what was approved on aws-prod" in change(r)[1] and len(changes(r)) == 1
+    assert change(r, ZB, "db.internal.example.net", "CNAME")[0] is False
+    assert len(changes(r)) == 2 and [s["Resource"] for s in changes(r)[-1]["policy"]["Statement"]] == [
+        [f"arn:aws:route53:::hostedzone/{ZB}"]]
+    assert [w["grant"] for w in wrote(r)] == [day["id"], kept["id"], kept["id"]]
+    # A second call on the same scopes uses the session in hand: no new one.
+    assert change(r, ZB, "db.internal.example.net", "CNAME")[0] is False and len(changes(r)) == 2
+
+
+def test_a_change_is_leased_to_bab_s_own_tools_alone_and_only_by_its_own_name(r):
+    approved(r, asked())
+    # The agent's own lease on everything it holds is the read session, and leaves the change out.
+    mine = r.c.post("/leases", json={"integration": "aws-prod"}, headers=LEDGER)
+    assert mine.status_code == 200 and (mine.json()["granted"], mine.json()["refused"]) == ([READ], [DNS])
+    assert "scopes" not in mine.json()
+    # Named by the agent itself it is not leased: the tools put every change on record.
+    named = r.c.post("/leases", json={"integration": "aws-prod", "permissions": [DNS]}, headers=LEDGER)
+    assert named.status_code == 403 and named.json()["detail"]["refused"] == [DNS]
+    assert changes(r) == []
+    # An agent that holds the change and nothing that reads can make it, and is told why it cannot read.
+    made = room_with_change_alone(r)
+    assert made == [False, True]
+
+
+def room_with_change_alone(r: Room) -> list[bool]:
+    r.store.write([__import__("bab.store", fromlist=["Tuple"]).Tuple("team:sre", "team", "agent:watson")])
+    filed = r.c.post("/requests", json={"agent": "watson", "integration": "aws-prod", "permissions": [DNS],
+                                        "scope": asked(), "reason": WHY}, headers=OWNER)
+    assert filed.status_code == 201, filed.text
+    assert r.c.post("/requests/decide", json={"ids": [filed.json()["id"]], "verdict": "approve"}, headers=ADMIN).json()[
+        "results"][0]["status"] == "approved"
+    watson = {"Authorization": "Bearer watson-token"}
+    wrote, _ = change(r, headers=watson)
+    read, said = r.call("call", {"service": "route53", "action": "ListHostedZones"}, headers=watson)
+    assert said == ("watson holds approved changes on aws-prod and nothing that reads there, so nothing can be read; its "
+                    "owner can ask for read access. aws.whoami says what is approved")
+    assert r.call("whoami", {"account": "aws-prod"}, headers=watson)[1]["approved_changes"] == [{"change": SAID, "ends": "no end date"}]
+    return [wrote, read]
+
+
+def test_the_budget_is_said_at_filing_and_at_the_session(r):
+    """Every grant of one shape an agent holds on one account is a statement of one
+    session policy, and STS takes 2,048 characters."""
+    long = [f"service-{n:02d}-blue-green-canary.payments.internal.app.example.com" for n in range(24)]
+    first = check(r, asked(names=long[:12]), widened_because="Twelve names of one service.")
+    assert first["ok"] is True
+    approved(r, asked(names=long[:12]), widened_because="Twelve names of one service.")
+    # A second like it would not fit beside the first: refused at the check and at filing, with the numbers.
+    second = check(r, asked(names=long[12:]), widened_because="Twelve more.")
+    said = second["problems"][0]["sentence"]
+    assert second["ok"] is False and second["problems"][0]["dimension"] is None
+    assert said.startswith("this agent already holds 1 of Change DNS records in a hosted zone on aws-prod, and with this "
+                           "one the session for them would need a policy of ") and said.endswith(
+        " characters where AWS takes 2,048: ask for fewer values, or revoke one first")
+    filed = ask(r, asked(names=long[12:]), widened_because="Twelve more.")
+    assert (filed.status_code, filed.json()["detail"]) == (422, said)
+    # One that is too long by itself says so.
+    alone = check(r, asked(ZB, names=[f"{'x' * 90}-{n}.internal.example.net" for n in range(20)]), widened_because="Many.")
+    assert alone["problems"][-1]["sentence"].startswith("this request alone would need a session policy of ")
+    # Two requests filed while neither was granted may both be approved. The session then says it
+    # cannot be made, in a sentence, and STS is not asked.
+    for part in (long[12:18], long[18:24]):
+        assert ask(r, asked(names=part), widened_because="Six more.").status_code == 201
+    waiting = [q["id"] for q in r.c.get("/requests", headers=ADMIN).json()["requests"]]
+    for rid in waiting:
+        assert r.c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0][
+            "status"] == "approved"
+    before = len(r.sts.assumed)
+    failed, said = change(r, name=long[0])
+    assert failed is True and "ledger holds too many approved changes of one kind on aws-prod for one session: the 3 in " \
+                              "force make a session policy of " in said and "AWS takes 2,048" in said
+    assert len(r.sts.assumed) == before and wrote(r) == []
+
+
+def test_an_account_whose_role_does_not_carry_the_change_policy_is_flagged_and_still_filed(r):
+    flag = {"dimension": None, "sentence": ("this account's role does not carry the change policy (bab-changes) yet, so "
+                                            "the change would be refused by AWS until it does")}
+    # The role carries it: nothing is said. It was asked once, on a session held to the one read of the role itself.
+    assert check(r, asked())["flags"] == [] and check(r, asked())["flags"] == []
+    (asked_iam,) = sessions(r, "bab-changes")
+    assert asked_iam["policy"] == {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["iam:ListAttachedRolePolicies"], "Resource": [ROLE]}]}
+    # Another account's role does not: a flag for the reviewer, no problem, and the request is filed with it.
+    r.connect("aws-dev", "222222222222", [READ])
+    ATTACHED["RoomAccess"] = ["ReadOnlyAccess"]
+    r.aws.answers["route53:ListHostedZones"]["HostedZones"][0]["Name"] = "example.com."
+    out = r.c.post("/requests/check", json={"agent": "ledger", "integration": "aws-dev", "shape": DNS, "scope": asked(),
+                                            "reason": WHY}, headers=OWNER).json()
+    assert (out["ok"], out["problems"], out["flags"]) == (True, [], [flag])
+    assert out["scope"]["flags"] == [flag] and out["scope"]["account"]["id"] == "222222222222"
+    filed = r.c.post("/requests", json={"agent": "ledger", "integration": "aws-dev", "permissions": [DNS], "scope": asked(),
+                                        "reason": WHY}, headers=OWNER)
+    assert filed.status_code == 201 and filed.json()["flags"] == [flag]
+    assert r.c.get("/requests", headers=ADMIN).json()["requests"][-1]["flags"] == [flag]
+    # Where it cannot be told (the role may not read its own attachments), nothing is said.
+    r.connect("aws-lab", "333333333333", [READ])
+    ATTACHED["RoomAccess"] = MintError("AWS refused listing the role's policies: AccessDenied")
+    lab = r.c.post("/requests/check", json={"agent": "ledger", "integration": "aws-lab", "shape": DNS, "scope": asked(),
+                                            "reason": WHY}, headers=OWNER).json()
+    assert (lab["ok"], lab["flags"]) == (True, [])
+    assert aws_changes.NO_BOUNDARY.format(name="bab-changes") == flag["sentence"]

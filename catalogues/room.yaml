@@ -253,6 +253,89 @@ actions:
      extra: {iam: ["ecs:UpdateService"]}}
   - {name: aws_ec2_stop_instances, tier: destroy, vendor: aws, group: Compute, description: "Stop EC2 instances",
      extra: {iam: ["ec2:StopInstances"]}}
+  # ---- aws: changes. A change on AWS is a WRITE SHAPE that AWS itself enforces (`bind.aws`,
+  # bab/aws_scopes.py). It is never granted whole: a request names a scope, a reviewer
+  # approves it, and each call runs on a session of its own whose policy is the scopes in
+  # force and nothing else. `actions` are the IAM actions the change is; they are listed
+  # here and not under `iam`, so no read session ever carries them. `resource` names the
+  # dimension whose values become the ARNs of the statement, and the request parameter
+  # that names the same thing in a call; each of `conditions` holds a dimension's values
+  # to a condition key (`set: all` for a key that has many values in one request). A
+  # `listed` dimension's values are read from the account with a session held to the one
+  # action its `list` names. No shape may name an action that reads data or hands back a
+  # credential, or a service that decides identity, the organization or billing.
+  - name: aws_route53_records_change
+    tier: mutate
+    vendor: aws
+    group: Networking
+    label: "Change DNS records in a hosted zone"
+    description: "Create, update or delete the DNS records a request names, in the Route 53 hosted zones it names"
+    extra:
+      shape:
+        say: "Change DNS records in {hosted_zone}: {record_type} records named {record_name} ({change_action})"
+        not:
+          - "Any other hosted zone, and a record of another name or type in the zones named."
+          - "Creating or deleting a hosted zone, and a zone's own settings: its name servers, DNSSEC and query logging."
+          - "Health checks, traffic policies, resolver rules and domain registration."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: hosted_zone
+            about: "The Route 53 hosted zones the agent may change records in, by id. Two zones may share a name
+              (one public, one private): the id is what is granted."
+            required: true
+            max: 2
+            absent: "every hosted zone in the account"
+            values: listed
+            list:
+              service: route53
+              action: ListHostedZones
+              items: HostedZones
+              value: Id
+              strip: "/hostedzone/"
+              label: Name
+              label_strip: "."
+              page: {more: IsTruncated, from: NextMarker, to: Marker}
+            example: "Z0123456789ABCDEFGHIJ"
+          - name: record_name
+            about: "The full names of the records the agent may change, as app.dev.example.com: lower case, no dot
+              at the end. A * stands for any text, so *.dev.example.com is every name under dev.example.com."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^[A-Za-z0-9_*-]+(\.[A-Za-z0-9_*-]+)*\.?$'}
+            under: hosted_zone
+            inside: suffix
+            wildcard: flagged
+            absent: "anything"
+            example: "app.dev.example.com"
+          - name: record_type
+            about: "The types of record the agent may change."
+            required: true
+            max: 4
+            values: enum
+            enum: [A, AAAA, CNAME, TXT, MX, SRV, CAA, NS, PTR, SOA, SPF, NAPTR, DS, HTTPS, SVCB, TLSA, SSHFP]
+            absent: "all"
+            example: "A"
+          - name: change_action
+            about: "What the agent may do with a record: CREATE one, UPSERT (create or replace) one, DELETE one.
+              Left out, CREATE and UPSERT: deleting is asked for by name."
+            required: false
+            max: 3
+            values: enum
+            enum: [CREATE, UPSERT, DELETE]
+            absent: "CREATE and UPSERT"
+            example: "UPSERT"
+        bind:
+          aws:
+            actions: ["route53:ChangeResourceRecordSets"]
+            resource: {dimension: hosted_zone, arn: "arn:{partition}:route53:::hostedzone/{value}", param: HostedZoneId,
+                       strip: "/hostedzone/"}
+            conditions:
+              - {dimension: record_name, key: "route53:ChangeResourceRecordSetsNormalizedRecordNames", set: all,
+                 normalize: dns}
+              - {dimension: record_type, key: "route53:ChangeResourceRecordSetsRecordTypes", set: all}
+              - {dimension: change_action, key: "route53:ChangeResourceRecordSetsActions", set: all,
+                 absent: [CREATE, UPSERT]}
 
   # ---- gcp: levels, as for aws. A level has no `roles` and no `rest` of its own: it opens
   # what the reads it covers open. `gcp_vertex_ai_user` is covered by none of them. ----
