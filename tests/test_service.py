@@ -1947,10 +1947,10 @@ def test_a_missing_integration_is_404_whoever_asks(world):
 
 def connections_room(keys="fake", carries=False):
     """A room with a tool gateway whose connections keep a credential of their own: any MCP
-    server, Amplitude and Atlassian. `keys=None` is a bab with no secret store named.
+    server, Amplitude, Atlassian and Wiz. `keys=None` is a bab with no secret store named.
     `carries`: the service also carries an agent's MCP call to the server itself
     (`/mcp/<integration>`), GitHub's and Datadog's among them (`app.state.github` is the
-    GitHub the minter talks to)."""
+    GitHub the minter talks to, `app.state.wiz` the Wiz)."""
     from bab.service.keys import Connections
     from bab.service.minters import (
         AmplitudeMinter,
@@ -1958,16 +1958,17 @@ def connections_room(keys="fake", carries=False):
         DatadogMinter,
         GitHubMinter,
         McpMinter,
+        WizMinter,
     )
-    from tests.conftest import FakeAmplitude, FakeDatadog, FakeGitHub, FakeKeys
+    from tests.conftest import FakeAmplitude, FakeDatadog, FakeGitHub, FakeKeys, FakeWiz
 
     clock = {"now": T0}
     now = lambda: clock["now"].timestamp()
     keys = FakeKeys() if keys == "fake" else keys
     kept = Connections(keys, now=now)
-    amp, gh = FakeAmplitude(), FakeGitHub()
+    amp, gh, wiz = FakeAmplitude(), FakeGitHub(), FakeWiz()
     minters = {"aws": StaticMinter(now=now), "mcp": McpMinter(kept, now=now), "amplitude": AmplitudeMinter(kept, http=amp, now=now),
-               "atlassian": AtlassianMinter(kept, now=now),
+               "atlassian": AtlassianMinter(kept, now=now), "wiz": WizMinter(kept, http=wiz, now=now),
                "github": GitHubMinter.from_env({"GITHUB_APP_ID": "4242", "GITHUB_APP_INSTALLATION_ID": "777",
                                                 "GITHUB_APP_PRIVATE_KEY": "k"}, http=gh, now=now),
                "datadog": DatadogMinter.from_env({"DD_SERVICE_ACCOUNT_ID": "sa-123", "DD_API_KEY": "api-xyz", "DD_MGMT_APP_KEY": "mgmt-abc",
@@ -1980,7 +1981,7 @@ def connections_room(keys="fake", carries=False):
                      Settings(room="acme", admin_team="admins", security_team="security", now=lambda: clock["now"],
                               gateway_service_account="gateway/tool-gateway"),
                      proxy_verifier=verifier if carries else None)
-    app.state.github = gh
+    app.state.github, app.state.wiz = gh, wiz
     c = TestClient(app)
     c.put("/topology", json={"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"},
                                         {"name": "watson", "team": "sre", "namespace": "watson", "service_account": "agent-watson"}]},
@@ -2624,6 +2625,169 @@ def test_amplitude_is_probed_connected_and_leased_as_a_read_token():
     assert (listing["vendor"], listing["expires_at"]) == ("amplitude", "2026-10-27T12:10:00Z") and listing["token"] != token
     written = everything_written_down(c, ledger)
     assert not any(secret in written for secret in ("amp-s3cret", token, listing["token"]))
+
+
+WIZ_PAIR = {"client_id": "wiz-client-1", "client_secret": "wiz-s3cret"}
+WIZ_READS = ["wiz_all_read", "wiz_issues_read", "wiz_vulnerabilities_read", "wiz_configuration_read",
+             "wiz_inventory_read", "wiz_code_read", "wiz_runtime_read", "wiz_cost_read"]
+
+
+def test_wiz_is_probed_connected_kept_and_leased_to_the_carrier_alone():
+    """A Wiz connection is a "Wiz MCP" integration's client id and secret, the tenant's data
+    center and a toolset. The pair is tried at Wiz's token address before anything is kept,
+    then kept and never shown: it is the whole integration, so only the carrier signs a call
+    in with it."""
+    c, _, keys, _, ledger = connections_room()
+    wiz = c.app.state.wiz
+    tried = {**WIZ_PAIR, "data_center": "us17"}
+    r = c.post("/probe/wiz", json=tried, headers=ADMIN)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "subject": "wiz-client-1", "data_center": "us17", "toolset": "devops"}
+    # One client credentials exchange, as a form, for the audience Wiz's API takes.
+    assert wiz.calls == [("POST", "https://auth.app.wiz.io/oauth/token",
+                          {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                          {"grant_type": "client_credentials", "audience": "wiz-api", **WIZ_PAIR})]
+    assert "wiz-api-token-1" not in r.text
+    r = c.post("/probe/wiz", json={**tried, "client_secret": "wrong-s3cret"}, headers=ADMIN)
+    assert r.status_code == 409 and "Wiz refused the client ID and secret" in r.json()["detail"] and "wrong-s3cret" not in r.text
+    assert c.post("/probe/wiz", json=WIZ_PAIR, headers=ADMIN).status_code == 422  # no data center
+    assert c.post("/probe/wiz", json=tried, headers=OWNER).status_code == 403
+    # What is not a data center, or a toolset, is refused in a sentence that repeats neither.
+    asked = len(wiz.calls)
+    for wrong, said in (({"data_center": "wiz-s3cret"}, "a Wiz data center is the short name under Tenant Info, such as us17 or eu1"),
+                        ({"toolset": "everything"}, "a Wiz toolset is devops or core, not 'everything'")):
+        r = c.post("/probe/wiz", json={**tried, **wrong}, headers=ADMIN)
+        assert (r.status_code, r.json()["detail"]) == (409, said) and len(wiz.calls) == asked
+        r = c.put("/integrations/wiz", json={"vendor": "wiz", "ceiling": WIZ_READS, "credential": WIZ_PAIR,
+                                             "spec": {"data_center": "us17", **wrong}}, headers=ADMIN)
+        assert (r.status_code, r.json()["detail"]) == (422, said) and keys.stored == {}
+    put = {"vendor": "wiz", "spec": {"data_center": "us17"}, "ceiling": WIZ_READS}
+    r = c.put("/integrations/wiz", json={**put, "credential": {"client_id": "wiz-client-1"}}, headers=ADMIN)
+    assert (r.status_code, r.json()["detail"]) == (422, "Wiz is connected with client_id and client_secret: client_secret missing")
+    r = c.put("/integrations/wiz", json={**put, "credential": {**WIZ_PAIR, "client_secret": "wiz s3cret"}}, headers=ADMIN)
+    assert r.status_code == 422 and "s3cret" not in r.text and keys.stored == {}
+    assert c.put("/integrations/wiz", json={**put, "credential": WIZ_PAIR}, headers=OWNER).status_code == 403
+    r = c.put("/integrations/wiz", json={**put, "credential": WIZ_PAIR}, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["credential_kept"] is True and "wiz-s3cret" not in r.text, r.text
+    assert keys.stored["wiz"]["values"] == WIZ_PAIR
+    assert [i["credential_kept"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]] == [True]
+    grant(c, "ledger", "wiz", ["wiz_all_read"])
+    # Nobody is leased the pair: not the agent, not a gateway. Nor is there a token to list tools with.
+    for asked in (c.post("/leases/for-agent", json={"agent": "ledger", "integration": "wiz"}, headers=GATEWAY),
+                  c.post("/leases", json={"integration": "wiz"}, headers={"Authorization": "Bearer ledger-pod"})):
+        assert asked.status_code == 409 and "wiz-s3cret" not in asked.text and "wiz-client-1" not in asked.text, asked.text
+    assert c.post("/leases/catalog", json={"integration": "wiz"}, headers=GATEWAY).status_code == 501
+    written = everything_written_down(c, ledger)
+    assert "wiz-s3cret" not in written and "wiz-client-1" not in written
+    assert c.delete("/integrations/wiz", headers=ADMIN).status_code == 200 and keys.stored == {}
+
+
+def test_a_wiz_call_is_carried_with_three_headers_and_held_to_the_areas_the_agent_holds(monkeypatch, caplog):
+    """Wire shape of a carried Wiz call: it goes to Wiz's own server with the connection's
+    toolset as the query string, signed in with the three headers and with nothing of the
+    caller's under those names. The connection's `tool_rules` say which tools each read
+    opens, and a tool no rule names is open to nobody. The tools Wiz's minter names as never
+    opened stay shut whatever the rules say and whatever the agent holds."""
+    import logging
+
+    import httpx
+
+    from bab.service.minters import WIZ_NEVER_OPENED
+
+    c, _, _, _, ledger = connections_room(carries=True)
+    seen = []
+
+    class Answer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"jsonrpc": "2.0", "id": 7, "result": {}}'
+
+    def server(request):
+        seen.append(request)
+        return httpx.Response(200, stream=Answer(), headers={"content-type": "application/json"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(server), **kw))
+    caplog.set_level(logging.DEBUG)
+    # The rules a room sends: a tool for each of two areas, one of the never-opened tools
+    # named as if an area opened it, and nobody for a tool no area names.
+    rules = {"default": [], "tools": {"list_issues": ["wiz_issues_read"], "get_resource_cost": ["wiz_cost_read"],
+                                      "list_secret_findings": ["wiz_issues_read"]}}
+    put = {"vendor": "wiz", "spec": {"data_center": "us17"}, "ceiling": WIZ_READS, "credential": WIZ_PAIR}
+    assert c.put("/integrations/wiz", json=put, headers=ADMIN).status_code == 200
+    grant(c, "ledger", "wiz", ["wiz_issues_read"])
+    # What the caller sends under a sign-in header's name, or as a query string, is not what goes on.
+    mine = {"Authorization": "Bearer ledger-pod", "Wiz-Client-Id": "mine", "Wiz-Client-Secret": "mine",
+            "Wiz-DataCenter": "eu1", "Cookie": "mine"}
+
+    def call(tool, rid=7):
+        return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+
+    def refusal(said, rid=7):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": said}}
+
+    def sent_on(body, path="wiz"):
+        before = len(seen)
+        r = c.post(f"/mcp/{path}", json=body, headers=mine)
+        assert r.status_code == 200, r.text
+        return len(seen) > before, r.json()
+
+    assert sent_on({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}, "wiz?toolset=core")[0]
+    sent = seen[-1]
+    assert str(sent.url) == "https://mcp.app.wiz.io/?toolset=devops" and sent.headers["x-agent"] == "ledger"
+    assert {k: sent.headers.get(k) for k in ("wiz-client-id", "wiz-client-secret", "wiz-datacenter", "authorization", "cookie")} == {
+        "wiz-client-id": "wiz-client-1", "wiz-client-secret": "wiz-s3cret", "wiz-datacenter": "us17",
+        "authorization": None, "cookie": None}
+    # One integration for every agent and no rules yet: the tools are listed, and none is called.
+    assert sent_on(call("list_issues")) == (False, refusal("wiz has no tool rules yet, so ledger may not call list_issues on it"))
+    assert sent_on(call("list_secret_findings")) == (False, refusal("list_secret_findings on wiz is open to no agent"))
+    # The toolset is the connection's setting, and the rules are the room's.
+    saved = c.put("/integrations/wiz", json={**put, "spec": {"data_center": "us17", "toolset": "core", "tool_rules": rules}},
+                  headers=ADMIN)
+    assert saved.status_code == 200, saved.text
+    assert sent_on(call("list_issues"))[0] and str(seen[-1].url) == "https://mcp.app.wiz.io/?toolset=core"
+    # A tool of an area the agent does not hold, and a tool no area names, are answered here.
+    assert sent_on(call("get_resource_cost")) == (False, refusal("ledger may not call get_resource_cost on wiz"))
+    assert sent_on(call("some_new_tool")) == (False, refusal("ledger may not call some_new_tool on wiz"))
+    # Full read access is every area, and still not a tool no area names.
+    grant(c, "ledger", "wiz", ["wiz_all_read"])
+    assert sent_on(call("get_resource_cost"))[0]
+    assert sent_on(call("some_new_tool")) == (False, refusal("ledger may not call some_new_tool on wiz"))
+    # Never opened: whatever the rules name it for, whatever is held, however it is spelled,
+    # alone or in a batch, and so is a tool Wiz adds beside them later.
+    carried = len(seen)
+    for tool in (*WIZ_NEVER_OPENED, " List_Secret_Findings ", "get_secret_finding_details", "update_service_account"):
+        assert sent_on(call(tool)) == (False, refusal(f"{tool} on wiz is open to no agent")), tool
+    said = "create_penetration_test_finding on wiz is open to no agent"
+    assert sent_on([call("list_issues", 1), call("create_penetration_test_finding", 2)]) == (
+        False, [refusal(said, 1), refusal(said, 2)])
+    assert len(seen) == carried
+    # Each call is on record by its tool's name, and the pair is in no row, listing or log line.
+    with ledger.session() as s:
+        outcomes = [(e.detail["tool"], e.detail["outcome"]) for e in s.scalars(select(Event)) if e.kind == "tool.called"]
+    assert ("list_issues", "ok") in outcomes and ("list_secret_findings", "refused") in outcomes
+    written = everything_written_down(c, ledger) + caplog.text
+    assert "wiz-s3cret" not in written and "wiz-client-1" not in written
+
+
+def test_a_wiz_probe_says_when_the_mcp_server_does_not_open_and_still_takes_the_pair():
+    """The pair is good when Wiz's token address takes it. Whether the MCP server opens for
+    the three headers is asked once more: a refusal there is a setting in Wiz, so the probe
+    answers with a sentence for the admin and the connect goes on."""
+    from bab.service.minters import WIZ_MCP_REFUSED, WizMinter
+    from tests.conftest import FakeWiz
+
+    asked = []
+
+    def opened(status):
+        return lambda headers, toolset: asked.append((headers, toolset)) or status
+
+    out = WizMinter(http=FakeWiz(), opened=opened(200)).probe(**WIZ_PAIR, data_center=" US17 ", toolset="core")
+    assert out == {"ok": True, "subject": "wiz-client-1", "data_center": "us17", "toolset": "core", "mcp": True}
+    assert asked == [({"Wiz-Client-Id": "wiz-client-1", "Wiz-Client-Secret": "wiz-s3cret", "Wiz-DataCenter": "us17"}, "core")]
+    out = WizMinter(http=FakeWiz(), opened=opened(403)).probe(**WIZ_PAIR, data_center="us17")
+    assert (out["ok"], out["mcp"], out["warnings"]) == (True, False, [WIZ_MCP_REFUSED])
+    # A server that did not answer at all says nothing about the tenant.
+    assert "mcp" not in WizMinter(http=FakeWiz(), opened=opened(None)).probe(**WIZ_PAIR, data_center="us17")
 
 
 def test_a_room_with_no_secret_store_refuses_a_credential_in_a_sentence_and_saves_nothing():

@@ -55,6 +55,24 @@ def test_an_mcp_server_and_amplitude_are_services_whose_levels_are_granted_per_c
     assert not any(a.room_default or a.extra for v in ("mcp", "amplitude") for a in cat.for_vendor(v))
 
 
+def test_wiz_is_a_service_with_full_read_access_over_seven_reads_and_no_write():
+    """Wiz's hosted MCP server is carried: each read is a part of what it offers, the
+    connection's tool rules say which tools a read opens, and nothing a minter or one of
+    bab's own tools reads rides on a row."""
+    cat = load("catalogues/room.yaml")
+    assert (cat.vendor("wiz").kind, cat.vendor("wiz").label, cat.vendor("wiz").api) == ("service", "Wiz", None)
+    assert {a.name: (a.tier, a.label) for a in cat.for_vendor("wiz")} == {
+        "wiz_all_read": ("read", "Full read access"),
+        "wiz_issues_read": ("read", "Issues and threats"),
+        "wiz_vulnerabilities_read": ("read", "Vulnerabilities"),
+        "wiz_configuration_read": ("read", "Cloud configuration and compliance"),
+        "wiz_inventory_read": ("read", "Inventory and the security graph"),
+        "wiz_code_read": ("read", "Code and pipelines"),
+        "wiz_runtime_read": ("read", "Kubernetes and runtime events"),
+        "wiz_cost_read": ("read", "Cost")}
+    assert not any(a.room_default or a.extra or a.hidden for a in cat.for_vendor("wiz"))
+
+
 @pytest.mark.parametrize("raw,msg", [
     ({"resources": []}, "at least one level"),
     ({"resources": ["project"], "actions": [{"name": "Pod-Delete", "tier": "mutate"}]}, "bad action name"),
@@ -159,6 +177,7 @@ def test_the_rooms_levels_are_full_read_access_and_the_areas_of_each_vendor():
         "azure": ["azure_all_read"],
         "datadog": ["datadog_all_read"],
         "fastly": ["fastly_all_read"],
+        "wiz": ["wiz_all_read"],
         "atlassian": ["atlassian_all_read", "atlassian_area_confluence_read", "atlassian_area_jira_read"]}
     for vendor, found in levels.items():
         if not found:

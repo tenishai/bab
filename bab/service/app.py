@@ -51,12 +51,15 @@ from bab.service.minters import (
     DD_MCP_URL,
     DEFAULT_AUDIENCE,
     GH_MCP_URL,
+    WIZ_MCP_URL,
+    WIZ_SIGN_IN_HEADERS,
     AmplitudeMinter,
     BadCredential,
     Minter,
     MintError,
     NotConfigured,
     Unreachable,
+    WizMinter,
 )
 from bab.service.models import PROVIDER_FOR
 from bab.store import Store, StoreError, Tuple
@@ -192,9 +195,9 @@ class IntegrationBody(BaseModel):
     parent: str | None = Field(default=None, max_length=64)
     # What the vendor is connected with, for a vendor that has no identity of bab's to trust
     # (an MCP server's bearer token, Amplitude's service account, an Atlassian account's
-    # email and API token). Handed to the vendor's minter to keep in the secret store and
-    # nowhere else: never in the ledger, a log line or an answer. Omitted, whatever is kept
-    # stays (a ceiling edit carries none).
+    # email and API token, a Wiz integration's client id and secret). Handed to the vendor's
+    # minter to keep in the secret store and nowhere else: never in the ledger, a log line or
+    # an answer. Omitted, whatever is kept stays (a ceiling edit carries none).
     credential: dict[str, str] | None = Field(default=None, repr=False)
 
 
@@ -224,6 +227,10 @@ class ProbeBody(BaseModel):
     client_id: str | None = Field(default=None, min_length=1, max_length=256)
     client_secret: str | None = Field(default=None, min_length=1, max_length=2048, repr=False)
     region: str | None = Field(default=None, min_length=1, max_length=16)
+    # Wiz: the same two fields, the tenant's data center (us17, eu1) and the toolset its MCP
+    # server is asked for (devops, the default, or core).
+    data_center: str | None = Field(default=None, min_length=1, max_length=16)
+    toolset: str | None = Field(default=None, min_length=1, max_length=16)
     # An MCP server whose app issues its own tokens: where it issues them (`token_url`), the
     # server a token is for (`resource`), and how bab signs in (`sign_in`: identity, its own
     # signed identity, or client_secret with the `client_id` and `client_secret` above).
@@ -291,7 +298,7 @@ MCP_RESPONSE_HEADERS = ("content-type", "mcp-session-id", "cache-control")
 RULES_EVENT_TOOLS = 100
 MCP_PATH = "/mcp"
 # What is carried: any MCP server a room connects, and these vendors' own hosted servers.
-MCP_CARRIED = ("mcp", "amplitude", "github", "datadog", "atlassian")
+MCP_CARRIED = ("mcp", "amplitude", "github", "datadog", "atlassian", "wiz")
 # GitHub's server is asked to read only unless the call comes in on this lane. No other
 # vendor has a lane.
 MCP_WRITE_LANE = "write"
@@ -301,7 +308,8 @@ MCP_LANES = {"github": (MCP_WRITE_LANE,)}
 def carried_address(vendor: str, spec: dict, minter: Minter | None) -> str:
     """Where a carried call goes. A vendor's own hosted server is at the vendor's address
     and nowhere else, whatever the connection says: Datadog's on the site its keys are for
-    (`minter.config()`), Amplitude's in the connection's region. An MCP server a room
+    (`minter.config()`), Amplitude's in the connection's region, Wiz's with the connection's
+    toolset as its query string, which is sent on as written. An MCP server a room
     connects is where the connection says: `url` is its whole address, called as written,
     and a connection kept before the room sent that has only `address`, which lacks its
     last `/mcp`. Empty when nothing says."""
@@ -311,6 +319,8 @@ def carried_address(vendor: str, spec: dict, minter: Minter | None) -> str:
         return ATLASSIAN_MCP_URL
     if vendor == "amplitude":
         return AMPLITUDE_MCP_URLS[AmplitudeMinter.region(spec)]
+    if vendor == "wiz":
+        return f"{WIZ_MCP_URL}?toolset={WizMinter.toolset(spec)}"
     if vendor == "datadog":
         config = getattr(minter, "config", None)
         return DD_MCP_URL.format(site=config().site if config is not None else DD_DEFAULT_SITE)
@@ -344,6 +354,11 @@ def carried_sign_in(vendor: str, lane: str | None, credential: dict) -> dict[str
             return {"Authorization": f"Bearer {token}"}
         basic = base64.b64encode(f"{email}:{token}".encode()).decode()
         return {"Authorization": f"Basic {basic}"}
+    if vendor == "wiz":
+        # Three headers of Wiz's own, all of them or none: the client id, the client secret
+        # and the tenant's data center (`WIZ_SIGN_IN_HEADERS` spells them).
+        values = {header: str(credential.get(field) or "") for field, header in WIZ_SIGN_IN_HEADERS.items()}
+        return values if all(values.values()) else {}
     token = str(credential.get("token") or credential.get("access_token") or "")
     return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -433,7 +448,8 @@ def sign_call(params: dict, fields: dict, agent: str, tool: str, integration: st
 
 
 def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: str, integration: str,
-                  sign: dict | None = None, ruled: bool = True) -> tuple[dict | list | None, bytes]:
+                  sign: dict | None = None, ruled: bool = True,
+                  never: Callable[[str], bool] | None = None) -> tuple[dict | list | None, bytes]:
     """What the carrier answers in the server's place, or None, and the body that goes on.
     `rules` is the connection's `tool_rules`; None is a connection that must have
     them and has none yet, which opens no tool. Only `tools/call` is held to the rules:
@@ -443,7 +459,9 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
     signed (`sign_call`), and one that cannot be signed is refused the same way. The body
     that goes on is the one that came, byte for byte, unless a call in it was signed: then
     it is the signed one, written as JSON again. `ruled` False is a connection that signs
-    and has no rules: every tool is open on it."""
+    and has no rules: every tool is open on it. `never` is the vendor's own word on a tool
+    (a minter's `never_open`): one it names is open to nobody, whatever the rules say and
+    whatever the agent holds, and is asked before the rules are."""
     unread = mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
     try:
         said = json.loads(content, object_pairs_hook=_said_once)
@@ -462,7 +480,9 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
                 params = _field(message, "params")
                 tool = _field(params, "name") if isinstance(params, dict) else None
                 named = isinstance(tool, str) and bool(tool)
-                if not ruled:
+                if named and never is not None and never(tool):
+                    why = f"{tool[:64]} on {integration} is open to no agent"
+                elif not ruled:
                     pass  # nothing to hold the call to
                 elif not named:
                     why = f"{agent} named no tool to call on {integration}"
@@ -1331,7 +1351,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         A set that changes under grants drops the credential cached for it, so the next lease carries
         the new set.
         A `credential` is what a vendor with no identity of bab's to trust is connected with (an MCP
-        server, Amplitude, Atlassian, a vendor whose API the catalogue describes): a reviewer's to hand
+        server, Amplitude, Atlassian, Wiz, a vendor whose API the catalogue describes): a reviewer's to hand
         over, kept by the vendor's minter in the secret store
         and never in the ledger or an answer. Without one, what is kept stays; with one, every lease
         made from the old one is ended. A vendor that keeps none refuses it (422).
@@ -2340,7 +2360,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         agent back, but for one that must have rules.
         Carried: any MCP server a room connects, and the hosted servers of the vendors in
         `MCP_CARRIED`, each signed in to the way it takes (`carried_sign_in`) at the
-        connection's address or the vendor's own (`carried_address`). A lease that names no
+        connection's address or the vendor's own (`carried_address`). A vendor may name
+        tools that are open to no agent (its minter's `never_open`, Wiz's): a `tools/call`
+        for one is answered here whatever the connection's rules say. A lease that names no
         permissions is everything the agent holds there, so a GitHub token is narrowed to
         the agent's levels and its own repository set. GitHub has a second lane, `write`:
         the default lane asks GitHub's server to read only, the `write` lane does not.
@@ -2397,12 +2419,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             if not lease.get("granted") or not sign_in:
                 raise HTTPException(403, f"{agent} holds nothing on {integration}")
             sign = spec.get("sign") if isinstance(spec.get("sign"), dict) else None
+            # A vendor's own word on its tools: one it names is open to nobody (Wiz).
+            never = getattr(minters.get(vendor), "never_open", None)
             ruled = True
             if "tool_rules" in spec:
                 rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}
             elif getattr(minters.get(vendor), "carried_only", False):
                 rules = None  # one account for every agent, and nothing yet says whose tools are whose
-            elif sign:
+            elif sign or never is not None:
                 rules, ruled = None, False
             else:
                 return agent, address, sign_in, None
@@ -2411,7 +2435,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # was granted is every permission the level covers, so a rule that names one
             # of those is met by the level.
             held = list(cat.expanded(lease["granted"]))
-            return agent, address, sign_in, lambda content: refused_calls(content, rules, held, agent, integration, sign, ruled)
+            return agent, address, sign_in, lambda content: refused_calls(
+                content, rules, held, agent, integration, sign, ruled, never)
 
         try:
             agent, address, sign_in, refused = await run_in_threadpool(settle)

@@ -236,6 +236,24 @@ class FakeAmplitude:
                      "scope": form["scope"]}
 
 
+class FakeWiz:
+    """Wiz's token address as the WizMinter's `http` function: one integration, whose client
+    id and secret are answered with a token. A wrong secret is refused in a sentence that
+    repeats it, which a vendor may do and bab must not."""
+
+    def __init__(self, client_id: str = "wiz-client-1", client_secret: str = "wiz-s3cret"):
+        self.client_id, self.client_secret = client_id, client_secret
+        self.calls: list[tuple[str, str, dict, dict]] = []
+
+    def __call__(self, method, url, headers, form):
+        form = dict(form or {})
+        self.calls.append((method, url, dict(headers), form))
+        if (form.get("client_id"), form.get("client_secret")) != (self.client_id, self.client_secret):
+            return 401, {"error": "access_denied",
+                         "error_description": f"Unauthorized for secret {form.get('client_secret')}"}
+        return 200, {"access_token": "wiz-api-token-1", "token_type": "Bearer", "expires_in": 86400}
+
+
 def fake_jwt(claims: dict) -> str:
     """An unsigned JWT with these claims: what the metadata server's identity endpoint answers."""
     import base64
