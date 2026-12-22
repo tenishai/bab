@@ -23,7 +23,8 @@ A vendor can also be data alone. When the catalogue describes the vendor's API
 the toolset is three tools written here once: `api` (what may I call), `read` and `write`.
 Such a vendor's entries say more: the query parameters an agent may send (`params`, with
 `defaults` and `max`), keys dropped from an answer (`omit`), a path read only inside a
-window of time (`window`), a path whose answer is text and not JSON (`text`), and the
+window of time (`window`), a path whose answer is text and not JSON (`text`), the form of
+JSON an entry's calls ask for when it is not plain JSON (`accept`), and the
 changes a permission above the read tier may make (`write`: a method, a path and the one
 shape its body may have). A path of such a vendor may hold `{text}`: one segment an agent
 fills with free text, which it passes beside the path and which is sent encoded, so it is
@@ -59,7 +60,7 @@ from typing import Any
 
 import httpx
 
-from bab.catalogue import Catalogue
+from bab.catalogue import AUTH_HEADERS, Catalogue
 from bab.service.tools import (
     OUTPUT_CAP,
     Call,
@@ -105,8 +106,8 @@ TEXT_TYPES = ("application/json", "application/xml", "application/yaml", "applic
 # opened: where an API keeps credentials, sessions, sign-in factors and admin roles, and
 # where an account's life is changed. A whole segment, in any case: `tokens` is closed,
 # `tokensettings` is another word.
-NEVER_OPENED = ("tokens", "api-tokens", "keys", "secrets", "credentials", "factors", "sessions", "lifecycle",
-                "roles", "authn", "oauth2", "grants")
+NEVER_OPENED = ("tokens", "api-tokens", "keys", "secret", "secrets", "credentials", "factors", "sessions",
+                "lifecycle", "roles", "authn", "oauth2", "grants")
 # Keys whose values are never in an answer, by the key's own name and not the end of a
 # longer one: a name is compared in lower case with `_` and `-` left out, so `client_secret`
 # is also `clientSecret`.
@@ -139,10 +140,17 @@ _SUFFIX_RE = re.compile(r"^(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 _PLACEHOLDER_RE = re.compile(r"^\{[a-z][a-z0-9_]*\}$")
 _BASE_PATH_RE = re.compile(r"^(/[A-Za-z0-9._{}-]+)*$")
 _QUERY_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+# A query parameter of a vendor that is data may end with one name in square brackets, the
+# way some APIs spell a page or a filter (`page[size]`, `filter[state]`). A call of such a
+# vendor carries only the parameters its entry lists, so this is as wide as a catalogue writes.
+_PARAM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}(\[[A-Za-z0-9_.-]{1,63}\])?$")
 _REDACT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
 _ENTRY_KEYS = {"service", "base", "allow", "deny", "redact", "query", "post", "tools", "examples"}
 # What an entry of a vendor that is data may say besides.
-_DATA_KEYS = {"params", "defaults", "max", "omit", "window", "text", "write"}
+_DATA_KEYS = {"params", "defaults", "max", "omit", "window", "text", "write", "accept"}
+# The forms of JSON an entry of such a vendor may ask for (`accept`), a closed set: plain
+# JSON, which is what a call asks for when its entry says nothing, and JSON:API.
+ACCEPTS = ("application/json", "application/vnd.api+json")
 _EXAMPLE_KEYS = {"path", "about", "fields", "query"}
 _DATA_EXAMPLE_KEYS = {"path", "about", "query", "keep", "text"}
 _WINDOW_KEYS = {"path", "from", "to", "default_minutes", "max_minutes", "back_days"}
@@ -211,7 +219,8 @@ class Profile:
     placeholder: str
     sample: str
     hosts: tuple[str, ...]
-    # The credential. The token is sent as `Authorization: <auth> <token>` and nowhere
+    # The credential. The token is sent as `Authorization: <auth> <token>`, or for an
+    # `auth` that is one of catalogue.py `AUTH_HEADERS` as `<auth>: <token>`, and nowhere
     # else. `token_field` is the field of a lease's credential that holds it, and
     # `tie_field` the one that must name the connection the room's row names.
     auth: str
@@ -383,6 +392,7 @@ class Described(Rest):
     windows: tuple[Window, ...] = ()
     texts: tuple[Text, ...] = ()
     writes: tuple[Write, ...] = ()
+    accept: str = ACCEPTS[0]  # the form of JSON its calls ask for
 
 
 @dataclass(frozen=True)
@@ -569,7 +579,7 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
 def _data(profile: Profile, raw: dict, tier: str) -> dict:
     """What an entry of a vendor that is data says besides, as `Described`'s own fields."""
     params = _texts(raw.get("params"), "params")
-    if not all(_QUERY_KEY_RE.match(name) and name.lower() not in profile.never_query
+    if not all(_PARAM_RE.match(name) and name.lower() not in profile.never_query
                and not (profile.form_key and name.lower() == profile.form_key) for name in params) \
             or len(set(params)) != len(params):
         raise _Bad("params must list the query parameters an agent may send, each once, as the "
@@ -621,7 +631,10 @@ def _data(profile: Profile, raw: dict, tier: str) -> dict:
         raise _Bad("write must be a list of {method, path, about, body}")
     if writes and tier == "read":
         raise _Bad("write is for a permission above the read tier: a read permission changes nothing")
-    return {"params": params, "defaults": tuple((k, _scalar(v)) for k, v in defaults.items()),
+    accept = raw.get("accept", ACCEPTS[0])
+    if accept not in ACCEPTS:
+        raise _Bad(f"accept must be one of {', '.join(ACCEPTS)}: the form of JSON the entry's calls ask for")
+    return {"accept": accept, "params": params, "defaults": tuple((k, _scalar(v)) for k, v in defaults.items()),
             "maxima": tuple(maxima.items()), "omit": tuple(key.lower() for key in omit),
             "windows": tuple(read_windows), "texts": tuple(read_texts),
             "writes": tuple(_write(profile, rule, tier, f"write[{i}]") for i, rule in enumerate(writes))}
@@ -1158,7 +1171,7 @@ def _asked(profile: Profile, arguments: dict[str, Any]) -> list[tuple[str, str]]
         raise Invalid(f"query must be an object: the call's query parameters, as the {profile.api} API names them")
     pairs: list[tuple[str, str]] = []
     for key, value in query.items():
-        if not isinstance(key, str) or not _QUERY_KEY_RE.match(key):
+        if not isinstance(key, str) or not (_PARAM_RE if profile.data else _QUERY_KEY_RE).match(key):
             raise Invalid(f"a query key is a parameter name as the {profile.api} API spells it, e.g. "
                           f"{profile.query_examples}")
         if value is None:
@@ -1351,12 +1364,21 @@ def _send(profile: Profile, method: str, url: str, pairs: list[tuple[str, str]],
           accept: str = "application/json", narrow: str | None = None) -> tuple[int, str, bytes]:
     """One request to the vendor: `(status, content type, body)`. No redirect is followed,
     no proxy or other setting is read from the environment, and the answer is read up to
-    `MAX_BYTES`, in `TIMEOUT_SEC` at most. The token is in the Authorization header, after
-    the profile's scheme, and nowhere else; what goes wrong is said by its kind, never with
+    `MAX_BYTES`, in `TIMEOUT_SEC` at most. The token is in one header (`_signed`: the
+    Authorization header after the profile's scheme, or the vendor's own) and nowhere else; what goes wrong is said by its kind, never with
     the request. `accept` is the form of answer asked for, and `narrow` how a caller makes
     one that was too large smaller (None: the profile's): both are for a toolset whose
     answers are not the vendor's API's (tools_k8s)."""
     return _exchange(profile, method, url, pairs, token, body, accept=accept, narrow=narrow)[:3]
+
+
+def _signed(profile: Profile, token: str) -> dict[str, str]:
+    """The one header the token is sent in: `Authorization` after the profile's scheme, or
+    for a vendor that takes its token alone in a header of its own (`AUTH_HEADERS`, a
+    closed set) that header."""
+    if profile.auth in AUTH_HEADERS:
+        return {profile.auth: token}
+    return {"Authorization": f"{profile.auth} {token}"}
 
 
 def _user_agent(profile: Profile, agent: str) -> str:
@@ -1384,8 +1406,7 @@ def _exchange(profile: Profile, method: str, url: str, pairs: list[tuple[str, st
                           timeout=TIMEOUT_SEC) as client:
             request = client.build_request(
                 method, url, params=pairs or None, json=body,
-                headers={"Authorization": f"{profile.auth} {token}", "Accept": accept,
-                         "User-Agent": _user_agent(profile, agent)})
+                headers={**_signed(profile, token), "Accept": accept, "User-Agent": _user_agent(profile, agent)})
             sent = request.url
             if (sent.scheme, sent.host, sent.port, sent.raw_path.split(b"?", 1)[0]) != (
                     "https", wanted.netloc, None, wanted.path.encode()):
@@ -1420,8 +1441,10 @@ def _exchange(profile: Profile, method: str, url: str, pairs: list[tuple[str, st
 
 
 def _json(content_type: str, raw: bytes) -> Any:
-    """The body as JSON, or None when it is not JSON or does not say it is."""
-    if not content_type.lower().startswith("application/json"):
+    """The body as JSON, or None when it is not JSON or does not say it is. A kind that
+    ends `+json` says it is (`application/vnd.api+json`)."""
+    kind = content_type.split(";")[0].strip().lower()
+    if not kind.startswith("application/json") and not (kind.startswith("application/") and kind.endswith("+json")):
         return None
     try:
         return json.loads(raw.decode("utf-8")) if raw.strip() else {}
@@ -1937,7 +1960,7 @@ def read(profile: Profile, call: Call) -> str:
                 raise Failed(f"{profile.api} answered {at.what} with HTTP {status}")
             return _AsText(fitted_text(profile, kind, raw, at, start)), {}, times
         status, kind, raw, headers = _exchange(profile, now.method, address, pairs, lease.token, now.body,
-                                               agent=call.agent)
+                                               accept=getattr(now.rest, "accept", ACCEPTS[0]), agent=call.agent)
         return cleaned(profile, now.rest, answered(profile, status, kind, raw, at, lease.token)), \
             next_cursor(profile, headers), times
 
@@ -2070,7 +2093,7 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
         call.wrote.append(record)
         try:
             status, kind, raw, _ = _exchange(profile, method, address, list(rule.query), lease.token, sent,
-                                             agent=call.agent)
+                                             accept=getattr(rest, "accept", ACCEPTS[0]), agent=call.agent)
         except Refused:
             call.wrote.remove(record)  # refused before it left: nothing was sent
             raise
@@ -2096,13 +2119,16 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
         raise ToolsetError(f"BAB_TOOLS names {vendor}, and the catalogue says nothing of its API (vendors.{vendor}.rest)")
     label = entry.label or vendor
     smaller = said.smaller or "ask for fewer with a smaller limit, or name the keys you need in keep"
-    # Where the token is from. Kept: the connection's own host and the one token a room
-    # handed over. Leased: the vendor's hosts, named whole, and a token its minter makes
+    # Where the token is from. Kept: the one token a room handed over, on the connection's
+    # own host, or on the vendor's hosts named whole when its API is at the same addresses
+    # for every room. Leased: the vendor's hosts, named whole, and a token its minter makes
     # for each lease, so one the vendor no longer takes is asked for again.
+    kept = {"kept_token": True, "not_found": "it is not there, or the connection's token cannot see it"}
     token = ({"sample": "", "hosts": (), "fixed_hosts": said.hosts, "who_field": said.who,
               "not_found": "it is not there, or {who} may not see it"} if said.leased else
+             {"sample": "", "hosts": (), "fixed_hosts": said.hosts, **kept} if said.fixed else
              {"sample": f"acme{said.hosts[0]}", "hosts": said.hosts, "host_field": "host", "host_of": said.host_of,
-              "kept_token": True, "not_found": "it is not there, or the connection's token cannot see it"})
+              **kept})
     profile = Profile(
         vendor=vendor, toolset=vendor, label=label, api=label, noun="connection", lister="api", data=True,
         placeholder="{host}", auth=said.auth, token_field="token", tie_field="",

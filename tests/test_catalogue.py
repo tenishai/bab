@@ -158,6 +158,7 @@ def test_the_rooms_levels_are_full_read_access_and_the_areas_of_each_vendor():
         "gcp": sorted(["gcp_all_read", *(f"gcp_area_{a}_read" for a in AREAS)]),
         "azure": ["azure_all_read"],
         "datadog": ["datadog_all_read"],
+        "fastly": ["fastly_all_read"],
         "atlassian": ["atlassian_all_read", "atlassian_area_confluence_read", "atlassian_area_jira_read"]}
     for vendor, found in levels.items():
         if not found:

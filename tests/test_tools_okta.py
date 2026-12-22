@@ -190,7 +190,7 @@ def with_rest(name: str, entry: dict) -> catalogue.Catalogue:
 
 def test_okta_is_rows_in_the_catalogue_and_no_module():
     cat = catalogue.load("catalogues/room.yaml")
-    assert "okta" not in tools.OWN and tools.described(cat) == ("okta", "gworkspace")
+    assert "okta" not in tools.OWN and tools.described(cat) == ("okta", "gworkspace", "fastly")
     api = cat.vendor("okta").api
     assert (api.scope, api.write_scope, api.auth, api.agent_in_user_agent, api.page_link, api.error_text) == (
         "okta:read", "okta:write", "SSWS", True, ("after",), ("errorSummary",))
@@ -405,12 +405,12 @@ def test_the_minter_is_made_from_the_vendor_block_and_takes_no_name_a_coded_mint
     cat = catalogue.load("catalogues/room.yaml")
     made = default_minters(cat)
     assert type(made["okta"]) is KeptTokenMinter and (made["okta"].name, made["okta"].label) == ("okta", "Okta")
-    assert "okta" not in default_minters() and set(default_minters()) == set(made) - {"okta"}
+    assert "okta" not in default_minters() and set(default_minters()) == set(made) - {"okta", "fastly"}
     # A vendor that has a minter of its own keeps it, whatever the catalogue comes to say.
     described = dataclasses.replace(cat, vendors=tuple(
         dataclasses.replace(v, name="mcp") if v.name == "okta" else v for v in cat.vendors if v.name != "mcp"))
     assert type(default_minters(described)["mcp"]).__name__ == "McpMinter"
-    assert set(kept_token_minters(cat)) == {"okta"} and kept_token_minters(None) == {}
+    assert set(kept_token_minters(cat)) == {"okta", "fastly"} and kept_token_minters(None) == {}
     with pytest.raises(ValueError, match="says nothing of its API in the catalogue"):
         KeptTokenMinter(cat.vendor("gcp"))
 
@@ -601,7 +601,7 @@ def test_the_system_log_is_its_own_permission_and_is_read_inside_a_window_the_to
     assert len(r.okta.sent) == sent and r.leases()[0]["permissions"] == [READ]
 
 
-NEVER = ("tokens", "api-tokens", "keys", "secrets", "credentials", "factors", "sessions", "lifecycle", "roles", "authn",
+NEVER = ("tokens", "api-tokens", "keys", "secret", "secrets", "credentials", "factors", "sessions", "lifecycle", "roles", "authn",
          "oauth2", "grants")
 
 

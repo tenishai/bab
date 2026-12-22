@@ -37,10 +37,11 @@ env:
   # gateway lane (POST /leases/for-agent) accepts.
   BAB_GATEWAY_SERVICE_ACCOUNT: liminal/liminal
   # Optional, none by default: the tools bab serves itself at /tools/<name>,
-  # comma separated (aws, gcp, k8s, okta). They take the agent's token as a gateway forwards
+  # comma separated (aws, gcp, k8s, okta, fastly). They take the agent's token as a gateway forwards
   # it, so BAB_PROXY_TOKEN_AUDIENCE must name that gateway's audience.
   # okta has no module: it is made from the catalogue (vendors.okta.rest), and its
-  # card is listed only once an Okta connection is saved with its token.
+  # card is listed only once an Okta connection is saved with its token. fastly is
+  # made the same way (vendors.fastly.rest), from a Fastly connection's token.
   # BAB_TOOLS_WORKERS is how many tool calls run at once (default 8).
   # BAB_TOOLS: aws,gcp,k8s,okta
   # BAB_TOOLS_WORKERS: "8"

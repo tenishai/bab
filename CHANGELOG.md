@@ -6,6 +6,65 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Fastly is a toolset made from the catalogue, with no code of its own.** Name `fastly`
+  in `BAB_TOOLS` and bab serves it at `/tools/fastly` with the three tools every such
+  vendor has: `api`, `read` and `write`. A Fastly connection is one API token, which bab
+  keeps and uses in its own tools alone, as it does Okta's.
+  - `fastly_all_read` ("Full read access") is the level over the five reads below.
+  - `fastly_services_read` opens services, their versions and what a version is made of:
+    backends, domains and whether each points at Fastly, health checks, headers,
+    conditions, directors, cache and request settings, response objects, gzip, settings,
+    and ACLs and dictionaries by name. A backend's client key and Fastly's `publish_key`
+    are left out of every answer, and so is the text of VCL and snippets.
+  - `fastly_vcl_read` opens a version's custom VCL and snippets, one by name or all of
+    them, and the VCL Fastly generates. It is a permission of its own because VCL holds
+    whatever a person wrote into it.
+  - `fastly_tls_read` opens TLS subscriptions, certificates, domains and activations.
+  - `fastly_stats_read` opens traffic statistics for every service or for one, by field,
+    by region and by month, and the account's usage.
+  - `fastly_account_read` opens the account the connection is for and the user its token
+    belongs to.
+  - `fastly_purge_write` (mutate tier) holds the one change there is: a purge of one
+    surrogate key on one service, `POST service/<id>/purge/<key>`. The service's id must
+    be an id, and the key is sent as one segment of the address whatever it says. It
+    reads nothing. Each purge is a `tool.wrote` event with the rule's path and Fastly's
+    status, never the key.
+  - Left closed: API tokens, logging endpoints, the items of a dictionary, the entries of
+    an ACL, secret stores, people other than the token's own user, a purge of a whole
+    service, a purge by address, and every other change. No VCL is uploaded and no
+    version is made, edited or activated.
+  - Each call's User-Agent is `bab-tools agent/<name>`.
+- **A described vendor can have one address for every room.** `connect: {keep: [token]}`
+  with no `host` is a kept token for a vendor whose `hosts` are named whole, as a leased
+  vendor's are (`Api.fixed`). Such a connection has no host of its own: nothing of its
+  settings is read as one, the token is kept alone, and a lease's credential is `{token}`.
+  A `connect` that names a `host` is held exactly as before.
+- **A described vendor can take its token in a header of its own.** `auth` is one of
+  `AUTH_SCHEMES` (`Bearer`, `SSWS`), sent after `Authorization` as before, or one of
+  `AUTH_HEADERS` (`Fastly-Key`), a header the token is sent in alone. Both sets are
+  closed, so a catalogue cannot name a header itself.
+- **An entry of a described vendor can ask for JSON:API.** `accept` is `application/json`
+  (what an entry that says nothing asks for) or `application/vnd.api+json`, and a query
+  parameter such an entry lists may end with one name in square brackets (`page[size]`,
+  `filter[state]`). An answer whose content type is `application/<name>+json` is read as
+  the JSON it is.
+
+### Changed
+
+- **A path segment named `secret` is never opened by a toolset made from the catalogue**,
+  beside `secrets` and the others, whatever a row says.
+- **Install notes: what a room does for Fastly to work.**
+  - **What a room sends for Fastly.** `PUT /integrations/{id}` with `vendor: fastly` and
+    `credential: {"token": "<the API token>"}`. No host is sent. bab needs its secret
+    store named (`BAB_SERO_*`) to keep the token; without one the save is answered 409.
+  - The token is the outer wall. One made with Fastly's read-only scope changes nothing
+    whatever is granted here; a room that wants agents to purge gives it the purge scope
+    too.
+  - Add `fastly` to `BAB_TOOLS` to turn the toolset on. It is off by default, and its card
+    is in `GET /tools/cards` only once a Fastly connection is saved with its token.
+
 ## [0.4.50] - 2026-12-22
 
 ### Added
