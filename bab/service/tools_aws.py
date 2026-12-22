@@ -11,8 +11,9 @@ Four things are settled here, before AWS, because a sentence reads better than a
 AccessDenied:
 
 - reading data (an object's bytes, a secret's value, a table's rows) is not sent:
-  the minter's own deny list, `DATA_PLANE_DENY`;
-- an action that returns a credential is not sent;
+  the minter's own deny lists, `DATA_PLANE_DENY` and `READ_ONLY_DATA`;
+- an action that returns a credential is not sent (`CREDENTIAL_READS` here and the
+  minter's `READ_ONLY_CREDENTIALS`);
 - an action that is not a read is sent only when the lease holds a permission above
   the read tier;
 - a lease is used only when its permissions carry IAM actions, or one of them is a level,
@@ -31,7 +32,14 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from bab.service.minters import DATA_PLANE_DENY, MintError, area_scope, session_policy
+from bab.service.minters import (
+    DATA_PLANE_DENY,
+    READ_ONLY_CREDENTIALS,
+    READ_ONLY_DATA,
+    MintError,
+    area_scope,
+    session_policy,
+)
 from bab.service.tools import (
     Call,
     Failed,
@@ -248,9 +256,9 @@ def outside_areas(service: str, action: str, account: str, limits: Areas) -> Ref
 def gate(service: str, action: str, account: str, changes: bool, limits: Areas | None = None) -> None:
     """Settle here what is not sent to AWS at all. `limits` is what `areas` answered for
     the lease: with areas held, a service outside them stops here."""
-    if _matches(service, action, DATA_PLANE_DENY):
+    if _matches(service, action, (*DATA_PLANE_DENY, *READ_ONLY_DATA)):
         raise Refused(f"{service}:{action} reads data, not configuration; no permission in the room allows it")
-    if _matches(service, action, CREDENTIAL_READS):
+    if _matches(service, action, (*CREDENTIAL_READS, *READ_ONLY_CREDENTIALS)):
         raise Refused(f"{service}:{action} hands back a credential; no permission in the room allows it")
     if not is_read(service, action) and not changes:
         raise Refused(f"{service}:{action} is not a read, and you hold only read permissions on {account}; "
