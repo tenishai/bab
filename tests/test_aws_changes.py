@@ -323,7 +323,7 @@ def iam(monkeypatch):
     """IAM as the minter's one read of it: the policies attached to a role. Every role
     carries the policy for changes unless a test says otherwise."""
     ATTACHED.clear()
-    ATTACHED["RoomAccess"] = ["ReadOnlyAccess", "bab-changes"]
+    ATTACHED.update({name: ["ReadOnlyAccess", "bab-changes"] for name in ("RoomAccess", "BabSpoke")})
 
     def attached(credential, role_name):
         found = ATTACHED[role_name]
@@ -903,3 +903,31 @@ def test_a_custom_change_is_made_on_its_own_session_and_a_reviewer_may_narrow_it
     stale = {"where": {"action": ["iam:CreateUser"], "resource": ["*"]}}
     assert aws_scopes.FAMILY.statement(ROOM.action(CUSTOM).shape, stale) is None
     assert aws_scopes.FAMILY.opens({}, ROOM.action(CUSTOM).shape, stale) == []
+
+
+@pytest.mark.parametrize("spec,role,hops", [(FLAT, FLAT["role_arn"], 1), (SPOKE, SPOKE["spoke_role_arn"], 2)])
+def test_a_session_bab_makes_for_itself_is_held_to_one_action_on_either_path(spec, role, hops):
+    """Reading a list and reading a role's attached policies: each is a brief session with
+    nobody behind it, whose policy allows that one action. Under an organization the hop
+    into the hub carries none, and the session on the account's role does."""
+    calls = []
+    minter = sts(calls)
+    listing = Catalogue.from_dict(shaped()).action("aws_dns_change").shape.dimension("zone").listing
+    made = aws_changes.scope_credential(minter, "aws-prod", spec, listing)
+    assert set(made) == {"aws_access_key_id", "aws_secret_access_key", "aws_session_token"} and len(calls) == hops
+    kind, to, name, seconds, policy, managed = calls[-1]
+    assert (to, name, seconds, managed) == (role, "bab-list", 900, None)
+    assert policy == {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["route53:ListHostedZones"], "Resource": ["*"]}]}
+    assert [c[4] is None for c in calls[:-1]] == [True] * (hops - 1) and kind == ("assume-role" if hops == 2 else "web-identity")
+    # Whether the role carries the policy for changes: yes, no, or it cannot be told. Asked once and used again.
+    calls.clear()
+    assert aws_changes.accepts(minter, spec, "bab-changes") is True and aws_changes.accepts(minter, spec, "bab-changes") is True
+    assert len(calls) == hops and calls[-1][2] == "bab-changes" and calls[-1][4]["Statement"] == [
+        {"Effect": "Allow", "Action": ["iam:ListAttachedRolePolicies"], "Resource": [role]}]
+    assert aws_changes.accepts(minter, spec, "another-name") is False
+    ATTACHED[role.rsplit("/", 1)[1]] = MintError("AWS refused listing the role's policies: AccessDenied")
+    assert aws_changes.accepts(sts([]), spec, "bab-changes") is None
+    # A minter that cannot say, and a room that names no policy, are asked nothing.
+    assert aws_changes.accepts(object(), spec, "bab-changes") is None and aws_changes.accepts(minter, spec, "") is None
+    assert aws_changes.account_of(spec) == ("111111111111", "aws") and aws_changes.account_of({}) == ("", "aws")
