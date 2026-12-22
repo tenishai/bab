@@ -6,6 +6,40 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A clone token for an agent that runs its own code.** `github-clone` is the fourth
+  toolset `BAB_TOOLS` can name, served at `/tools/github-clone`. It has one tool,
+  `clone_token`, opened by `github_repos_read`: a GitHub token an agent gives git to clone
+  with over HTTPS. The answer is `username` (always `x-access-token`), `token`, `host`,
+  `access` (`read`), `expires_at`, one sentence of `usage`, and `repositories`
+  (`{count, names}`: how many the token opens and the first hundred by full name, asked of
+  GitHub with the token itself; when GitHub does not list them the token is still
+  answered, with a `note`).
+  - The lease behind it names Read alone, whatever else the agent holds on the
+    connection, so the token reads the repositories of the agent's GitHub connection and
+    changes nothing. The lease's ledger row says `via: tools` and the task `git clone`.
+  - An agent that holds Read on more than one GitHub connection names one as
+    `integration`.
+  - The token is in the answer and in no log line, event or ledger row.
+  - The card is listed once there is a GitHub connection and bab can read the app's id,
+    installation id and key.
+  - To install: add `github-clone` to `BAB_TOOLS`. It is off by default.
+- **A toolset can say whom it is for.** `Toolset.audience` is told to the room in the
+  card's labels (`{"vendor": "github", "audience": "own-code"}`), and bab holds it too:
+  for an agent the toolset is not for, `tools/list` answers no tools and a call is
+  refused in one sentence, on record like every refusal. `github-clone` is the one
+  toolset with an audience, `own-code`.
+- **The topology says which agents run their own code.** An agent's entry in
+  `PUT /topology`, and in the file `bab sync topology` reads, may carry `own_code: true`
+  (left out, it is false). It is kept on the agent's row; an `agents` table from an older
+  bab gains the column at start.
+- **A tool's lease can name its permissions and its task.**
+  `call.lease(integration, fresh=False, permissions=None, task=None)`: with `permissions`
+  the lease is for those alone, and `task` is written on its ledger row. The few seconds
+  the tools keep a lease are kept apart for each set of named permissions, so a lease on
+  everything an agent holds is never the answer to a call that named its permissions.
+
 ## [0.4.47] - 2026-12-22
 
 ### Added

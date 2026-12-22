@@ -706,9 +706,9 @@ def test_a_toolset_is_made_from_the_catalogue_with_write_only_where_a_permission
     reads = rest.toolset_for(described(write={**PEOPLE, "examples": []}, block={**BLOCK, "write_scope": ""}), "acme")
     assert [t.name for t in reads.tools] == ["api", "read"]
     # A name that is neither a module's nor a vendor the catalogue describes is the error it was.
-    with pytest.raises(ToolsetError, match="^BAB_TOOLS names 'jira'; the toolsets bab has are: acme, aws, gcp, k8s$"):
+    with pytest.raises(ToolsetError, match="^BAB_TOOLS names 'jira'; the toolsets bab has are: acme, aws, gcp, github-clone, k8s$"):
         tools.load(("jira",), cat)
-    with pytest.raises(ToolsetError, match="^BAB_TOOLS names 'acme'; the toolsets bab has are: aws, gcp, k8s$"):
+    with pytest.raises(ToolsetError, match="^BAB_TOOLS names 'acme'; the toolsets bab has are: aws, gcp, github-clone, k8s$"):
         tools.load(("acme",))
     for cat, says in (
             (acme(), "BAB_TOOLS names acme, and the catalogue says nothing of its API (vendors.acme.rest)"),

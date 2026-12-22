@@ -244,6 +244,9 @@ class TopologyAgent(BaseModel):
     team: str = Field(min_length=1, max_length=100)
     namespace: str | None = Field(default=None, max_length=63)
     service_account: str | None = Field(default=None, max_length=253)
+    # The agent runs its own code: the room does not build it. What a toolset whose
+    # audience is `own-code` is held to (tools.py `mount`).
+    own_code: bool = False
 
 
 class TopologyRoot(BaseModel):
@@ -1207,7 +1210,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         connected with a credential a room hands over: one is kept for a connection of it.
         For a vendor whose minter makes a token for each lease and keeps nothing: there is
         a connection of it, and the minter says it has what a lease is made with
-        (`can_lease`)."""
+        (`can_lease`: Google Workspace's address pattern, GitHub's app id, installation id
+        and key)."""
         minter = minters.get(vendor)
         has, can = getattr(minter, "has_credential", None), getattr(minter, "can_lease", None)
         if has is None and can is None:
@@ -1217,6 +1221,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         if has is not None:
             return any(has(iid) for iid in ids)
         return bool(ids) and bool(can())
+
+    def own_code(agent: str) -> bool:
+        """Does the room's topology say `agent` runs its own code? What a toolset whose
+        audience is `own-code` asks before it lists a tool or runs one. An agent the
+        topology does not name is not one."""
+        with ledger.session() as s:
+            row = s.get(AgentRow, agent)
+        return bool(row is not None and row.own_code)
 
     def prune_calls(now: datetime) -> None:
         """Delete the `tool.called` rows older than `Settings.tool_call_days`, at most every
@@ -1523,8 +1535,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             for a in topology.agents(topo):
                 keep.add(a["name"])
                 row = s.get(AgentRow, a["name"]) or AgentRow(name=a["name"], team=a["team"], updated_at=now)
-                row.team, row.namespace, row.service_account, row.updated_at = (
-                    a["team"], a["namespace"], a["service_account"], now)
+                row.team, row.namespace, row.service_account, row.own_code, row.updated_at = (
+                    a["team"], a["namespace"], a["service_account"], a["own_code"], now)
                 s.add(row)
             gone = [r for r in s.scalars(select(AgentRow)) if r.name not in keep]
             for r in gone:
@@ -2596,7 +2608,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     tools_forget.append(mount_tools(
         app, tuple(toolsets), proxied_agent=proxied_agent if proxy_verifier is not None else None,
         console=console_caller, lease_for=lease_for, forget_live=forget_live, ledger=ledger, cat=cat,
-        now=settings.now, workers=settings.tools_workers, called=record_calls, connected=connected))
+        now=settings.now, workers=settings.tools_workers, called=record_calls, connected=connected,
+        own_code=own_code))
 
     _ = Verdict  # re-exported through /check's verdict values
     # Once at start: a new release may carry a catalogue with permissions the connections

@@ -4,7 +4,8 @@ Shape (a YAML file, Gojira's /api/v1/topology, or the body the room PUTs to
 /topology; all the same):
 
   teams:  [{name: platform-infra}]
-  agents: [{name: atlas, team: platform-infra, namespace: atlas, service_account: agent-atlas}]
+  agents: [{name: atlas, team: platform-infra, namespace: atlas, service_account: agent-atlas},
+           {name: echo, team: platform-infra, own_code: true}]
   rooms:  [{name: acme, team: platform-infra}]
 
 The sync owns two relations: `team` (agent -> team) and `owner` (team -> root).
@@ -14,6 +15,8 @@ relation would delete those links on its next run (seen live, #19).
 
 An agent's `namespace` and `service_account` say which pod identity is that
 agent. They are optional; without them the agent is its service account's name.
+`own_code: true` says the agent runs its own code (the room does not build it); left
+out, it is false.
 """
 
 from __future__ import annotations
@@ -44,12 +47,14 @@ def tuples(topo: dict, cat: Catalogue) -> Iterable[Tuple]:
 
 
 def agents(topo: dict) -> list[dict]:
-    """The agent entries, normalised: name, team, namespace, service_account (the last two may be None)."""
+    """The agent entries, normalised: name, team, namespace, service_account (those two may
+    be None) and own_code (true only when the entry says `true`)."""
     out = []
     for a in topo.get("agents") or ():
         out.append({"name": str(a["name"]), "team": str(a["team"]),
                     "namespace": (str(a["namespace"]) if a.get("namespace") else None),
-                    "service_account": (str(a["service_account"]) if a.get("service_account") else None)})
+                    "service_account": (str(a["service_account"]) if a.get("service_account") else None),
+                    "own_code": a.get("own_code") is True})
     return out
 
 

@@ -28,8 +28,9 @@ def test_topology_owns_teams_and_root_ownership_only(cat):
                    Tuple("team:platform-infra", "owner", "project:acme-platform-prod")}
     assert topology.relations(cat) == {"team", "owner"}
     assert topology.agents(topo) == [
-        {"name": "atlas", "team": "platform-infra", "namespace": "atlas", "service_account": "agent-atlas"},
-        {"name": "echo", "team": "platform-infra", "namespace": None, "service_account": None}]
+        {"name": "atlas", "team": "platform-infra", "namespace": "atlas", "service_account": "agent-atlas",
+         "own_code": False},
+        {"name": "echo", "team": "platform-infra", "namespace": None, "service_account": None, "own_code": False}]
 
 
 def test_reconcile_owns_its_relations_only():
