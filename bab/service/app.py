@@ -335,9 +335,15 @@ def carried_sign_in(vendor: str, lane: str | None, credential: dict) -> dict[str
         api_key, app_key = str(credential.get("dd_api_key") or ""), str(credential.get("dd_app_key") or "")
         return {"DD_API_KEY": api_key, "DD_APPLICATION_KEY": app_key} if api_key and app_key else {}
     if vendor == "atlassian":
+        # A user account's email and API token go together as Basic; a service account's
+        # key has no email beside it and goes as a Bearer.
         email, token = str(credential.get("email") or ""), str(credential.get("token") or "")
+        if not token:
+            return {}
+        if not email:
+            return {"Authorization": f"Bearer {token}"}
         basic = base64.b64encode(f"{email}:{token}".encode()).decode()
-        return {"Authorization": f"Basic {basic}"} if email and token else {}
+        return {"Authorization": f"Basic {basic}"}
     token = str(credential.get("token") or credential.get("access_token") or "")
     return {"Authorization": f"Bearer {token}"} if token else {}
 
