@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.50] - 2026-12-22
+
 ### Added
 
 - **Atlassian by a service account's key.** An Atlassian connection is kept as a user
