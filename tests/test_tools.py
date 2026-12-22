@@ -333,6 +333,10 @@ def test_whoami_reads_what_the_agent_holds_and_calls_nothing(one):
     ("kms", "GenerateDataKeyWithoutPlaintext", "reads data, not configuration"),
     ("sts", "AssumeRole", "hands back a credential"),
     ("ecr", "GetAuthorizationToken", "hands back a credential"),
+    # What AWS's ReadOnlyAccess opens beyond configuration is settled here as well.
+    ("dax", "Scan", "reads data, not configuration"),
+    ("codecommit", "GetFile", "reads data, not configuration"),
+    ("ec2", "GetPasswordData", "hands back a credential"),
     ("ecs", "UpdateService", "is not a read, and you hold only read permissions on aws-prod"),
 ])
 def test_what_is_settled_before_aws_is_a_sentence_and_a_ledger_event(one, service, action, says):

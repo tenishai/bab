@@ -49,6 +49,13 @@ NO_DATA = ('{"Sid": "BabNoData", "Effect": "Deny", "Action": ["s3:GetObject", "s
            '"kinesis:GetRecords", "kinesis:GetShardIterator", "athena:GetQueryResults", "athena:GetQueryResultsStream", '
            '"rds-data:ExecuteStatement", "rds-data:BatchExecuteStatement", "redshift-data:GetStatementResult", '
            '"timestream-query:Query", "lambda:GetFunction", "lambda:GetLayerVersion"], "Resource": "*"}')
+
+
+def _no_data(*more: str) -> str:
+    """The Deny with the entries a session's Allow can reach added after the ones every session carries."""
+    return NO_DATA.replace('], "Resource"', "".join(f', "{m}"' for m in more) + '], "Resource"')
+
+
 READ_ONLY = [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}]
 AREAS = ("compute", "networking", "data", "security", "observability", "cost", "account")
 WRITES = ["aws_ecs_update_service", "aws_ec2_stop_instances"]
@@ -73,8 +80,9 @@ def _held(cat, names):
 
 def test_the_session_policy_with_no_level_held_is_what_it_was():
     """Byte for byte: the text sent for permissions held by their own names did not change
-    when levels came. The second case is every AWS read at once, by its length and digest
-    as the release before made it."""
+    when levels came. The second case is every AWS read at once, by its length and digest:
+    the release before made it 3,809 characters, and it is one entry longer since, the
+    Windows password that `ec2:Get*` reaches (`ec2:GetPasswordData`)."""
     import hashlib
 
     from bab.service.minters import policy_arns, policy_text
@@ -87,22 +95,37 @@ def test_the_session_policy_with_no_level_held_is_what_it_was():
     assert policy_arns(held) == []
     reads = [a for a in cat.for_vendor("aws") if a.tier == "read" and not a.level]
     text = policy_text(session_policy(reads))
-    assert (len(reads), len(text)) == (43, 3809)
-    assert hashlib.sha256(text.encode()).hexdigest() == "929e883c286f1e1ce7bc19a62ec743c93780d0f20a69b302c69e674bfb240469"
-    assert (len(policy_text(session_policy(reads[:19]))), len(policy_text(session_policy(reads[:20])))) == (2009, 2097)
+    assert (len(reads), len(text)) == (43, 3832) and '"lambda:GetLayerVersion", "ec2:GetPasswordData"]' in text
+    assert hashlib.sha256(text.encode()).hexdigest() == "9132f27475fe526a585edfb059a37726d7bbf22a7356af114f342c8d0bf1de41"
+    assert (len(policy_text(session_policy(reads[:19]))), len(policy_text(session_policy(reads[:20])))) == (2032, 2120)
     assert policy_text(None) == "" and policy_arns(reads) == []
 
 
 def test_a_level_is_awss_read_only_policy_by_name_and_a_short_inline_policy():
     """Exact text of the inline policy and the managed policy named beside it, for each
     shape of what an agent may hold with a level."""
-    from bab.service.minters import area_scope, policy_arns, policy_text
+    from bab.service.minters import (
+        READ_ONLY_CREDENTIALS,
+        READ_ONLY_DATA,
+        area_scope,
+        data_deny,
+        policy_arns,
+        policy_text,
+    )
 
     cat = catalogue.load("catalogues/room.yaml")
     cost = ("budgets:*", "ce:*", "compute-optimizer:*", "cur:*", "pricing:*")
+    # Under Full read access the Allow is all of ReadOnlyAccess, so the Deny names every store and
+    # credential that policy opens; under an area, the ones on a service the area opens.
+    everything = _no_data(*READ_ONLY_DATA, *READ_ONLY_CREDENTIALS)
+    assert '"es:ESHttp*"' in everything and '"dax:Scan"' in everything and '"codecommit:GitPull"' in everything
+    assert '"cognito-identity:GetCredentials*"' in everything and '"ec2:GetPasswordData"' in everything
+    assert data_deny(_held(cat, ["aws_area_data_read"]))[-3:] == [
+        "dynamodb:GetRecords", "dynamodb:ReadDataForReplication", "dynamodb:SearchVectors"]
+    compute = _no_data("ecr:GetDownloadUrlForLayer", "ecr:GetAuthorizationToken", "ec2:GetPasswordData")
     for names, text in (
             # Full read access: the Deny on data and nothing else. The Allow is the managed policy.
-            (["aws_all_read"], _policy(NO_DATA)),
+            (["aws_all_read"], _policy(everything)),
             # One area: everything outside its services is denied.
             (["aws_area_cost_read"], _policy(NO_DATA, _areas(*cost))),
             # Two areas: one list, in order.
@@ -114,16 +137,16 @@ def test_a_level_is_awss_read_only_policy_by_name_and_a_short_inline_policy():
              _policy(_allow("ecs:UpdateService"), NO_DATA, _areas(*cost, "ecs:UpdateService"))),
             # A write on a service the area already opens adds nothing to the Deny.
             (["aws_area_compute_read", "aws_ecs_update_service"],
-             _policy(_allow("ecs:UpdateService"), NO_DATA,
+             _policy(_allow("ecs:UpdateService"), compute,
                      _areas("autoscaling:*", "ec2:*", "ecr:*", "ecs:*", "eks:*", "elasticloadbalancing:*", "lambda:*"))),
             # An area and a read still held by its own name: that read's actions, and no more of its service.
             (["aws_area_cost_read", "aws_xray_read"],
              _policy(_allow("xray:BatchGetTraces", "xray:Get*", "xray:List*"), NO_DATA,
                      _areas(*cost, "xray:BatchGetTraces", "xray:Get*", "xray:List*"))),
             # Full read access and a write: the write alone is allowed here.
-            (["aws_all_read", "aws_ec2_stop_instances"], _policy(_allow("ec2:StopInstances"), NO_DATA)),
+            (["aws_all_read", "aws_ec2_stop_instances"], _policy(_allow("ec2:StopInstances"), everything)),
             # Full read access beside an area is full read access.
-            (["aws_area_cost_read", "aws_all_read"], _policy(NO_DATA))):
+            (["aws_area_cost_read", "aws_all_read"], _policy(everything))):
         held = _held(cat, names)
         assert policy_text(session_policy(held)) == text, names
         assert policy_arns(held) == READ_ONLY, names
@@ -147,9 +170,9 @@ def test_no_level_makes_an_inline_policy_longer_than_sts_takes():
     sizes = {"everything": size(["aws_all_read"]), **{a: size([f"aws_area_{a}_read"]) for a in AREAS},
              "all seven": size(every), "all seven and both writes": size([*every, *WRITES]),
              "everything and both writes": size(["aws_all_read", *WRITES])}
-    assert sizes == {"everything": 860, "compute": 1022, "networking": 996, "data": 1093, "security": 1079,
-                     "observability": 967, "cost": 997, "account": 1070, "all seven": 1638,
-                     "all seven and both writes": 1749, "everything and both writes": 971}
+    assert sizes == {"everything": 1768, "compute": 1104, "networking": 996, "data": 1177, "security": 1079,
+                     "observability": 967, "cost": 997, "account": 1070, "all seven": 1804,
+                     "all seven and both writes": 1915, "everything and both writes": 1879}
     assert POLICY_MAX == 2048 and max(sizes.values()) <= POLICY_MAX
     # Every level the catalogue has, alone and with every write, stays under it.
     writes = [a.name for a in cat.for_vendor("aws") if a.tier != "read"]
@@ -272,13 +295,13 @@ def test_too_many_separate_permissions_for_one_session_is_a_sentence_and_sts_is_
     reads = [a for a in cat.for_vendor("aws") if a.tier == "read" and not a.level]
     calls = []
     said = ("sherlock holds too many separate AWS permissions on aws-prod for one session: together they make a session "
-            "policy of 2,097 characters and AWS takes 2,048. Asking for Full read access, or for an area, replaces "
+            "policy of 2,120 characters and AWS takes 2,048. Asking for Full read access, or for an area, replaces "
             "them with one permission")
     with caplog.at_level(logging.INFO, logger="bab.service.minters"), pytest.raises(MintError) as refused:
         _sts(calls).mint("sherlock", "aws-prod", FLAT, reads[:20], 3600)
     assert str(refused.value) == said and calls == []
     assert caplog.records[0].getMessage() == (
-        "aws session policy for sherlock on aws-prod: 2097 characters inline (STS takes 2048), 0 managed")
+        "aws session policy for sherlock on aws-prod: 2120 characters inline (STS takes 2048), 0 managed")
     # One fewer fits, and is sent as it always was.
     assert _sts(calls).mint("sherlock", "aws-prod", FLAT, reads[:19], 3600).handle == {}
     assert len(calls) == 1

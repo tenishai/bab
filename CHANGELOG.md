@@ -46,6 +46,22 @@ All notable changes to bab are documented here. The format follows
 
 ### Changed
 
+- **An AWS session's Deny on data is read from AWS's own ReadOnlyAccess policy.** The
+  list every session carries (`DATA_PLANE_DENY`) is joined by two more, taken from the
+  policy as AWS publishes it (v193): `READ_ONLY_DATA`, the contents of the stores that
+  policy opens (DynamoDB streams and DAX, OpenSearch documents, SimpleDB, Keyspaces,
+  S3 Tables, S3 Vectors and directory-bucket sessions, Kinesis Video, Glacier job
+  output, HealthLake, Kendra and Bedrock retrieval, CodeCommit files, container layers
+  and CodeArtifact packages, WorkMail messages), and `READ_ONLY_CREDENTIALS`, the reads
+  that hand back a credential (registry tokens, Cognito identity credentials, a Connect
+  federation token, Lightsail bucket keys, an instance's Windows password, AppSync API
+  keys). A session carries the entries its Allow can reach (`data_deny`): all of them
+  under Full read access, the ones on an area's services under an area, and for a
+  permission held by its own name only what one of its actions matches, which today is
+  `ec2:GetPasswordData` beside `ec2:Get*`. The `aws` toolset settles the same lists
+  before AWS, with the sentences it already uses. Inline lengths as sent: Full read
+  access 1,768 characters, one area 967 to 1,177, all seven areas 1,804, all seven and
+  both writes 1,915; STS takes 2,048.
 - A read of a service that only a permission's changes name is answered as a service no
   permission opens, where it named the permission that holds the changes.
 

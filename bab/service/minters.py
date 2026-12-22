@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import fnmatch
 import json
 import logging
 import os
@@ -205,6 +206,28 @@ DATA_PLANE_DENY = (
     "rds-data:ExecuteStatement", "rds-data:BatchExecuteStatement", "redshift-data:GetStatementResult",
     "timestream-query:Query", "lambda:GetFunction", "lambda:GetLayerVersion",
 )
+# The rest of what AWS's own ReadOnlyAccess opens that is not configuration, read from the
+# policy itself (version v193 of 2026-12-09, 3,325 action patterns): the contents of the
+# stores the list above does not name, source and package contents, mail, and the reads
+# that hand back a credential. A session carries the entries its Allow can reach
+# (`data_deny`): all of them under Full read access, an area's services under an area, and
+# for a permission held by its own name only what one of its actions matches. Read again
+# from the policy when AWS adds a store; an entry may use `*` anywhere in the action name.
+READ_ONLY_DATA = (
+    "s3-object-lambda:GetObject*", "s3express:CreateSession", "s3tables:GetTableData", "s3vectors:*Vectors",
+    "dynamodb:GetRecords", "dynamodb:ReadDataForReplication", "dynamodb:SearchVectors",
+    "dax:*GetItem", "dax:Query", "dax:Scan", "sdb:Select", "sdb:GetAttributes", "cassandra:Select", "es:ESHttp*",
+    "kinesisvideo:Get*", "glacier:GetJobOutput", "healthlake:ReadResource", "healthlake:Search*",
+    "kendra:Query", "bedrock:*Retrieve*", "bedrock:GetAgentMemory",
+    "codecommit:GitPull", "codecommit:GetBlob", "codecommit:GetFile",
+    "ecr:GetDownloadUrlForLayer", "codeartifact:GetPackageVersionAsset", "codeartifact:ReadFromRepository",
+    "workmail:GetRawMessageContent",
+)
+READ_ONLY_CREDENTIALS = (
+    "ecr:GetAuthorizationToken", "codeartifact:GetAuthorizationToken",
+    "cognito-identity:GetCredentials*", "cognito-identity:GetOpenIdToken*",
+    "connect:GetFederationToken", "lightsail:GetBucketAccessKeys", "ec2:GetPasswordData", "appsync:ListApiKeys",
+)
 
 
 # A level is leased as AWS's own read-only policy, passed to STS by name, with a short
@@ -240,6 +263,33 @@ def area_scope(permissions: list[Action]) -> tuple[str, ...] | None:
     return (*(f"{service}:*" for service in services), *apart)
 
 
+def _reaches(allowed: str, entry: str) -> bool:
+    """Whether an allowed action pattern can match anything a deny entry names. Action
+    names are compared without case, as IAM does. Two patterns that both carry `*` on one
+    service are taken to meet: an entry too many costs characters, one too few costs the wall."""
+    allowed, entry = allowed.lower(), entry.lower()
+    if _prefix(allowed) not in ("*", _prefix(entry)):
+        return False
+    if "*" not in entry:
+        return fnmatch.fnmatchcase(entry, allowed)
+    return "*" in allowed or fnmatch.fnmatchcase(allowed, entry)
+
+
+def data_deny(permissions: list[Action]) -> list[str]:
+    """The actions a session for these permissions is denied whatever else it holds:
+    `DATA_PLANE_DENY` always, then each entry of `READ_ONLY_DATA` and
+    `READ_ONLY_CREDENTIALS` the session's Allow can reach. Under Full read access that is
+    every one, since the Allow is all of ReadOnlyAccess; under areas, the ones on a service
+    the areas open or that a permission held apart names; with no level, the ones an action
+    of a held permission matches."""
+    more = (*READ_ONLY_DATA, *READ_ONLY_CREDENTIALS)
+    if any(p.level == "all" for p in permissions):
+        return [*DATA_PLANE_DENY, *more]
+    scope = area_scope(permissions)
+    allowed = scope if scope is not None else sorted({a for p in permissions for a in (p.extra.get("iam") or [])})
+    return [*DATA_PLANE_DENY, *(e for e in more if any(_reaches(a, e) for a in allowed))]
+
+
 def policy_arns(permissions: list[Action], partition: str = "aws") -> list[dict]:
     """The managed policies a session for these permissions is given by name: AWS's own
     ReadOnlyAccess when a level is held, none otherwise."""
@@ -252,7 +302,7 @@ def session_policy(permissions: list[Action]) -> dict | None:
     """The inline IAM session policy that narrows the role to the granted permissions.
     Each permission's `extra.iam` lists its IAM actions; a permission without one
     adds nothing, and if none has one the role's own policy is the only wall. Every
-    policy carries the data-plane Deny: a lease is for configuration and listings.
+    policy carries the data-plane Deny (`data_deny`): a lease is for configuration and listings.
 
     With a level held (`permissions` is then the lease's expanded list) the Allow is AWS's
     own ReadOnlyAccess, named beside this policy (`policy_arns`), so this one stays short
@@ -260,7 +310,7 @@ def session_policy(permissions: list[Action]) -> dict | None:
     everything outside them (`area_scope`); and an Allow only for what the managed policy
     does not carry or the level does not cover, which is a write, or a read still held by
     its own name."""
-    deny = {"Sid": "BabNoData", "Effect": "Deny", "Action": list(DATA_PLANE_DENY), "Resource": "*"}
+    deny = {"Sid": "BabNoData", "Effect": "Deny", "Action": data_deny(permissions), "Resource": "*"}
     if not any(p.level for p in permissions):
         actions = sorted({a for p in permissions for a in (p.extra.get("iam") or [])})
         if not actions:
