@@ -61,6 +61,116 @@ class Action:
 
 VENDOR_KINDS = ("cloud", "service")
 
+# ---- a vendor's API, said as data (`vendors.<name>.rest`) --------------------------
+# How a token is sent: `Authorization: <scheme> <token>`. A closed set.
+AUTH_SCHEMES = ("Bearer", "SSWS")
+API_KEYS = ("scope", "write_scope", "about", "hosts", "connect", "auth", "agent_in_user_agent", "page", "error_text")
+# A host that is never a vendor's, whatever a catalogue or a connection says: this machine,
+# a name inside a cluster or a private network. A suffix may not end with one of these, and
+# neither may a host.
+CLOSED_HOSTS = (".svc", ".local", ".internal", ".localhost")
+_SCOPE = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,31}$")
+# A suffix a connection's host must end with: at least two names after its leading dot, the
+# last of them letters, so no suffix is a whole top-level domain or the end of an address
+# written in numbers.
+_HOST_SUFFIX = re.compile(r"^(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\.[a-z]{2,24}$")
+_HOST_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+_FIELD = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_CURSOR_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+ABOUT_MAX = 600
+
+
+@dataclass(frozen=True)
+class Api:
+    """What a catalogue says a vendor's API is like, read and checked: enough for a toolset
+    to be built from the vendor's permissions with no code of the vendor's own
+    (bab/service/rest.py `toolset_for`) and for a connection's token to be kept
+    (bab/service/minters.py `KeptTokenMinter`).
+
+    `scope` is what a gateway asks of an agent for the toolset and `write_scope` for its one
+    tool that changes things ("" when none is said); `about` is the toolset in a sentence.
+    `hosts` are the suffixes a connection's host must end with, each with its leading dot.
+    `keep` names the fields of the credential a room hands over, and `host` the key of the
+    connection's settings that holds its host. `auth` is how the token is sent.
+    `agent_in_user_agent` puts the calling agent's name in each call's User-Agent.
+    A next page is named by the `Link` header's `rel="next"`, from which only the query
+    parameters in `page_link` are lifted, or by the body key `page_token`. `error_text` is
+    where the vendor's own sentence is in the body of an error, as a path of keys."""
+
+    scope: str
+    write_scope: str
+    about: str
+    hosts: tuple[str, ...]
+    keep: tuple[str, ...]
+    host: str
+    auth: str
+    agent_in_user_agent: bool = False
+    page_link: tuple[str, ...] = ()
+    page_token: str = ""
+    error_text: tuple[str, ...] = ()
+
+    def host_of(self, value) -> str | None:
+        """`value` when it is a host of this vendor's and nothing more: exactly one name
+        before one of the suffixes, in lower case. Anything else is None: a scheme, a port,
+        a user, a path, an address written in numbers, a name with a dot in it."""
+        if not isinstance(value, str) or value.endswith(CLOSED_HOSTS) or value.rsplit(".", 1)[-1].isdigit():
+            return None
+        for suffix in self.hosts:
+            if value.endswith(suffix) and _HOST_LABEL.fullmatch(value[:-len(suffix)]):
+                return value
+        return None
+
+
+def _api(vname: str, raw: dict) -> Api:
+    """`vendors.<vname>.rest` as an `Api`. Each thing wrong with it is one line."""
+    def bad(said: str) -> CatalogueError:
+        return CatalogueError(f"vendor {vname!r}: rest {said}")
+
+    unknown = sorted(set(map(str, raw)) - set(API_KEYS))
+    if unknown:
+        raise bad(f"has a key nothing reads: {unknown[0]} (it takes {', '.join(API_KEYS)})")
+    scope, write_scope = raw.get("scope"), raw.get("write_scope") or ""
+    if not isinstance(scope, str) or not _SCOPE.match(scope):
+        raise bad("scope must be the scope a gateway asks for, e.g. acme:read")
+    if not isinstance(write_scope, str) or (write_scope and not _SCOPE.match(write_scope)) or write_scope == scope:
+        raise bad("write_scope must be a scope of its own, e.g. acme:write")
+    about = raw.get("about")
+    if not isinstance(about, str) or not about.strip() or len(about) > ABOUT_MAX:
+        raise bad(f"about must say what the toolset is, in at most {ABOUT_MAX} characters")
+    hosts = raw.get("hosts")
+    if not isinstance(hosts, list) or not hosts or not all(
+            isinstance(h, str) and _HOST_SUFFIX.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
+        raise bad("hosts must each be a suffix with its leading dot and at least two names, e.g. .example.com, "
+                  "and none inside a cluster or a private network")
+    connect = raw.get("connect")
+    if not isinstance(connect, dict) or set(map(str, connect)) != {"keep", "host"}:
+        raise bad("connect must be {keep, host}: the credential fields a room hands over, and the key of a "
+                  "connection's settings that holds its host")
+    if connect["keep"] != ["token"]:
+        raise bad("connect.keep must be [token]: one token is what is kept for such a vendor")
+    if not isinstance(connect["host"], str) or not _FIELD.match(connect["host"]):
+        raise bad("connect.host must name a key of a connection's settings, e.g. domain")
+    auth = raw.get("auth")
+    if auth not in AUTH_SCHEMES:
+        raise bad(f"auth must be one of {', '.join(AUTH_SCHEMES)}")
+    named = raw.get("agent_in_user_agent", False)
+    if not isinstance(named, bool):
+        raise bad("agent_in_user_agent must be true or false")
+    page = raw.get("page") or {}
+    link, token = (page.get("link"), page.get("token")) if isinstance(page, dict) else (None, None)
+    if (not isinstance(page, dict) or set(map(str, page)) - {"link", "token"} or (link is not None and token is not None)
+            or (link is not None and not (isinstance(link, list) and link and all(
+                isinstance(n, str) and _CURSOR_NAME.match(n) for n in link)))
+            or (token is not None and not (isinstance(token, str) and _CURSOR_NAME.match(token)))):
+        raise bad("page must be {link: [the query parameters lifted from the Link header's next]} or "
+                  "{token: the body key that holds the next page's token}")
+    error_text = raw.get("error_text") or ""
+    if not isinstance(error_text, str) or (error_text and not all(_CURSOR_NAME.match(k) for k in error_text.split("."))):
+        raise bad("error_text must be the key of the vendor's own sentence in an error, e.g. error.message")
+    return Api(scope=scope, write_scope=write_scope, about=about.strip(), hosts=tuple(hosts), keep=("token",),
+               host=connect["host"], auth=auth, agent_in_user_agent=named, page_link=tuple(link or ()),
+               page_token=token or "", error_text=tuple(error_text.split(".")) if error_text else ())
+
 
 @dataclass(frozen=True)
 class Vendor:
@@ -73,9 +183,11 @@ class Vendor:
     label: str = ""
     account: str = ""  # cloud only: "account" | "project" | "subscription"
     # What the vendor's API is like, for a toolset that is built from the catalogue
-    # (bab/service/rest.py): the mapping under `vendors.<name>.rest`, kept as it was
-    # written. Nothing in this module reads it, and no route shows it.
+    # (bab/service/rest.py): the mapping under `vendors.<name>.rest` as it was written, and
+    # `api`, the same read and checked (None for a vendor that says nothing). No route
+    # shows either.
     rest: dict = field(default_factory=dict)
+    api: Api | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +320,7 @@ class Catalogue:
             if not isinstance(rest, dict):
                 raise CatalogueError(f"vendor {vname!r}: rest must be a mapping")
             vendors.append(Vendor(str(vname), kind, str(spec.get("label") or vname), str(spec.get("account") or ""),
-                                  dict(rest)))
+                                  dict(rest), _api(str(vname), rest) if rest else None))
         log.debug("catalogue: %d levels, %d actions, %d vendors", len(resources), len(actions), len(vendors))
         return cls(resources, tuple(actions), tuple(tiers), tuple(vendors))
 

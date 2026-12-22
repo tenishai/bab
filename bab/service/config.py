@@ -108,4 +108,4 @@ def build_app():
                         reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"), tools_workers=_workers(),
                         tool_call_days=_days())
     return create_app(store, cat, ledger, agent_verifier(), ConsoleAuth(_required("BAB_CONSOLE_TOKEN")),
-                      default_minters(), settings, proxy_verifier=proxy_verifier(), toolsets=own_toolsets(cat))
+                      default_minters(cat), settings, proxy_verifier=proxy_verifier(), toolsets=own_toolsets(cat))

@@ -4,6 +4,11 @@ Google Cloud is held to what it did before by tests/test_gcp_golden.py. Here a m
 vendor, with its own host suffix, placeholder, auth scheme, credential fields and words,
 is read through the same functions: what a profile says is what decides, and nothing
 of Google's is left in the path.
+
+The second half is a vendor that is data alone: a made-up one whose API the catalogue
+describes (`vendors.<name>.rest`), read by `toolset_for`. What is held here is what the
+catalogue may say and how each wrong shape is refused; tests/test_tools_okta.py holds a
+real vendor's rows on the wire.
 """
 
 import dataclasses
@@ -365,7 +370,7 @@ def test_an_answer_is_json_or_one_sentence_with_the_vendors_own_words_from_where
             (403, {"errorSummary": "tok-1 may not list users"}, "application/json", Failed,
              "Acme refused directory users on acme-prod (org-77, acme_directory_read, Read-only admin): <token> may not list users"),
             (404, {}, "application/json", Failed,
-             "directory users was not found on acme-prod: the resource is not there, or the path or the location is wrong"),
+             "directory users was not found on acme-prod: it is not there, or the path is wrong"),
             (429, {}, "application/json", Failed, "Acme's rate limit was reached; wait before asking again"),
             (400, {"errorSummary": "bad filter for tok-1"}, "application/json", Invalid,
              "Acme could not read directory users: bad filter for <token>"),
@@ -425,15 +430,483 @@ def test_a_window_is_read_on_the_profiles_clock():
         assert says in str(exc.value)
 
 
-# ---- the catalogue's own word for a vendor's API -----------------------------------
+# ---- what the engine needs for a vendor that is data: each part by itself ----------
 
-def test_a_vendor_may_carry_what_its_api_is_like_and_nothing_reads_it_yet():
-    said = {"hosts": [".acme.example"], "auth": "SSWS", "anything": {"else": 1}}
-    cat = acme(vendors={"acme": {"kind": "service", "label": "Acme", "rest": said}, "plain": {"kind": "cloud"}})
-    assert cat.vendor("acme").rest == said and cat.vendor("acme").rest is not said
-    assert cat.vendor("plain").rest == {} and cat.vendor("nowhere").rest == {}
-    assert catalogue.load("catalogues/room.yaml").vendor("gcp").rest == {}
+def test_a_kept_token_the_vendor_does_not_take_is_not_asked_for_again_and_a_403_has_a_sentence_of_its_own():
+    kept = dataclasses.replace(ACME, kept_token=True, forbidden=None, not_found="it is not there")
+    cat = acme()
+    asked = []
+
+    def taking(where, fresh=False):
+        asked.append(fresh)
+        return {"credential": {"acme_token": "tok-1", "acme_org": "org-77"}}
+
+    lease = rest.Lease(kept, dataclasses.replace(calling([], cat), lease=taking), {"id": "acme-prod"}, "org-77")
+    at = rest._at(calling([], cat), "directory users", lease, "acme_directory_read")
+
+    def once(status, body):
+        return lambda: rest.answered(kept, status, "application/json", json.dumps(body).encode(), at, "tok-1")
+
+    with pytest.raises(Failed) as exc:
+        lease.ask(once(401, {"errorSummary": "Invalid token provided"}))
+    assert type(exc.value) is Failed and exc.value.outcome == "denied" and asked == [False]
+    assert str(exc.value) == ("Acme did not accept the token kept for acme-prod: it was revoked or has ended. An admin "
+                              "can replace it by saving the connection again with a new token")
+    # A profile with no function of its own for a 403 says the vendor's words, cut short,
+    # with the token taken out of them.
+    with pytest.raises(Failed) as exc:
+        once(403, {"errorSummary": "tok-1 may not do this " + "x" * 600})()
+    said = str(exc.value)
+    assert exc.value.outcome == "denied" and "tok-1" not in said
+    assert said.startswith("Acme refused directory users on acme-prod: <token> may not do this xxx")
+    assert said.endswith("x. The room allowed the call, so this is what the token kept for acme-prod may do at Acme; "
+                         "an admin can tell") and len(said) < rest.SAID_MAX + 200
+    with pytest.raises(Failed, match="^Acme refused directory users on acme-prod: it did not say why. The room"):
+        once(403, {})()
+    with pytest.raises(Failed, match="^directory users was not found on acme-prod: it is not there$"):
+        once(404, {})()
+    # A lease that is made for the call is still asked for once more, in the words it had.
+    with pytest.raises(rest.Expired, match="^the hour's lease on acme-prod ended mid-call; try again$"):
+        rest.answered(ACME, 401, "application/json", b"{}", at, "tok-1")
+
+
+def test_what_is_never_opened_is_a_whole_segment_or_a_glob_and_a_word_inside_another_is_not_it():
+    words = dataclasses.replace(ACME, never_data=(), never_credential=(), never_credential_ends=(),
+                                never_open=("tokens", "API-Tokens", "users/*/factors"))
+    for path in ("tokens", "users/ada/tokens", "users/ada/Tokens/t1", "api-tokens/x", "users/ada/factors",
+                 "users/ada/FACTORS"):
+        assert rest._never_kind(words, path) == "closed", path
+        with pytest.raises(Refused) as exc:
+            rest.never(words, "directory", path)
+        assert str(exc.value) == (f"directory {path} is closed on Acme whatever a permission says; "
+                                  "no permission in the room allows it")
+    for path in ("tokensettings", "users/ada/mytokens", "users/tokens-old", "groups/g/factors", "users/a/b/factors"):
+        assert rest._never_kind(words, path) is None, path
+    # Google Cloud's are still parts of a word: `:verb` is not a segment.
+    assert rest._never_kind(tools_gcp.GCP, "secrets/s/versions/1:access") == "data"
+    assert rest._never_kind(tools_gcp.GCP, "tokens") is None
+    # An entry that names one is refused when the catalogue is read.
+    with pytest.raises(ToolsetError, match="allow 'users/\\*/tokens' names a call that is never sent"):
+        rest.rules(words, acme({**DIRECTORY, "allow": ["users/*/tokens"], "post": [], "examples": []}))
+
+
+def test_the_next_page_is_the_named_parameters_of_the_link_header_and_never_its_address():
+    paged = dataclasses.replace(ACME, page_link=("after",))
+
+    def lifted(*links):
+        return rest.next_cursor(paged, httpx.Headers([("link", link) for link in links]))
+
+    assert lifted('<https://api.acme.example/v1/users?limit=2>; rel="self"',
+                  '<https://api.acme.example/v1/users?after=00u2&limit=2>; rel="next"') == {"after": "00u2"}
+    # One header with both, another host, other parameters beside the cursor: the cursor alone.
+    assert lifted('<https://a.example/x?limit=2>; rel="self", <https://evil.example/steal?after=abc_1-2&token=t&limit=9>; '
+                  'rel="next"') == {"after": "abc_1-2"}
+    assert lifted('<https://api.acme.example/v1/users?after=x>; rel=next') == {"after": "x"}
+    for links in (('<https://api.acme.example/v1/users?after=x>; rel="prev"',),
+                  ('<https://api.acme.example/v1/users?cursor=x>; rel="next"',),
+                  ('<https://api.acme.example/v1/users?after=a%20b>; rel="next"',),
+                  ('<https://api.acme.example/v1/users?after=a&after=b>; rel="next"',),
+                  (f'<https://api.acme.example/v1/users?after={"a" * (rest.CURSOR_MAX + 1)}>; rel="next"',),
+                  ()):
+        assert lifted(*links) == {}, links
+    # A profile that pages by a body token lifts nothing from a header.
+    assert rest.next_cursor(ACME, httpx.Headers({"link": '<https://x.example/?after=1>; rel="next"'})) == {}
+
+
+def test_a_request_can_hand_back_its_headers_and_name_the_agent_it_is_for(monkeypatch):
+    vendor = Vendor(httpx.Response(200, json=[], headers={"link": '<https://x.example/?after=1>; rel="next"'}))
+    monkeypatch.setattr(rest, "TRANSPORT", httpx.MockTransport(vendor))
+    url = "https://api.acme.example/v1/orgs/org-77/users"
+    status, kind, raw, headers = rest._exchange(ACME, "GET", url, [], "tok-1", None, agent="ledger")
+    assert (status, json.loads(raw), headers["link"]) == (200, [], '<https://x.example/?after=1>; rel="next"')
+    # What every toolset sent before is what `_send` still sends and returns.
+    assert rest._send(ACME, "GET", url, [], "tok-1", None) == (status, kind, raw)
+    assert [r.headers["user-agent"] for r in vendor.sent] == ["bab-tools-test", "bab-tools-test"]
+    named = dataclasses.replace(ACME, agent_in_user_agent=True)
+    for agent, says in (("ledger", "bab-tools-test agent/ledger"), ("Le dger\r\nX-Evil: 1", "bab-tools-test agent/unnamed"),
+                        ("", "bab-tools-test agent/unnamed")):
+        rest._exchange(named, "GET", url, [], "tok-1", None, agent=agent)
+        assert vendor.sent[-1].headers["user-agent"] == says
+
+
+def test_keys_are_dropped_hidden_by_their_own_name_and_kept_by_their_dotted_path():
+    answer = {"id": 1, "_links": {"self": "x"}, "settings": {"app": {"a": 1}, "signOn": {}, "other": 2},
+              "items": [{"_links": {}, "name": "n", "Settings": {"App": 1}}]}
+    assert rest.omitted(answer, ("_links", "settings.app", "settings.signon")) == {
+        "id": 1, "settings": {"other": 2}, "items": [{"name": "n", "Settings": {}}]}
+    secrets = {"password": "p", "Password": "p", "rootPassword": "kept", "passwordPolicy": {"minLength": 8},
+               "clientSecret": "s", "client-secret": "s", "API_KEY": "k", "idToken": "t", "tokens": [1],
+               "nested": [{"private_key": "pk", "secretary": "Ada"}]}
+    assert rest.hidden(secrets, rest.ALWAYS_REDACTED) == {
+        "password": rest.REDACTED, "Password": rest.REDACTED, "rootPassword": "kept", "passwordPolicy": {"minLength": 8},
+        "clientSecret": rest.REDACTED, "client-secret": rest.REDACTED, "API_KEY": rest.REDACTED, "idToken": rest.REDACTED,
+        "tokens": [1], "nested": [{"private_key": rest.REDACTED, "secretary": "Ada"}]}
+    assert rest.ALWAYS_REDACTED == ("password", "secret", "client_secret", "private_key", "access_token", "refresh_token",
+                                    "id_token", "api_key")
+    person = {"id": "u1", "status": "ACTIVE", "profile": {"login": "ada", "email": "a@x", "phones": [{"n": 1}]}, "x": 1}
+    keys = rest._keep({"keep": ["id", "profile.login", "profile.phones", "profile.phones.n", "missing.key"]})
+    assert rest.kept(person, keys) == {"id": "u1", "profile": {"login": "ada", "phones": [{"n": 1}]}}
+    assert rest.kept(person, ()) == person and rest._keep({}) == () and rest.kept("text", keys) == "text"
+    for bad in ("id", ["id", 5], ["a b"], ["x"] * (rest.KEEP_MAX + 1)):
+        with pytest.raises(Invalid, match="^keep must be a list of at most 40 dotted keys to keep from each item"):
+            rest._keep({"keep": bad})
+
+
+def test_a_list_too_long_for_a_turn_is_cut_to_whole_items_and_the_next_page_is_not_named():
+    short = {"items": [{"id": 1}], "count": 1, "next": {"after": "x"}}
+    assert json.loads(rest.fitted_list(ACME, short)) == short
+    long = {"items": [{"id": n, "name": "x" * 150} for n in range(900)], "count": 900, "window": {"since": "a"},
+            "next": {"after": "page-2"}}
+    text = rest.fitted_list(ACME, long)
+    cut = json.loads(text)
+    assert len(text) <= tools.OUTPUT_CAP and "next" not in cut and cut["truncated"] is True and cut["window"] == {"since": "a"}
+    assert 0 < cut["count"] < 900 and cut["items"] == long["items"][:cut["count"]]
+    assert cut["note"] == (f"the answer was too long: it is cut to the first {cut['count']} of 900 items and the next "
+                           "page is not named; ask for fewer with limit")
+    # One item that is itself too long is not cut in half.
+    huge = json.loads(rest.fitted_list(ACME, {"items": [{"text": "x" * tools.OUTPUT_CAP}], "count": 1}))
+    assert (huge["items"], huge["count"], huge["truncated"]) == ([], 0, True)
+
+
+def test_a_window_can_have_its_own_width_and_its_own_names_for_the_two_times():
+    def read(arguments, **how):
+        return rest.window(ACME, arguments, 7, default=30, widest=120, start_key="since", end_key="until", **how)
+
+    assert read({}) == ("2026-10-27T11:30:00Z", "2026-10-27T12:00:00Z", 30)
+    assert read({"since": "2026-10-27T09:00:00Z"}) == ("2026-10-27T09:00:00Z", "2026-10-27T09:30:00Z", 30)
+    assert read({"since": "2026-10-27T10:00:00Z", "until": "2026-10-27T12:00:00Z"})[2] == 120
+    for arguments, says in (
+            ({"since": "2026-10-27T09:00:00Z", "until": "2026-10-27T12:00:00Z"},
+             ("a window is at most 120 minutes wide: ask for 2026-10-27T09:00:00Z to 2026-10-27T11:00:00Z, then the next "
+             "in another call")),
+            ({"since": "2026-10-19T09:00:00Z"}, ("a window starts at most 7 days back, which is as long as Acme keeps "
+                                                "these; the earliest since is 2026-10-20T12:00:00Z")),
+            ({"since": "2026-10-28T00:00:00Z"}, "since must be in the past; it is 2026-10-27T12:00:00Z now"),
+            ({"since": "2026-10-27T11:00:00Z", "until": "2026-10-27T10:00:00Z"},
+             "until must be after since, e.g. since 2026-12-01T01:18:00Z until 2026-12-01T01:30:00Z"),
+            ({"until": "soon"}, "until must be a time in UTC such as 2026-12-01T01:18:00Z")):
+        with pytest.raises(Invalid) as exc:
+            read(arguments)
+        assert str(exc.value) == says
+
+
+# ---- a vendor that is data alone: what its catalogue may say ------------------------
+
+BLOCK = {"scope": "acme:read", "write_scope": "acme:write", "about": "Acme through the room's permissions.",
+         "hosts": [".acme.example", ".acme-eu.example"], "connect": {"keep": ["token"], "host": "site"}, "auth": "Bearer",
+         "agent_in_user_agent": True, "page": {"link": ["cursor"]}, "error_text": "error.detail"}
+ID = "^[a-z0-9]{4,12}$"
+PEOPLE = {"service": "acme", "base": "https://{host}/v2", "allow": ["people", "people/*", "audit"],
+          "params": ["q", "limit", "cursor", "from", "to"], "defaults": {"limit": 20}, "max": {"limit": 100},
+          "omit": ["_links"],
+          "window": [{"path": "audit", "from": "from", "to": "to", "default_minutes": 30, "max_minutes": 120, "back_days": 7}],
+          "examples": [{"path": "people", "about": "Everyone.", "query": {"q": "ada"}, "keep": ["id", "name"]}]}
+RENAME = {"method": "PATCH", "path": "people/*", "segment": ID, "about": "Rename a person.",
+          "body": {"schema": {"type": "object", "required": ["name"], "properties": {
+              "name": {"type": "string", "maxLength": 80}, "tags": {"type": "array", "maxItems": 3, "items": {"enum": ["a", "b"]}},
+              "active": {"type": "boolean"}, "rank": {"type": "integer"}}}}}
+MEMBERS = {"service": "acme", "base": "https://{host}/v2", "write": [
+    RENAME, {"method": "PUT", "path": "teams/*/people/*", "segment": ID, "about": "Add a person to a team.", "body": "none"},
+    {"method": "POST", "path": "people/*/welcome", "segment": ID, "about": "Send the welcome.", "body": {"fixed": {"send": True}}}]}
+
+
+def described(read=None, write=None, *, block=None, tier="mutate") -> Catalogue:
+    """A catalogue that describes Acme's API, with a read permission and one above it."""
+    return Catalogue.from_dict({
+        "resources": ["room", "integration"],
+        "vendors": {"acme": {"kind": "service", "label": "Acme", "rest": BLOCK if block is None else block}},
+        "actions": [{"name": "acme_people_read", "tier": "read", "vendor": "acme", "extra": {"rest": [read or PEOPLE]}},
+                    {"name": "acme_people_write", "tier": tier, "vendor": "acme", "extra": {"rest": [write or MEMBERS]}}]})
+
+
+def test_a_vendor_says_what_its_api_is_like_and_the_catalogue_reads_and_keeps_it():
+    cat = described()
+    api = cat.vendor("acme").api
+    assert cat.vendor("acme").rest == BLOCK and api == catalogue.Api(
+        scope="acme:read", write_scope="acme:write", about="Acme through the room's permissions.",
+        hosts=(".acme.example", ".acme-eu.example"), keep=("token",), host="site", auth="Bearer", agent_in_user_agent=True,
+        page_link=("cursor",), page_token="", error_text=("error", "detail"))
+    paged = described(block={**BLOCK, "page": {"token": "next"}, "agent_in_user_agent": False}).vendor("acme").api
+    assert (paged.page_link, paged.page_token, paged.agent_in_user_agent) == ((), "next", False)
+    assert cat.vendor("nowhere").api is None and acme().vendor("acme").api is None
+    shipped = catalogue.load("catalogues/room.yaml")
+    assert shipped.vendor("gcp").api is None and [v.name for v in shipped.vendors if v.api] == ["okta"]
     with pytest.raises(CatalogueError, match="vendor 'acme': rest must be a mapping"):
         acme(vendors={"acme": {"rest": ["hosts"]}})
-    # Reading the catalogue's entries does not depend on it.
-    assert rest.rules(ACME, cat) == rest.rules(ACME, acme())
+
+
+@pytest.mark.parametrize("changed,says", [
+    ({"anything": 1}, ("has a key nothing reads: anything (it takes scope, write_scope, about, hosts, connect, auth, "
+                      "agent_in_user_agent, page, error_text)")),
+    ({"scope": "read"}, "scope must be the scope a gateway asks for, e.g. acme:read"),
+    ({"write_scope": "acme:read"}, "write_scope must be a scope of its own, e.g. acme:write"),
+    ({"about": ""}, "about must say what the toolset is, in at most 600 characters"),
+    ({"hosts": []}, "hosts must each be a suffix with its leading dot and at least two names"),
+    ({"hosts": ["acme.example"]}, "hosts must each be a suffix with its leading dot and at least two names"),
+    ({"hosts": [".example"]}, "hosts must each be a suffix with its leading dot and at least two names"),
+    ({"hosts": [".0.1"]}, "hosts must each be a suffix with its leading dot and at least two names"),
+    ({"hosts": [".acme.svc"]}, "and none inside a cluster or a private network"),
+    ({"hosts": [".svc.cluster.local"]}, "and none inside a cluster or a private network"),
+    ({"hosts": [".acme.internal"]}, "and none inside a cluster or a private network"),
+    ({"connect": {"keep": ["token"]}}, "connect must be {keep, host}"),
+    ({"connect": {"keep": ["user", "password"], "host": "site"}}, "connect.keep must be [token]"),
+    ({"connect": {"keep": ["token"], "host": "The Site"}}, "connect.host must name a key of a connection's settings"),
+    ({"auth": "Basic"}, "auth must be one of Bearer, SSWS"),
+    ({"agent_in_user_agent": "yes"}, "agent_in_user_agent must be true or false"),
+    ({"page": {"link": []}}, "page must be {link: [the query parameters lifted from the Link header's next]} or"),
+    ({"page": {"link": ["after"], "token": "next"}}, "page must be {link:"),
+    ({"page": {"follow": True}}, "page must be {link:"),
+    ({"error_text": ["error"]}, "error_text must be the key of the vendor's own sentence in an error"),
+])
+def test_a_vendor_block_that_is_the_wrong_shape_is_one_line_when_the_catalogue_is_read(changed, says):
+    with pytest.raises(CatalogueError) as exc:
+        described(block={**BLOCK, **changed})
+    assert str(exc.value).startswith("vendor 'acme': rest ") and says in str(exc.value) and "\n" not in str(exc.value)
+
+
+def test_a_connections_host_is_one_name_before_a_suffix_the_vendor_declares_and_nothing_else():
+    api = described().vendor("acme").api
+    for host in ("room.acme.example", "room-2.acme-eu.example", "0.acme.example"):
+        assert api.host_of(host) == host
+    for host in ("acme.example", ".acme.example", "a.b.acme.example", "Room.acme.example", "room.acme.example.",
+                 "room.acme.example:443", "user@room.acme.example", "https://room.acme.example", "room.acme.example/x",
+                 "room.acme.example.evil.example", "evil.example", "room.acme.exampleX", "localhost", "room", "127.0.0.1",
+                 "[::1]", "room.svc", "room.svc.cluster.local", "room.internal", "-a.acme.example", "a b.acme.example",
+                 "a_b.acme.example", "", None, 7, ["room.acme.example"]):
+        assert api.host_of(host) is None, host
+    # Whatever a block was made to say, a name inside a cluster is not a vendor's host.
+    inside = dataclasses.replace(api, hosts=(".acme.svc", ".cluster.local", ".0.0.1"))
+    assert [inside.host_of(h) for h in ("room.acme.svc", "room.cluster.local", "127.0.0.1")] == [None, None, None]
+
+
+def test_a_toolset_is_made_from_the_catalogue_with_write_only_where_a_permission_holds_a_rule():
+    cat = described()
+    made = rest.toolset_for(cat, "acme")
+    (loaded,) = tools.load(("acme",), cat)
+    assert (loaded.card(), loaded.listed()) == (made.card(), made.listed()) and tools.described(cat) == ("acme",)
+    assert (made.name, made.vendor, made.scope, made.description, made.needs_connection) == (
+        "acme", "acme", "acme:read", "Acme through the room's permissions.", True)
+    assert [(t.name, t.permissions, t.risk, t.scope) for t in made.tools] == [
+        ("api", ("*",), "low", None), ("read", ("*",), "low", None),
+        ("write", ("acme_people_write",), "write", "acme:write")]
+    card = made.card()
+    assert {k: v for k, v in card.items() if k != "tools"} == {
+        "handler": "acme", "description": "Acme through the room's permissions.", "required_scope": "acme:read",
+        "labels": {"vendor": "acme"}}
+    assert [{k: v for k, v in t.items() if k != "description"} for t in card["tools"]] == [
+        {"name": "api", "permissions": ["*"], "risk": "low"}, {"name": "read", "permissions": ["*"], "risk": "low"},
+        {"name": "write", "permissions": ["acme_people_write"], "risk": "write", "required_scope": "acme:write"}]
+    assert made.tool("read").input_schema["required"] == ["path"] and "service" not in made.tool("read").input_schema["properties"]
+    # No permission with a write rule: two tools, and no scope for a change is needed.
+    reads = rest.toolset_for(described(write={**PEOPLE, "examples": []}, block={**BLOCK, "write_scope": ""}), "acme")
+    assert [t.name for t in reads.tools] == ["api", "read"]
+    # A name that is neither a module's nor a vendor the catalogue describes is the error it was.
+    with pytest.raises(ToolsetError, match="^BAB_TOOLS names 'jira'; the toolsets bab has are: acme, aws, gcp, k8s$"):
+        tools.load(("jira",), cat)
+    with pytest.raises(ToolsetError, match="^BAB_TOOLS names 'acme'; the toolsets bab has are: aws, gcp, k8s$"):
+        tools.load(("acme",))
+    for cat, says in (
+            (acme(), "BAB_TOOLS names acme, and the catalogue says nothing of its API (vendors.acme.rest)"),
+            (described(block={**BLOCK, "write_scope": ""}),
+             ("BAB_TOOLS names acme, and the catalogue cannot serve it: acme_people_write holds a write rule and "
+             "vendors.acme.rest names no write_scope")),
+            (dataclasses.replace(described(), actions=()),
+             "BAB_TOOLS names acme, and no Acme permission in the catalogue says what it opens (extra.rest)")):
+        with pytest.raises(ToolsetError) as exc:
+            rest.toolset_for(cat, "acme")
+        assert str(exc.value) == says
+
+
+@pytest.mark.parametrize("entry,says", [
+    ({"base": "https://api.acme.example/v2"}, ("base must be https://{host} and a plain path with no query: the host is "
+                                              "the connection's own, ending .acme.example or .acme-eu.example")),
+    ({"base": "https://{host}.evil.example/v2"}, "base must be https://{host} and a plain path"),
+    ({"base": "https://{host}/v2/{host}"}, "base must be https://{host} and a plain path"),
+    ({"base": "http://{host}/v2"}, "base must be https://{host} and a plain path"),
+    ({"fields": ["id"]}, "has a key this toolset does not read: fields"),
+    ({"params": ["q", "q"]}, "params must list the query parameters an agent may send, each once"),
+    ({"params": "q"}, "params must be a list of text"),
+    ({"params": ["a b"]}, "params must list the query parameters an agent may send"),
+    ({"defaults": {"sort": "name"}}, "defaults must be a mapping of a listed query parameter"),
+    ({"max": {"limit": "many"}}, "max must be a mapping of a listed query parameter to the largest whole number"),
+    ({"max": {"expand": 5}}, "max must be a mapping of a listed query parameter"),
+    ({"defaults": {"limit": 500}}, "a default must be a whole number no larger than the max of the same parameter"),
+    ({"omit": ["a b"]}, "omit must list key names, or the dotted end of a key path, e.g. settings.app"),
+    ({"window": [{"path": "audit", "from": "from", "to": "to"}]},
+     "window must be a list of {path, from, to, default_minutes, max_minutes, back_days}"),
+    ({"window": [{**PEOPLE["window"][0], "to": "until"}]}, "window 'audit' must name two of its entry's params as from and to"),
+    ({"window": [{**PEOPLE["window"][0], "to": "from"}]}, "window 'audit' must name two of its entry's params"),
+    ({"window": [{**PEOPLE["window"][0], "default_minutes": 500}]}, "the default no wider than the max"),
+    ({"window": [{**PEOPLE["window"][0], "back_days": 0}]}, "needs whole numbers for default_minutes, max_minutes and back_days"),
+    ({"write": [RENAME]}, "write is for a permission above the read tier: a read permission changes nothing"),
+    ({"allow": ["people/*/tokens"]}, "allow 'people/*/tokens' names a call that is never sent"),
+    ({"examples": [{"path": "people", "query": {"expand": "all"}}]}, ("example 'people' must have text for about, and a "
+                                                                    "query of its entry's params")),
+    ({"examples": [{"path": "people", "fields": "id"}]}, "examples must each be {path, about, query, keep}, with a path"),
+    ({"examples": [{"path": "people", "keep": "id"}]}, "example 'people' keep must list dotted keys"),
+    ({"examples": [{"path": "teams"}]}, "example 'teams' is not a path its own entry opens"),
+])
+def test_an_entry_of_a_vendor_that_is_data_is_refused_in_one_line_for_each_wrong_shape(entry, says):
+    with pytest.raises(ToolsetError) as exc:
+        rest.toolset_for(described(read={**PEOPLE, **entry}), "acme")
+    said = str(exc.value)
+    assert said.startswith("BAB_TOOLS names acme, and the catalogue cannot serve it: acme_people_read extra.rest[0] ")
+    assert says in said and "\n" not in said
+
+
+def test_what_only_a_vendor_that_is_data_may_say_is_not_read_for_any_other():
+    for key, value in (("params", ["limit"]), ("defaults", {}), ("max", {}), ("omit", ["x"]), ("window", []), ("write", [])):
+        with pytest.raises(ToolsetError, match=f"has a key this toolset does not read: {key}$"):
+            rest.rules(ACME, acme({**DIRECTORY, key: value}))
+    # And what such a vendor's entries are read into is not Google Cloud's shape.
+    cat = described()
+    found = rest.rules(_profile(cat), cat)
+    assert all(type(entry) is rest.Described for entries in found.values() for entry in entries)
+    assert all(type(entry) is rest.Rest for entries in rest.rules(ACME, acme()).values() for entry in entries)
+
+
+def _profile(cat: Catalogue) -> rest.Profile:
+    """The profile `toolset_for` made for Acme, read back from what it parsed."""
+    rest.toolset_for(cat, "acme")
+    return next(profile for profile, (read, _) in rest._parsed.items() if read is cat and profile.vendor == "acme")
+
+
+def test_the_profile_made_from_a_block_is_held_to_what_no_catalogue_can_change():
+    profile = _profile(described())
+    assert (profile.data, profile.kept_token, profile.host_field, profile.token_field, profile.tie_field) == (
+        True, True, "host", "token", "")
+    assert (profile.auth, profile.agent_in_user_agent, profile.page_link, profile.error_text, profile.hosts) == (
+        "Bearer", True, ("cursor",), ("error", "detail"), (".acme.example", ".acme-eu.example"))
+    assert profile.never_open is rest.NEVER_OPENED and profile.always_redact is rest.ALWAYS_REDACTED
+    assert rest.NEVER_OPENED == ("tokens", "api-tokens", "keys", "secrets", "credentials", "factors", "sessions",
+                                 "lifecycle", "roles", "authn", "oauth2", "grants")
+    assert profile.forbidden is None and profile.placeholder == "{host}" and profile.sample == "acme.acme.example"
+    with pytest.raises(ValueError, match="host_field and host_of are set together"):
+        dataclasses.replace(profile, host_of=None)
+
+
+def test_a_host_from_the_lease_is_held_to_the_vendors_hosts_when_it_is_read_and_again_where_it_is_used():
+    cat = described()
+    profile = _profile(cat)
+    entry = rest.rules(profile, cat)["acme_people_read"][0]
+
+    def leased(host):
+        return rest.Lease(profile, calling([{"credential": {"token": "tok-1", "host": host}, "granted": []}], cat),
+                          {"id": "acme-prod"})
+
+    lease = leased("room.acme.example")
+    assert (lease.key, lease.token) == ("room.acme.example", "tok-1")
+    assert rest._address(profile, entry, lease, "people/p1") == "https://room.acme.example/v2/people/p1"
+    refused = ("the lease on acme-prod names a host that is not an Acme host, so nothing is sent there; an admin can "
+               "save the connection again")
+    for host in ("evil.example", "room.acme.example:8443", "room.acme.example@evil.example", "10.0.0.7", "localhost",
+                 "room.acme.example/x", "", None):
+        with pytest.raises(Failed) as exc:
+            leased(host)
+        assert str(exc.value) == refused
+        # Whatever a lease came to hold, the address is not made for a host that is not the vendor's.
+        lease.key = host
+        with pytest.raises(Failed) as exc:
+            rest._address(profile, entry, lease, "people/p1")
+        assert str(exc.value) == refused
+    with pytest.raises(Failed, match="^the lease on acme-prod carries no Acme token$"):
+        rest.Lease(profile, calling([{"credential": {"host": "room.acme.example"}}], cat), {"id": "acme-prod"})
+
+
+@pytest.mark.parametrize("rule,says", [
+    ({"method": "GET"}, "write[0] method must be one of POST, PUT, PATCH"),
+    ({"method": "DELETE"}, "write[0] method DELETE is for a permission of the destroy tier, not mutate"),
+    ({"path": "people/**"}, "write[0] path 'people/**' may not use **: a change names every segment of its path"),
+    ({"path": "people/*/keys"}, "write[0] 'people/*/keys' names a call that is never sent"),
+    ({"segment": None}, "write[0] path 'people/*' has a *, so it must say what one is: segment"),
+    ({"segment": "("}, "write[0] path 'people/*' has a *, so it must say what one is: segment"),
+    ({"path": "people", "segment": ID}, "write[0] segment is for a path with a * in it"),
+    ({"about": ""}, "write[0] about must say what the change does, in a sentence"),
+    ({"query": {"x": 1}}, "write[0] must be {method, path, about, body}, with segment when the path has a *"),
+    ({"body": None}, "write[0] body must be none, {fixed: {...}} or {schema: {...}}"),
+    ({"body": {"fixed": {}, "schema": {}}}, "write[0] body must be none, {fixed: {...}} or {schema: {...}}"),
+    ({"body": {"fixed": {"profile": {"password": "x"}}}}, "write[0] body.fixed.profile.password is never written"),
+    ({"body": {"schema": {"type": "string", "maxLength": 5}}}, "write[0] body schema must be an object at the top"),
+    ({"body": {"schema": {"$ref": "#/x"}}}, ("write[0] body schema says $ref, which is not read here: a schema takes type, "
+                                            "properties, required, enum, const, pattern, maxLength, maxItems, items")),
+    ({"body": {"schema": {"anyOf": [{"type": "object"}]}}}, "write[0] body schema says anyOf, which is not read here"),
+    ({"body": {"schema": {"type": "object", "properties": {}, "additionalProperties": True}}},
+     "write[0] body schema says additionalProperties, which is not read here"),
+    ({"body": {"schema": {"type": "object"}}}, "write[0] body schema: an object lists every key it takes under properties"),
+    ({"body": {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}},
+     "write[0] body.a schema: text needs maxLength, pattern or enum"),
+    ({"body": {"schema": {"type": "object", "properties": {"a": {"type": "string", "pattern": "("}}}}},
+     "write[0] body.a schema: pattern is not a pattern that can be read"),
+    ({"body": {"schema": {"type": "object", "properties": {"a": {"type": "array", "items": {"type": "boolean"}}}}}},
+     "write[0] body.a schema: a list needs maxItems"),
+    ({"body": {"schema": {"type": "object", "properties": {"a": {"type": "integer", "maxLength": 3}}}}},
+     "write[0] body.a schema: maxLength is not for integer"),
+    ({"body": {"schema": {"type": "object", "properties": {"a": {"type": "date"}}}}},
+     "write[0] body.a schema must say its type: one of object, array, string, integer, number, boolean"),
+    ({"body": {"schema": {"type": "object", "required": ["b"], "properties": {"a": {"const": 1}}}}},
+     "write[0] body schema: required names keys that are under properties"),
+    ({"body": {"schema": {"type": "object", "properties": {"a": {"enum": []}}}}},
+     "write[0] body.a schema: const is one value and enum a list of them"),
+    ({"body": {"schema": {"type": "object", "properties": {"password": {"type": "string", "maxLength": 9}}}}},
+     "write[0] body.password is never written: a credential, or what a person signs in with"),
+    ({"body": {"schema": {"type": "object", "properties": {"x": {"type": "object", "properties": {
+        "clientSecret": {"type": "string", "maxLength": 9}}}}}}}, None),
+    ({"body": {"schema": {"type": "object", "properties": {"profile": {"type": "object", "properties": {
+        "secondEmail": {"type": "string", "maxLength": 99}}}}}}},
+     "write[0] body.profile.secondEmail is never written: a credential, or what a person signs in with"),
+])
+def test_a_write_rule_that_is_the_wrong_shape_is_refused_when_the_catalogue_is_read(rule, says):
+    entry = {**MEMBERS, "write": [{**RENAME, **rule}]}
+    if says is None:  # `client_secret` is never written; `clientSecret` is another spelling this list does not hold
+        rest.toolset_for(described(write=entry), "acme")
+        return
+    with pytest.raises(ToolsetError) as exc:
+        rest.toolset_for(described(write=entry), "acme")
+    said = str(exc.value)
+    assert said.startswith("BAB_TOOLS names acme, and the catalogue cannot serve it: acme_people_write extra.rest[0] ")
+    assert says in said and "\n" not in said
+
+
+def test_every_sign_in_attribute_and_every_credential_key_is_refused_in_a_write_rule():
+    for key in ("login", "email", "secondEmail", "mobilePhone", "primaryPhone", "password", "credentials"):
+        schema = {"type": "object", "properties": {"profile": {"type": "object", "properties": {
+            key: {"type": "string", "maxLength": 99}}}}}
+        with pytest.raises(ToolsetError, match=f"body.profile.{key} is never written"):
+            rest.toolset_for(described(write={**MEMBERS, "write": [{**RENAME, "body": {"schema": schema}}]}), "acme")
+    # An attribute that is none of them can be listed, and DELETE is a rule for the destroy tier.
+    ok = {"type": "object", "properties": {"profile": {"type": "object", "properties": {"department": {
+        "type": "string", "maxLength": 99}}}}}
+    rest.toolset_for(described(write={**MEMBERS, "write": [{**RENAME, "body": {"schema": ok}}]}), "acme")
+    gone = {"method": "DELETE", "path": "people/*", "segment": ID, "about": "Remove a person.", "body": "none"}
+    made = rest.toolset_for(described(write={**MEMBERS, "write": [gone]}, tier="destroy"), "acme")
+    assert made.tool("write").permissions == ("acme_people_write",)
+
+
+def test_a_body_is_held_to_the_shape_its_rule_says_and_a_sentence_names_keys_never_values():
+    schema = RENAME["body"]["schema"]
+    for body in ({"name": "Ada"}, {"name": "Ada", "tags": ["a", "b"], "active": False, "rank": 3}):
+        assert rest._fits(schema, body) is None
+    for body, says in (
+            ("Ada", "body must be an object"),
+            ({}, "body needs name"),
+            ({"name": "Ada", "role": "admin"}, "body has a key the rule does not take: role"),
+            ({"name": "Ada", "x y\n": 1}, "body has a key the rule does not take: one that is not a plain name"),
+            ({"name": 5}, "body.name must be text"),
+            ({"name": "x" * 81}, "body.name is at most 80 characters"),
+            ({"name": "Ada", "tags": ["a", "c"]}, 'body.tags[] must be "a" or "b"'),
+            ({"name": "Ada", "tags": ["a"] * 4}, "body.tags must be a list of at most 3"),
+            ({"name": "Ada", "active": "yes"}, "body.active must be true or false"),
+            ({"name": "Ada", "rank": True}, "body.rank must be a whole number"),
+            ({"name": "Ada", "rank": 1.5}, "body.rank must be a whole number")):
+        assert rest._fits(schema, body) == says
+    ids = {"type": "object", "required": ["id", "scope"], "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9]{4,12}$"}, "scope": {"const": "USER"}, "n": {"const": 1}}}
+    assert rest._fits(ids, {"id": "abcd", "scope": "USER"}) is None
+    assert rest._fits(ids, {"id": "abcd\n", "scope": "USER"}) == "body.id must match ^[a-z0-9]{4,12}$"
+    assert rest._fits(ids, {"id": "abcd", "scope": "GROUP"}) == 'body.scope must be "USER"'
+    assert rest._fits(ids, {"id": "abcd", "scope": "USER", "n": True}) == "body.n must be 1"
+    # An object that lists no key takes no body at all: such a rule opens nothing.
+    closed = {"type": "object", "required": ["profile"], "properties": {"profile": {"type": "object", "properties": {}}}}
+    assert rest._takes_nothing(closed) and not rest._takes_nothing(schema) and not rest._takes_nothing(ids)
+    assert rest._fits(closed, {"profile": {}}) == "body.profile is empty: it says nothing to change"
+    assert rest._fits(closed, {"profile": {"department": "x"}}) == "body.profile has a key the rule does not take: department"
