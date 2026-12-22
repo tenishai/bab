@@ -8,9 +8,9 @@
 # service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
 # `vendor` names the family; `group` is the vendor's own section; `extra` carries what a
-# minter needs (aws: IAM actions; gcp: roles; azure: role definitions), and for gcp, okta,
+# minter needs (aws: IAM actions; gcp: roles; azure: the role an admin assigns), and for gcp, azure, okta,
 # gworkspace and fastly what each permission opens to bab's own tools (`rest`, described where the
-# gcp, the okta, the gworkspace and the fastly permissions start). A vendor may also say what its API
+# gcp, the azure, the okta, the gworkspace and the fastly permissions start). A vendor may also say what its API
 # is like (`vendors.<name>.rest`):
 # its toolset is then made from the catalogue alone. Read permissions
 # on a cloud are the service's Describe/Get/List surface; the AWS minter adds a standing
@@ -876,20 +876,366 @@ actions:
   # It opens model calls, not a read: it has no `rest`, and bab's own Google Cloud tools open nothing for it.
   - {name: gcp_vertex_ai_user, tier: read, vendor: gcp, group: AI, label: "Use Vertex AI models", description: "Vertex AI: call the models and endpoints the project serves", extra: {roles: ["roles/aiplatform.user"]}}
 
-  # ---- azure: one level over the eight reads. Nothing is minted for azure yet, so this is data only. ----
+  # ---- azure: levels, as for aws and gcp. A level has no `roles` and no `rest` of its own: it
+  # opens what the reads it covers open. ----
   - {name: azure_all_read, tier: read, vendor: azure, group: Access level, level: all, label: "Full read access",
-     description: "Read-only access to the configuration and metadata of the resources in the subscription, including Azure Monitor, Log Analytics, Key Vault, Defender for Cloud, AKS, virtual networks and Cost Management. Key Vault secret values are excluded.",
-     covers: [azure_resources_read, azure_monitor_read, azure_loganalytics_read, azure_keyvault_read,
-              azure_security_read, azure_aks_read, azure_network_read, azure_cost_read]}
-  # ---- azure: one read permission per area (a built-in role the minter assigns for the lease) ----
-  - {name: azure_resources_read, tier: read, vendor: azure, label: "Resources", group: Management, description: "Everything in the subscription, read-only (Reader)", extra: {roles: ["Reader"]}}
-  - {name: azure_monitor_read, tier: read, vendor: azure, label: "Azure Monitor", group: Observability, description: "Azure Monitor metrics, alerts and logs (Monitoring Reader)", extra: {roles: ["Monitoring Reader"]}}
-  - {name: azure_loganalytics_read, tier: read, vendor: azure, label: "Log Analytics", group: Observability, description: "Log Analytics workspaces and queries (Log Analytics Reader)", extra: {roles: ["Log Analytics Reader"]}}
-  - {name: azure_keyvault_read, tier: read, vendor: azure, label: "Key Vault", group: Security, description: "Key Vault vaults and their configuration, never secret values (Key Vault Reader)", extra: {roles: ["Key Vault Reader"]}}
-  - {name: azure_security_read, tier: read, vendor: azure, label: "Defender for Cloud", group: Security, description: "Defender for Cloud recommendations and alerts (Security Reader)", extra: {roles: ["Security Reader"]}}
-  - {name: azure_aks_read, tier: read, vendor: azure, label: "AKS", group: Compute, description: "AKS clusters, read-only (Azure Kubernetes Service RBAC Reader)", extra: {roles: ["Azure Kubernetes Service RBAC Reader"]}}
-  - {name: azure_network_read, tier: read, vendor: azure, label: "Virtual networks", group: Networking, description: "Virtual networks, NSGs and load balancers (Reader on networking)", extra: {roles: ["Reader"]}}
-  - {name: azure_cost_read, tier: read, vendor: azure, label: "Cost Management", group: Billing, description: "Cost Management data and budgets (Cost Management Reader)", extra: {roles: ["Cost Management Reader"]}}
+     description: "Read-only access to the configuration and metadata of the subscription's resources: compute, networking, data platforms, security, observability, cost and account. Metrics and the activity log are included. Stored data is excluded: secret values, keys, connection strings, environment values, blob contents, database records and log tables.",
+     covers: [azure_compute_read, azure_aks_read, azure_network_read, azure_dns_read, azure_storage_read,
+              azure_sql_read, azure_cosmos_read, azure_keyvault_read, azure_authorization_read, azure_policy_read,
+              azure_resourcegraph_read, azure_monitor_read, azure_activity_read, azure_cost_read,
+              azure_resources_read, azure_subscription_read]}
+  - {name: azure_area_compute_read, tier: read, vendor: azure, group: Access level, level: area, label: "Compute",
+     description: "Virtual machines and AKS: virtual machines, scale sets, clusters and node pools, with their configuration and status. User data and cluster credentials are excluded.",
+     covers: [azure_compute_read, azure_aks_read]}
+  - {name: azure_area_networking_read, tier: read, vendor: azure, group: Access level, level: area, label: "Networking",
+     description: "Virtual networks and DNS zones: virtual networks, subnets, network security groups, load balancers, public IP addresses, zones and record sets.",
+     covers: [azure_network_read, azure_dns_read]}
+  - {name: azure_area_data_read, tier: read, vendor: azure, group: Access level, level: area, label: "Data platforms",
+     description: "Storage accounts, SQL Database and Cosmos DB: the properties of accounts, servers and databases. Stored data is excluded: blob contents, database records, account keys and connection strings.",
+     covers: [azure_storage_read, azure_sql_read, azure_cosmos_read]}
+  - {name: azure_area_security_read, tier: read, vendor: azure, group: Access level, level: area, label: "Security",
+     description: "Key Vault, Access control, Azure Policy and Resource Graph: the properties of vaults, role assignments and role definitions, policy assignments and compliance states, and the inventory of resources. Secret values, keys and certificates are excluded.",
+     covers: [azure_keyvault_read, azure_authorization_read, azure_policy_read, azure_resourcegraph_read]}
+  - {name: azure_area_observability_read, tier: read, vendor: azure, group: Access level, level: area, label: "Observability",
+     description: "Azure Monitor and the Activity log: the metrics of a resource, and who changed what in the subscription. Log tables are excluded.",
+     covers: [azure_monitor_read, azure_activity_read]}
+  - {name: azure_area_cost_read, tier: read, vendor: azure, group: Access level, level: area, label: "Cost",
+     description: "Budgets and Advisor: the subscription's budgets with what is spent against them, and Azure Advisor's recommendations.",
+     covers: [azure_cost_read]}
+  - {name: azure_area_account_read, tier: read, vendor: azure, group: Access level, level: area, label: "Account",
+     description: "Resource groups and the Subscription: resource groups, the resources in them by name and type, the resource providers registered, the regions offered, and the subscription's own record with the management groups above it.",
+     covers: [azure_resources_read, azure_subscription_read]}
+
+  # ---- azure: one read permission per service, each one hidden now that the levels cover it.
+  # `roles` is the role an admin assigns the app registration behind the connection, on the
+  # subscription or on a management group above it: Reader, for every one of these. A lease is
+  # a token for that app registration, the same whichever of these an agent holds, and it is
+  # used by bab's own Azure tools alone (`BAB_TOOLS=azure`). `rest` is what a permission opens
+  # to those tools, and the only thing that narrows a call there. One entry for each API, as
+  # for gcp:
+  #   service   the short name an agent passes
+  #   base      the address, https on management.azure.com; `{subscription}` is the subscription of the call
+  #   allow     the paths under base that may be read, in any case of the letters: `*` is one path
+  #             segment, `**` is anything, `{subscription}` the subscription
+  #   deny      paths that are not read, whatever allow says
+  #   redact    keys whose values are left out of an answer, beside the ones the tools leave out of
+  #             every answer (passwords, secrets, keys, connection strings, environment values)
+  #   query     query parameters the tool sets itself, which a call cannot change: every entry
+  #             sets its `api-version`
+  #   tools     the toolset's own tools the permission opens (query, metrics, activity)
+  #   examples  calls worth knowing: a path and its `query`
+  # `graph` (beside `rest`) is the Resource Graph tables the permission reads with `query`.
+  # Every call is a GET, but a Resource Graph query. Every entry holds its calls to the
+  # subscription: `{subscription}` is in base. What cannot be held to one subscription (a
+  # management group, a tenant) is not opened. Log Analytics tables and the Cost Management
+  # query are not opened by any permission. ----
+  - name: azure_compute_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Virtual machines"
+    group: Compute
+    description: "Virtual machines and scale sets: configuration, sizes, disks, network interfaces and status"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: compute
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Compute/virtualMachines", "resourceGroups/*/providers/Microsoft.Compute/virtualMachines", "resourceGroups/*/providers/Microsoft.Compute/virtualMachines/*", "resourceGroups/*/providers/Microsoft.Compute/virtualMachines/*/instanceView", "providers/Microsoft.Compute/virtualMachineScaleSets", "resourceGroups/*/providers/Microsoft.Compute/virtualMachineScaleSets", "resourceGroups/*/providers/Microsoft.Compute/virtualMachineScaleSets/*", "resourceGroups/*/providers/Microsoft.Compute/virtualMachineScaleSets/*/virtualMachines", "resourceGroups/*/providers/Microsoft.Compute/virtualMachineScaleSets/*/instanceView"]
+          query: {api-version: "2024-07-01"}
+          examples:
+            - about: "Every virtual machine in the subscription."
+              path: "providers/Microsoft.Compute/virtualMachines"
+            - about: "One virtual machine's power state and agent status: name its resource group and the machine."
+              path: "resourceGroups/my-group/providers/Microsoft.Compute/virtualMachines/web-1/instanceView"
+            - about: "Every scale set in the subscription."
+              path: "providers/Microsoft.Compute/virtualMachineScaleSets"
+  - name: azure_aks_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "AKS"
+    group: Compute
+    description: "AKS clusters and their node pools"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: aks
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.ContainerService/managedClusters", "resourceGroups/*/providers/Microsoft.ContainerService/managedClusters", "resourceGroups/*/providers/Microsoft.ContainerService/managedClusters/*", "resourceGroups/*/providers/Microsoft.ContainerService/managedClusters/*/agentPools", "resourceGroups/*/providers/Microsoft.ContainerService/managedClusters/*/agentPools/*"]
+          query: {api-version: "2024-09-01"}
+          examples:
+            - about: "Every AKS cluster in the subscription, with its version and node pools."
+              path: "providers/Microsoft.ContainerService/managedClusters"
+            - about: "One cluster's node pools: name its resource group and the cluster."
+              path: "resourceGroups/my-group/providers/Microsoft.ContainerService/managedClusters/my-cluster/agentPools"
+  - name: azure_network_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Virtual networks"
+    group: Networking
+    description: "Virtual networks, subnets, network security groups, load balancers and public IP addresses"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: network
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Network/virtualNetworks", "resourceGroups/*/providers/Microsoft.Network/virtualNetworks", "resourceGroups/*/providers/Microsoft.Network/virtualNetworks/*", "resourceGroups/*/providers/Microsoft.Network/virtualNetworks/*/subnets", "resourceGroups/*/providers/Microsoft.Network/virtualNetworks/*/subnets/*", "providers/Microsoft.Network/networkSecurityGroups", "resourceGroups/*/providers/Microsoft.Network/networkSecurityGroups", "resourceGroups/*/providers/Microsoft.Network/networkSecurityGroups/*", "providers/Microsoft.Network/loadBalancers", "resourceGroups/*/providers/Microsoft.Network/loadBalancers", "resourceGroups/*/providers/Microsoft.Network/loadBalancers/*", "providers/Microsoft.Network/publicIPAddresses", "resourceGroups/*/providers/Microsoft.Network/publicIPAddresses", "resourceGroups/*/providers/Microsoft.Network/publicIPAddresses/*"]
+          query: {api-version: "2024-05-01"}
+          examples:
+            - about: "Every virtual network in the subscription, with its address space and subnets."
+              path: "providers/Microsoft.Network/virtualNetworks"
+            - about: "Every network security group, with its rules."
+              path: "providers/Microsoft.Network/networkSecurityGroups"
+            - about: "Every load balancer."
+              path: "providers/Microsoft.Network/loadBalancers"
+            - about: "Every public IP address."
+              path: "providers/Microsoft.Network/publicIPAddresses"
+  - name: azure_dns_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "DNS zones"
+    group: Networking
+    description: "Azure DNS: public zones and their record sets"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: dns
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Network/dnsZones", "resourceGroups/*/providers/Microsoft.Network/dnsZones", "resourceGroups/*/providers/Microsoft.Network/dnsZones/*", "resourceGroups/*/providers/Microsoft.Network/dnsZones/*/recordsets"]
+          query: {api-version: "2018-05-01"}
+          examples:
+            - about: "Every DNS zone in the subscription."
+              path: "providers/Microsoft.Network/dnsZones"
+            - about: "One zone's record sets: name its resource group and the zone."
+              path: "resourceGroups/my-group/providers/Microsoft.Network/dnsZones/example.com/recordsets"
+              query: {"$top": 100}
+  - name: azure_storage_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Storage accounts"
+    group: Storage
+    description: "Storage accounts: their properties, never account keys or what is stored"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: storage
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Storage/storageAccounts", "resourceGroups/*/providers/Microsoft.Storage/storageAccounts", "resourceGroups/*/providers/Microsoft.Storage/storageAccounts/*"]
+          query: {api-version: "2023-05-01"}
+          examples:
+            - about: "Every storage account in the subscription: kind, replication, network rules, public access."
+              path: "providers/Microsoft.Storage/storageAccounts"
+  - name: azure_sql_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "SQL Database"
+    group: Database
+    description: "Azure SQL: servers and databases, their properties, never a password or a record"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: sql
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Sql/servers", "resourceGroups/*/providers/Microsoft.Sql/servers", "resourceGroups/*/providers/Microsoft.Sql/servers/*", "resourceGroups/*/providers/Microsoft.Sql/servers/*/databases", "resourceGroups/*/providers/Microsoft.Sql/servers/*/databases/*"]
+          query: {api-version: "2021-11-01"}
+          examples:
+            - about: "Every SQL server in the subscription."
+              path: "providers/Microsoft.Sql/servers"
+            - about: "One server's databases: name its resource group and the server."
+              path: "resourceGroups/my-group/providers/Microsoft.Sql/servers/my-server/databases"
+  - name: azure_cosmos_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Cosmos DB"
+    group: Database
+    description: "Cosmos DB accounts: their properties, never a key or a record"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: cosmos
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.DocumentDB/databaseAccounts", "resourceGroups/*/providers/Microsoft.DocumentDB/databaseAccounts", "resourceGroups/*/providers/Microsoft.DocumentDB/databaseAccounts/*"]
+          query: {api-version: "2024-05-15"}
+          examples:
+            - about: "Every Cosmos DB account in the subscription: API kind, regions, consistency, network rules."
+              path: "providers/Microsoft.DocumentDB/databaseAccounts"
+  - name: azure_keyvault_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Key Vault"
+    group: Security
+    description: "Key Vault vaults: their properties, never a secret, a key or a certificate"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: keyvault
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.KeyVault/vaults", "resourceGroups/*/providers/Microsoft.KeyVault/vaults", "resourceGroups/*/providers/Microsoft.KeyVault/vaults/*"]
+          query: {api-version: "2023-07-01"}
+          examples:
+            - about: "Every vault in the subscription: access model, network rules, soft delete and purge protection."
+              path: "providers/Microsoft.KeyVault/vaults"
+  - name: azure_authorization_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Access control"
+    group: Security
+    description: "Access control (IAM): role assignments and role definitions"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: authorization
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Authorization/roleAssignments", "providers/Microsoft.Authorization/roleAssignments/*",
+                  "resourceGroups/*/providers/Microsoft.Authorization/roleAssignments",
+                  "providers/Microsoft.Authorization/roleDefinitions", "providers/Microsoft.Authorization/roleDefinitions/*"]
+          query: {api-version: "2022-04-01"}
+          examples:
+            - about: "Who holds which role on the subscription and what is under it."
+              path: "providers/Microsoft.Authorization/roleAssignments"
+            - about: "The roles themselves. Add a filter such as type eq 'CustomRole'."
+              path: "providers/Microsoft.Authorization/roleDefinitions"
+              query: {"$filter": "type eq 'CustomRole'"}
+  - name: azure_policy_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Azure Policy"
+    group: Security
+    description: "Azure Policy: assignments, definitions and compliance states, through Resource Graph"
+    extra:
+      roles: ["Reader"]
+      graph: [policyresources]
+      rest:
+        - service: graph
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          tools: [query]
+          query: {api-version: "2022-10-01"}
+  - name: azure_resourcegraph_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Resource Graph"
+    group: Security
+    description: "Resource Graph: the inventory of every resource in the subscription, queried as one table"
+    extra:
+      roles: ["Reader"]
+      graph: [resources]
+      rest:
+        - service: graph
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          tools: [query]
+          query: {api-version: "2022-10-01"}
+  - name: azure_monitor_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Azure Monitor"
+    group: Observability
+    description: "Azure Monitor: the metrics a resource has and their values"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: monitor
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["resourceGroups/**/providers/Microsoft.Insights/metricDefinitions"]
+          tools: [metrics]
+          query: {api-version: "2023-10-01"}
+          examples:
+            - about: "The metrics one resource has: its path, then providers/Microsoft.Insights/metricDefinitions."
+              path: "resourceGroups/my-group/providers/Microsoft.Compute/virtualMachines/web-1/providers/Microsoft.Insights/metricDefinitions"
+  - name: azure_activity_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Activity log"
+    group: Observability
+    description: "The activity log: who changed what in the subscription, and how it went"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: activity
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          tools: [activity]
+          query: {api-version: "2015-04-01", "$select": "eventTimestamp,operationName,status,subStatus,level,resourceId,resourceGroupName,resourceProviderName,correlationId,description,authorization,claims"}
+  - name: azure_cost_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Budgets and Advisor"
+    group: Billing
+    description: "Budgets with what is spent against them, and Azure Advisor's recommendations"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: budgets
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Consumption/budgets", "providers/Microsoft.Consumption/budgets/*"]
+          query: {api-version: "2023-05-01"}
+          examples:
+            - about: "The subscription's budgets: amount, period and current spend."
+              path: "providers/Microsoft.Consumption/budgets"
+        - service: advisor
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["providers/Microsoft.Advisor/recommendations"]
+          query: {api-version: "2023-01-01"}
+          examples:
+            - about: "Azure Advisor's cost recommendations. Other categories: Security, Performance, HighAvailability."
+              path: "providers/Microsoft.Advisor/recommendations"
+              query: {"$filter": "Category eq 'Cost'"}
+  - name: azure_resources_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Resource groups"
+    group: Management
+    description: "Resource groups, the resources in them by name, type and tags, and the resource providers registered"
+    extra:
+      roles: ["Reader"]
+      rest:
+        - service: resources
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["resourceGroups", "resourceGroups/*", "resourceGroups/*/resources", "resources", "providers",
+                  "providers/*"]
+          query: {api-version: "2021-04-01"}
+          examples:
+            - about: "The subscription's resource groups."
+              path: "resourceGroups"
+            - about: "Every resource by name, type, location and tags. Add a filter such as resourceType eq 'Microsoft.Compute/virtualMachines'."
+              path: "resources"
+              query: {"$top": 200}
+            - about: "The resources in one resource group."
+              path: "resourceGroups/my-group/resources"
+  - name: azure_subscription_read
+    tier: read
+    vendor: azure
+    hidden: true
+    label: "Subscription"
+    group: Management
+    description: "The subscription's own record, the management groups above it and the regions it offers"
+    extra:
+      roles: ["Reader"]
+      graph: [resourcecontainers]
+      rest:
+        - service: subscription
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          allow: ["locations"]
+          query: {api-version: "2022-12-01"}
+          examples:
+            - about: "The regions the subscription can use."
+              path: "locations"
+        - service: graph
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          tools: [query]
+          query: {api-version: "2022-10-01"}
 
   # ---- datadog: one level over the twelve reads, which stay offered one by one. A lease for the
   # level is a key scoped to the union of their scopes. ----
