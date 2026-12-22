@@ -9,6 +9,11 @@ The second half is a vendor that is data alone: a made-up one whose API the cata
 describes (`vendors.<name>.rest`), read by `toolset_for`. What is held here is what the
 catalogue may say and how each wrong shape is refused; tests/test_tools_okta.py holds a
 real vendor's rows on the wire.
+
+The last part is such a vendor whose token a minter of its own makes for each lease
+(`lease`): its hosts named whole, free text as one segment of a path (`{text}`), an
+answer that is text, and a body value that is one of several plain kinds.
+tests/test_tools_gworkspace.py holds a real vendor's rows on the wire.
 """
 
 import dataclasses
@@ -630,14 +635,14 @@ def test_a_vendor_says_what_its_api_is_like_and_the_catalogue_reads_and_keeps_it
     assert (paged.page_link, paged.page_token, paged.agent_in_user_agent) == ((), "next", False)
     assert cat.vendor("nowhere").api is None and acme().vendor("acme").api is None
     shipped = catalogue.load("catalogues/room.yaml")
-    assert shipped.vendor("gcp").api is None and [v.name for v in shipped.vendors if v.api] == ["okta"]
+    assert shipped.vendor("gcp").api is None and [v.name for v in shipped.vendors if v.api] == ["okta", "gworkspace"]
     with pytest.raises(CatalogueError, match="vendor 'acme': rest must be a mapping"):
         acme(vendors={"acme": {"rest": ["hosts"]}})
 
 
 @pytest.mark.parametrize("changed,says", [
-    ({"anything": 1}, ("has a key nothing reads: anything (it takes scope, write_scope, about, hosts, connect, auth, "
-                      "agent_in_user_agent, page, error_text)")),
+    ({"anything": 1}, ("has a key nothing reads: anything (it takes scope, write_scope, about, hosts, connect, lease, "
+                      "auth, agent_in_user_agent, page, error_text, smaller)")),
     ({"scope": "read"}, "scope must be the scope a gateway asks for, e.g. acme:read"),
     ({"write_scope": "acme:read"}, "write_scope must be a scope of its own, e.g. acme:write"),
     ({"about": ""}, "about must say what the toolset is, in at most 600 characters"),
@@ -822,7 +827,17 @@ def test_a_host_from_the_lease_is_held_to_the_vendors_hosts_when_it_is_read_and_
     ({"segment": "("}, "write[0] path 'people/*' has a *, so it must say what one is: segment"),
     ({"path": "people", "segment": ID}, "write[0] segment is for a path with a * in it"),
     ({"about": ""}, "write[0] about must say what the change does, in a sentence"),
-    ({"query": {"x": 1}}, "write[0] must be {method, path, about, body}, with segment when the path has a *"),
+    ({"headers": {"x": 1}}, ("write[0] must be {method, path, about, body}, with segment when the path has a *; it "
+                             "may also say query and example")),
+    ({"query": {"x": [1]}}, "write[0] query must be a mapping of query parameters the change is sent with"),
+    ({"query": {"x": "{host}"}}, "write[0] query must be a mapping of query parameters the change is sent with"),
+    ({"example": {"body": {"name": "Ada"}}}, "write[0] example must be {path, text, body}, with a path"),
+    ({"example": {"path": "people/NOT-AN-ID", "body": {"name": "Ada"}}},
+     "write[0] example 'people/NOT-AN-ID' is not a path its own rule allows"),
+    ({"example": {"path": "people/ada1", "body": {"name": 5}}},
+     "write[0] example body does not fit its own rule: body.name must be text"),
+    ({"example": {"path": "people/ada1", "text": "x", "body": {"name": "Ada"}}},
+     "write[0] example 'people/ada1' must say text when its path holds {text}, and only then"),
     ({"body": None}, "write[0] body must be none, {fixed: {...}} or {schema: {...}}"),
     ({"body": {"fixed": {}, "schema": {}}}, "write[0] body must be none, {fixed: {...}} or {schema: {...}}"),
     ({"body": {"fixed": {"profile": {"password": "x"}}}}, "write[0] body.fixed.profile.password is never written"),
@@ -910,3 +925,218 @@ def test_a_body_is_held_to_the_shape_its_rule_says_and_a_sentence_names_keys_nev
     assert rest._takes_nothing(closed) and not rest._takes_nothing(schema) and not rest._takes_nothing(ids)
     assert rest._fits(closed, {"profile": {}}) == "body.profile is empty: it says nothing to change"
     assert rest._fits(closed, {"profile": {"department": "x"}}) == "body.profile has a key the rule does not take: department"
+
+
+# ---- a vendor whose token is made for each lease: fixed hosts, free text, text answers ----
+
+LEASED = {"scope": "acme:read", "write_scope": "acme:write", "about": "Acme files through the room's permissions.",
+          "hosts": ["files.acme.example", "tables.acme.example"], "lease": {"who": "account"}, "auth": "Bearer",
+          "page": {"token": "next"}, "error_text": "error.message", "smaller": "ask for a smaller range"}
+NOTES = {"service": "files", "base": "https://files.acme.example/v1", "allow": ["notes", "notes/*", "notes/*/cells/{text}"],
+         "params": ["as", "limit"], "defaults": {"limit": 20},
+         "text": [{"path": "notes/*", "query": {"as": ["text/plain", "text/markdown"]}}],
+         "examples": [{"path": "notes/n1/cells/{text}", "text": "Sheet1!A1", "about": "One cell."}]}
+FILL = {"service": "tables", "base": "https://tables.acme.example/v2", "write": [
+    {"method": "PUT", "path": "tables/*/cells/{text}", "segment": ID, "about": "Write cells.", "query": {"as": "typed"},
+     "body": {"schema": {"type": "object", "required": ["values"], "properties": {"values": {
+         "type": "array", "maxItems": 4, "items": {"type": ["string", "integer", "boolean", "null"], "maxLength": 5}}}}},
+     "example": {"path": "tables/t123/cells/{text}", "text": "A1:B2", "body": {"values": ["a", 1, True, None]}}}]}
+
+
+def leased(read=None, write=None, *, block=None) -> Catalogue:
+    return described(read or NOTES, write or FILL, block=LEASED if block is None else block)
+
+
+def test_a_vendor_can_say_its_token_is_made_for_each_lease_and_name_its_hosts_whole():
+    api = leased().vendor("acme").api
+    assert (api.leased, api.keep, api.host, api.who, api.hosts, api.smaller) == (
+        True, (), "", "account", ("files.acme.example", "tables.acme.example"), "ask for a smaller range")
+    assert not described().vendor("acme").api.leased and described().vendor("acme").api.who == ""
+    # A host of such a vendor is one of them as it is written, and nothing near one.
+    assert [api.host_of(h) for h in ("files.acme.example", "x.files.acme.example", "acme.example", "files.acme.example:443",
+                                     "FILES.acme.example", None)] == ["files.acme.example", None, None, None, None, None]
+    profile = _profile(leased())
+    assert (profile.fixed_hosts, profile.hosts, profile.host_field, profile.tie_field, profile.who_field,
+            profile.kept_token, profile.data, profile.narrow, profile.shorten) == (
+        api.hosts, (), "", "", "account", False, True, "ask for a smaller range", "ask for a smaller range")
+    for changed, says in (
+            ({"connect": {"keep": ["token"], "host": "site"}}, "says both connect and lease"),
+            ({"lease": {}}, "lease must be {who}: the field of a lease's credential that names who the vendor sees"),
+            ({"lease": {"who": "The Account"}}, "lease must be {who}"),
+            ({"lease": {"who": "account", "host": "site"}}, "lease must be {who}"),
+            ({"hosts": [".acme.example"]}, "hosts must each be a whole host name in lower case, e.g. api.example.com"),
+            ({"hosts": ["Files.acme.example"]}, "hosts must each be a whole host name"),
+            ({"hosts": ["files.acme.example:8443"]}, "hosts must each be a whole host name"),
+            ({"hosts": ["10.0.0.7"]}, "hosts must each be a whole host name"),
+            ({"hosts": ["files.acme.svc"]}, "and none inside a cluster or a private network"),
+            ({"hosts": ["localhost"]}, "hosts must each be a whole host name"),
+            ({"hosts": []}, "hosts must each be a whole host name"),
+            ({"smaller": "x" * 201}, "smaller must say how an answer that is too long is made smaller"),
+            ({"smaller": ["limit"]}, "smaller must say how an answer that is too long is made smaller")):
+        with pytest.raises(CatalogueError) as exc:
+            leased(block={**LEASED, **changed})
+        assert str(exc.value).startswith("vendor 'acme': rest ") and says in str(exc.value) and "\n" not in str(exc.value)
+    # A profile cannot have both a suffix and whole hosts, or whole hosts that are not names.
+    for changed in ({"hosts": (".acme.example",)}, {"tie_field": "org"}, {"fixed_hosts": ("localhost",)},
+                    {"fixed_hosts": ("files.acme.example:443",)}):
+        with pytest.raises(ValueError, match="fixed_hosts are whole host names"):
+            dataclasses.replace(profile, **changed)
+
+
+@pytest.mark.parametrize("entry,says", [
+    ({"base": "https://files.acme.example.evil.example/v1"}, "base must be https on files.acme.example or tables.acme.example"),
+    ({"base": "https://{host}/v1"}, "base must be https on files.acme.example or tables.acme.example"),
+    ({"base": "https://files.acme.example/v1/{host}"}, "base must be https on files.acme.example"),
+    ({"allow": ["notes/{host}"], "text": [], "examples": []}, "allow 'notes/{host}' is not a path glob"),
+    ({"query": {"site": "{host}"}}, "query names {host}, and a connection of Acme has no key to stand there"),
+    ({"allow": ["notes/{text}{text}"], "text": [], "examples": []}, "may hold {text} once, as a whole segment or before a :verb"),
+    ({"text": [{"path": "notes/*", "query": {"as": ["text/plain"]}, "cap": 5}]}, "text must be a list of {path, query}"),
+    ({"text": [{"path": "notes", "query": {"format": ["text"]}}]}, "text 'notes' query must name params of its entry"),
+    ({"text": [{"path": "notes/**", "query": {"as": ["text/plain"]}}]}, "text 'notes/**' must be one of its entry's allow paths"),
+    ({"examples": [{"path": "notes/n1/cells/{text}"}]}, "must say text when its path holds {text}, and only then"),
+    ({"examples": [{"path": "notes/n1", "text": "x"}]}, "must say text when its path holds {text}, and only then"),
+    ({"examples": [{"path": "notes/{text}", "text": "n1"}]}, "example 'notes/{text}' is not a path its own entry opens"),
+])
+def test_an_entry_of_such_a_vendor_is_held_to_its_hosts_and_to_where_free_text_may_stand(entry, says):
+    with pytest.raises(ToolsetError) as exc:
+        rest.toolset_for(leased(read={**NOTES, **entry}), "acme")
+    said = str(exc.value)
+    assert said.startswith("BAB_TOOLS names acme, and the catalogue cannot serve it: acme_people_read extra.rest[0] ")
+    assert says in said and "\n" not in said
+
+
+def test_free_text_and_text_answers_are_in_a_tool_only_for_a_vendor_whose_rows_use_them():
+    plain = rest.toolset_for(described(), "acme")
+    assert {"text", "start"} & set(plain.tool("read").input_schema["properties"]) == set()
+    assert "text" not in plain.tool("write").input_schema["properties"]
+    made = rest.toolset_for(leased(), "acme")
+    assert {"text", "start"} <= set(made.tool("read").input_schema["properties"])
+    assert "text" in made.tool("write").input_schema["properties"] and "start" not in made.tool("write").input_schema["properties"]
+    assert made.tool("read").input_schema["required"] == ["service", "path"]
+
+
+def test_free_text_is_encoded_whole_and_a_glob_takes_it_only_where_it_writes_it():
+    assert rest._free("Sheet1!A1:C10") == "Sheet1%21A1%3AC10"
+    assert rest._free("a/b?c#d%e f") == "a%2Fb%3Fc%23d%25e%20f" and rest._free("..x") == "..x"
+    for text in (None, "", " ", ".", "..", "....", "a\nb", "a\rb", "a\x00", "\ud800", "x" * (rest.TEXT_MAX + 1), 5, ["a"]):
+        assert rest._free(text) is None, text
+    profile = _profile(leased())
+    assert rest._matches(profile, "notes/*/cells/{text}", "", "notes/n1/cells/{text}")
+    for glob in ("notes/*", "notes/**", "**", "notes/*/cells/*"):
+        assert not rest._matches(profile, glob, "", "notes/{text}") and not rest._matches(profile, glob, "", "notes/n1/cells/{text}")
+    # Any other vendor's globs are read as they were, and take no free text at all.
+    assert rest._matches(ACME, "users/**", "org-77", "users/{text}")
+    with pytest.raises(Invalid, match="^path is letters, digits"):
+        rest.shaped("users/{text}", ACME)
+    rest.shaped("notes/n1/cells/{text}", profile)
+    rest.shaped("notes/n1/cells/{text}:append", profile)
+    for path in ("notes/{text}/cells/{text}", "notes/n{text}", "notes/{text}s", "notes/{text"):
+        with pytest.raises(Invalid):
+            rest.shaped(path, profile)
+    assert rest._filled({"text": "A1:B2"}, "t/{text}") == "A1%3AB2" and rest._filled({}, "t/x") == ""
+    with pytest.raises(Invalid, match="this path has none"):
+        rest._filled({"text": "A1"}, "t/x")
+
+
+def test_a_body_value_can_be_one_of_several_plain_kinds_and_nothing_else():
+    rule = rest.rules(_profile(leased()), leased())["acme_people_write"][0].writes[0]
+    assert (rule.query, rule.example) == ((("as", "typed"),), {
+        "path": "tables/t123/cells/{text}", "text": "A1:B2", "body": {"values": ["a", 1, True, None]}})
+    for values in (["a", 1, True], [None, "abcde", 0, False]):
+        assert rest._fits(rule.body, {"values": values}) is None
+    one_of = "body.values[] must be one of: text, a whole number, true or false, null"
+    for values, says in (([1.5], one_of), ([{"a": 1}], one_of), ([["a"]], one_of),
+                         (["abcdef"], "body.values[] is at most 5 characters")):
+        assert rest._fits(rule.body, {"values": values}) == says
+    cell = FILL["write"][0]["body"]["schema"]["properties"]["values"]["items"]
+    for changed, says in (({"type": ["string"]}, "a list of types is two or more of string, integer, number, boolean, null, each once"),
+                          ({"type": ["string", "string"]}, "a list of types is two or more of"),
+                          ({"type": ["string", "object"]}, "a list of types is two or more of"),
+                          ({"type": ["string", None]}, "a list of types is two or more of"),
+                          ({"type": ["string", "integer"], "maxLength": None}, "text needs maxLength, pattern or enum"),
+                          ({"type": ["integer", "boolean"]}, "maxLength is not for integer or boolean"),
+                          ({"type": ["string", "integer"], "properties": {}}, "properties is not for string or integer")):
+        schema = {"type": "object", "properties": {"values": {"type": "array", "maxItems": 3, "items": {
+            k: v for k, v in {**cell, **changed}.items() if v is not None or k == "type"}}}}
+        with pytest.raises(ToolsetError, match=says):
+            rest.toolset_for(leased(write={**FILL, "write": [{**FILL["write"][0], "body": {"schema": schema}, "example": None}]}), "acme")
+
+
+def test_an_answer_that_is_text_is_cut_to_what_fits_whatever_it_is_made_of(monkeypatch):
+    profile = _profile(leased())
+    at = rest.At("files notes/n1", "acme-prod", "", "acme_people_read", {}, "ada@acme.example")
+    out = json.loads(rest.fitted_text(profile, "text/plain; charset=utf-8", "\ufeffhello\n".encode(), at, None))
+    assert out == {"text": "hello\n", "format": "text/plain", "characters": 6}
+    # Quotes and line breaks are twice as long written as JSON: the cut still fits one answer.
+    for body in ('"\n' * 100_000, "\\" * 150_000, "é" * 200_000, "x" * 200_000):
+        said = rest.fitted_text(profile, "text/plain", body.encode(), at, None)
+        out = json.loads(said)
+        assert len(said) <= tools.OUTPUT_CAP and out["truncated"] is True and out["next_start"] == len(out["text"]) > 30_000
+        assert body.startswith(out["text"]) and out["characters"] == len(body)
+        after = json.loads(rest.fitted_text(profile, "text/plain", body.encode(), at, out["next_start"]))
+        assert after["start"] == out["next_start"] and body[out["next_start"]:].startswith(after["text"])
+    for kind in ("application/pdf", "image/png", "", "texty/plain"):
+        with pytest.raises(Failed, match="which is not read as text$"):
+            rest.fitted_text(profile, kind, b"x", at, None)
+    for kind in ("text/csv", "TEXT/Markdown; charset=UTF-8", "application/json", "application/x-yaml"):
+        assert json.loads(rest.fitted_text(profile, kind, b"x", at, None))["text"] == "x"
+    # What is read of an answer that is text is its first bytes and one more, so its reader knows.
+    vendor = Vendor(httpx.Response(200, content=b"y" * (3 * rest.MAX_BYTES), headers={"content-type": "text/plain"}))
+    monkeypatch.setattr(rest, "TRANSPORT", httpx.MockTransport(vendor))
+    url = "https://files.acme.example/v1/notes/n1"
+    _, _, raw, _ = rest._exchange(profile, "GET", url, [], "tok-1", None, cut=rest.TEXT_BYTES)
+    assert len(raw) == rest.TEXT_BYTES + 1
+    with pytest.raises(Failed, match="^the answer is larger than 1024 KiB and was not read; ask for a smaller range$"):
+        rest._exchange(profile, "GET", url, [], "tok-1", None)
+
+
+def test_a_lease_that_is_made_for_the_call_is_not_tied_to_a_connection_and_says_who_it_is_for():
+    cat = leased()
+    profile = _profile(cat)
+    entry = rest.rules(profile, cat)["acme_people_read"][0]
+
+    def taken(credential):
+        return rest.Lease(profile, calling([{"credential": credential, "granted": []}], cat), {"id": "acme-prod"})
+
+    lease = taken({"token": "tok-1", "account": "ada@acme.example"})
+    assert (lease.key, lease.token, lease.who) == ("", "tok-1", "ada@acme.example")
+    assert rest._address(profile, entry, lease, "notes/n1") == "https://files.acme.example/v1/notes/n1"
+    assert rest._address(profile, entry, lease, "notes/n1/cells/{text}", "A1%3AB2") == (
+        "https://files.acme.example/v1/notes/n1/cells/A1%3AB2")
+    # A name that is not a plain one is in no sentence; a lease with no token is no lease.
+    assert taken({"token": "tok-1", "account": "ada\n<script>"}).who == "" and taken({"token": "tok-1"}).who == ""
+    with pytest.raises(Failed, match="^the lease on acme-prod carries no Acme token$"):
+        taken({"account": "ada@acme.example"})
+    # Whatever an entry came to say, nothing is sent to a host that is not the vendor's, or with {text} unfilled.
+    for base in ("https://evil.example/v1", "https://files.acme.example.evil.example/v1"):
+        with pytest.raises(Failed, match="^the catalogue names a base for files that is not on an Acme host"):
+            rest._address(profile, dataclasses.replace(entry, base=base), lease, "notes/n1")
+    with pytest.raises(Failed, match="was not filled, so nothing is sent$"):
+        rest._address(profile, entry, lease, "notes/n1/cells/{text}")
+    at = rest._at(calling([], cat), "files notes/n1", lease, "acme_people_read")
+    assert at.who == "ada@acme.example"
+    with pytest.raises(Failed) as exc:
+        rest.answered(profile, 403, "application/json", b'{"error": {"message": "tok-1 is not an editor"}}', at, "tok-1")
+    assert str(exc.value) == ("Acme refused files notes/n1 on acme-prod: <token> is not an editor. The room allowed the "
+                              "call, so this is what ada@acme.example may do at Acme") and exc.value.outcome == "denied"
+    with pytest.raises(Failed, match="^files notes/n1 was not found on acme-prod: it is not there, or ada@acme.example may not see it$"):
+        rest.answered(profile, 404, "application/json", b"{}", at, "tok-1")
+    with pytest.raises(rest.Expired):
+        rest.answered(profile, 401, "application/json", b"{}", at, "tok-1")
+    nobody = dataclasses.replace(at, who="")
+    with pytest.raises(Failed, match="so this is what the lease may do at Acme$"):
+        rest.answered(profile, 403, "application/json", b"{}", nobody, "tok-1")
+
+
+def test_text_and_start_are_not_arguments_of_a_vendor_whose_rows_use_neither(monkeypatch):
+    cat = described()
+    profile = _profile(cat)
+    vendor = Vendor(httpx.Response(200, json=[{"id": "p1"}]))
+    monkeypatch.setattr(rest, "TRANSPORT", httpx.MockTransport(vendor))
+    row = {"id": "acme-prod", "name": "Acme", "permissions": ["acme_people_read"], "expanded": ["acme_people_read"],
+           "waiting": []}
+    lease = {"credential": {"token": "tok-1", "host": "room.acme.example"}, "granted": ["acme_people_read"]}
+    call = Call(agent="ledger", arguments={"path": "people", "text": "A1", "start": 5}, catalogue=cat,
+                lease=lambda where, fresh=False: lease, held=lambda vendor: [row])
+    assert json.loads(rest.read(profile, call)) == {"items": [{"id": "p1"}], "count": 1}
+    assert str(vendor.sent[-1].url) == "https://room.acme.example/v2/people?limit=20"
