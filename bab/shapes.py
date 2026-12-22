@@ -93,6 +93,19 @@ NEVER_WRITTEN = (*ALWAYS_REDACTED, "credentials", "profile.login", "profile.emai
                  "profile.mobilePhone", "profile.primaryPhone")
 
 
+# What no change may name because it decides who may do what, for a vendor whose toolset is
+# data alone (bab/service/rest.py `profile_for`; a toolset with code of its own keeps its
+# list beside its other ones). Each is a whole path segment, or with a `/` or a `*` in it a
+# glob over the whole path, in any case. Okta: anything under `iam`, and the admin roles of
+# a person or a group. A read of the same path is the read permissions' to open or not.
+NEVER_GRANTED = {"okta": ("iam/**", "users/*/roles", "users/*/roles/**", "groups/*/roles", "groups/*/roles/**")}
+# What a custom change may name and its reviewer is told of, by vendor: a glob as above,
+# and what a change there does. Sharing a file is ordinary work in Google Workspace, so it
+# is said and not refused.
+CHANGE_FLAGS = {"gworkspace": (("files/*/permissions", "shares files with other people or accounts, or changes who can open them"),
+                               ("files/*/permissions/**", "shares files with other people or accounts, or changes who can open them"))}
+
+
 class ShapeError(ValueError):
     """A shape the catalogue cannot carry, as the rest of one line."""
 

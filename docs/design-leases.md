@@ -761,14 +761,31 @@ change is held to the lists that were already there.
 They are asked when a request is checked and again on every call, on the
 path as it was called, so a `*` never stands in for a closed segment.
 
-**What these lists do not cover, and what does.** They close credentials
-and stored data. They do not name every path that changes who has access:
-`:setIamPolicy` on Google Cloud and a role assignment on Azure
-(`providers/Microsoft.Authorization/roleAssignments`) are on none of them,
-so a custom request that names one is filed, flagged as custom, for its
-reviewer. Whether it could work is decided by what the identity a change
-runs as is allowed to do, which is the outer wall (below): do not give
-that identity a role that can grant roles.
+**What decides who may do what.** No change may name it, custom or
+described, the line the AWS family holds for its identity services. Each
+vendor's entries sit beside its other never-sent lists, are asked when a
+request is checked, when a catalogue is read and again on every call, and
+are answered "decides who may do what on <vendor>, and is never changed
+through the room". A read of the same path is still the read permissions'
+to open.
+
+- Google Cloud (`tools_gcp.py`): a path that ends `:setIamPolicy`, on any
+  service, and every change on the services `iam` and `iamcredentials`.
+  `iam` is the one service in the room's catalogue whose whole purpose is
+  identity.
+- Azure (`tools_azure.py`): any path with a segment `Microsoft.Authorization`
+  (role assignments, role definitions, policy, locks) or
+  `Microsoft.ManagedIdentity`, in any case.
+- Okta (`shapes.NEVER_GRANTED`): `users/*/roles` and `groups/*/roles` with
+  everything under them, and everything under `iam`.
+- Google Workspace: nothing is refused. Sharing a file is ordinary work
+  there, so a request that names a Drive `permissions` path is filed with a
+  flag: "shares files with other people or accounts, or changes who can
+  open them" (`shapes.CHANGE_FLAGS`).
+
+These lists name the plain ways of granting access, not every way a change
+can lead to more of it. What the identity a change runs as is allowed to do
+is still the outer wall (below).
 
 ### Google Cloud: a change runs as an identity of its own
 
@@ -813,8 +830,8 @@ or an end.
 - Do not grant it Owner, Editor, or any role that can grant roles or act
   as another identity: Project IAM Admin, Security Admin, Service Account
   Admin, Service Account User, Service Account Token Creator, Service
-  Account Key Admin. Nothing in bab's lists closes `:setIamPolicy`, so
-  this is what does.
+  Account Key Admin. bab refuses a change that sets an IAM policy, and this
+  keeps it true whatever else is asked for.
 - Do not grant the identity reads run as (the connection's
   `service_account`, or bab's own) any role that changes anything. Its
   token is the one a lease hands out.
@@ -845,8 +862,9 @@ What is closed to a read is closed to a change.
 it the roles for what the room's agents are meant to change, on the
 subscription or on a resource group: for the DNS change, DNS Zone
 Contributor. Do not assign it Owner, User Access Administrator or Role
-Based Access Control Administrator: nothing in bab's lists closes a role
-assignment. Nothing is changed in Azure for an approval. bab does not ask
+Based Access Control Administrator: bab refuses a change under
+`Microsoft.Authorization`, and this keeps it true whatever else is asked for.
+Nothing is changed in Azure for an approval. bab does not ask
 Azure whether a role is assigned, so a request there carries no flag about
 it: Azure says so when the call is made, in a sentence that names the
 action it lacks.

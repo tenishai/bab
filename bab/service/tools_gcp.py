@@ -97,6 +97,11 @@ DATA_VERBS = (":access", ":decrypt", ":pull", ":export")
 # and a call whose answer is a credential, or that signs as someone.
 CREDENTIAL_VERBS = (":signBlob", ":signJwt", ":generateAccessToken", ":generateIdToken")
 CREDENTIAL_ENDS = ("/authString",)
+# Never changed, whatever a catalogue or a request says: what decides who may do what. A
+# call that sets a resource's IAM policy, on any service, and every change on the services
+# whose whole purpose is identity. Reads of them are the read permissions' to open.
+GRANT_ENDS = (":setIamPolicy",)
+GRANT_SERVICES = ("iam", "iamcredentials")
 # The reads Google spells as a POST. One is sent only where the catalogue writes it as a
 # `post` rule, with the body written there. Nothing else is ever a POST from `read`.
 POST_VERBS = (":getIamPolicy",)
@@ -159,7 +164,7 @@ GCP = rest.Profile(
     auth="Bearer", token_field="gcp_access_token", tie_field="gcp_project", user_agent="bab-tools",
     never_data=DATA_VERBS, never_credential=CREDENTIAL_VERBS, never_credential_ends=CREDENTIAL_ENDS,
     never_query=NEVER_QUERY, form_key="alt", form_value="json", post_verbs=POST_VERBS,
-    writes=True, change_apart=True,
+    writes=True, change_apart=True, never_grant_ends=GRANT_ENDS, never_grant_services=GRANT_SERVICES,
     page_token="nextPageToken", error_text=("error", "message"),
     service_example="compute", query_examples="fields, pageToken, filter",
     narrow=NARROW, shorten="trim it with fields=, or ask for a smaller page",

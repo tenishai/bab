@@ -93,6 +93,11 @@ NEVER_OPEN = (
     "**/components/*/query", "**/components/*/events/**", "**/containergroups/*/containers/*/logs",
     "**/deploymentscripts/*/logs", "**/deploymentscripts/*/logs/**",
 )
+# Never changed, whatever a catalogue or a request says: what decides who may do what. A
+# whole segment of the address's path, in any case: anything under the provider that
+# holds role assignments, role definitions, policy and locks, and the one that holds
+# managed identities. Reads of them are the read permissions' to open.
+NEVER_GRANT = ("microsoft.authorization", "microsoft.managedidentity")
 # Query keys that widen what an answer holds: `$expand` is how a machine's user data is asked for.
 NEVER_QUERY = ("$expand",)
 # Keys whose values are never in an answer, whichever entry opened the call: the end of a
@@ -216,7 +221,7 @@ AZURE = rest.Profile(
     own_tools=OWN_TOOLS,
     placeholder="{subscription}", sample=SAMPLE_SUBSCRIPTION, hosts=(), exact_hosts=(HOST,),
     auth="Bearer", token_field="azure_access_token", tie_field="azure_subscription", user_agent="bab-tools",
-    never_open=NEVER_OPEN, never_whole=True, never_query=NEVER_QUERY, redact=REDACT,
+    never_open=NEVER_OPEN, never_grant=NEVER_GRANT, never_whole=True, never_query=NEVER_QUERY, redact=REDACT,
     dollar_query=True, loose_paths=True, page_next="nextLink", error_text=("error", "message"), writes=True,
     service_example="compute", query_examples="$filter, $top, $skiptoken",
     narrow=NARROW, shorten="ask for a smaller page with $top, or name a narrower path",

@@ -33,6 +33,14 @@ All notable changes to bab are documented here. The format follows
     tool never opens: a path segment that is never opened, a key that is never written,
     a Google Cloud call that reads data or hands back a credential, a path the Azure
     tool keeps closed. The same lists are asked again on every call.
+  - **What decides who may do what is never named.** No custom change, and no described
+    one, may set an IAM policy on Google Cloud (a path that ends `:setIamPolicy`) or
+    change its `iam` and `iamcredentials` services; name a path under Azure's
+    `Microsoft.Authorization` or `Microsoft.ManagedIdentity` providers, in any case;
+    or, on Okta, assign an admin role to a person or a group or name anything under
+    `iam`. Each is refused when a request is checked and again on every call. Sharing a
+    file in Google Workspace (a Drive `permissions` path) may be asked for, and its
+    reviewer is told that it shares files with other people or accounts.
   - **Held on every call.** A call is sent when a custom change the agent holds has a
     scope in force that names its service, its method and its path and holds the keys
     of its body. It is on record as `tool.wrote` under the scope's own path.

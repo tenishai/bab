@@ -731,7 +731,8 @@ def test_a_change_no_rule_allows_is_not_sent(writer):
              (f"okta users/{USER}/lifecycle/deactivate is closed on Okta whatever a permission says; no permission in the "
              "room allows it")),
             ({"method": "POST", "path": f"users/{USER}/roles", "body": {"type": "SUPER_ADMIN"}},
-             f"okta users/{USER}/roles is closed on Okta whatever a permission says; no permission in the room allows it"),
+             # An admin role decides who may do what: said as that, before the wall every closed path meets.
+             f"okta users/{USER}/roles decides who may do what on Okta, and is never changed through the room"),
             ({"method": "POST", "path": post, "body": {"id": USER, "scope": "USER", "note": "x" * rest.BODY_MAX}},
              "body is at most 256 KiB")):
         assert writer.said("write", arguments) == says, arguments

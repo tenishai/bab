@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from bab import catalogue, shapes
-from bab.service import tools_gcp
+from bab.service import rest, tools_gcp
 from bab.service.app import Settings, create_app
 from bab.service.identity import ConsoleAuth, StaticVerifier
 from bab.service.ledger import Ledger
@@ -20,6 +20,7 @@ from bab.service.minters import GcpMinter
 from bab.store import Tuple
 from tests import test_tools_azure as azure_room
 from tests import test_tools_gcp as gcp_room
+from tests import test_tools_gworkspace as workspace_room
 from tests import test_tools_okta as okta_room
 
 ADMIN, OWNER, LEDGER = gcp_room.ADMIN, gcp_room.OWNER, gcp_room.LEDGER
@@ -319,8 +320,8 @@ def test_a_custom_request_is_read_whole_shown_as_it_will_be_held_and_flagged_as_
     # What the Google Cloud tool never sends, and what no catalogue may open, is never named.
     ({"service": "secretmanager", "method": "POST", "path": "secrets/db/versions/1:access"}, "path",
      "names secrets, which is never opened"),
-    ({"service": "iam", "method": "POST", "path": "serviceAccounts/x/keys"}, "path", "names keys, which is never opened"),
-    ({"service": "iam", "method": "POST", "path": "serviceAccounts/x:signBlob"}, "path",
+    ({"service": "compute", "method": "POST", "path": "serviceAccounts/x/keys"}, "path", "names keys, which is never opened"),
+    ({"service": "compute", "method": "POST", "path": "serviceAccounts/x:signBlob"}, "path",
      "hands back a credential: the gcp tools never send it, and no change may name it"),
     ({"service": "cloudkms", "method": "POST", "path": "locations/x/keyRings/y/cryptoKeys/z:decrypt"}, "path",
      "reads what a service holds: the gcp tools never send it, and no change may name it"),
@@ -367,13 +368,13 @@ def test_a_custom_change_is_made_on_the_paths_and_with_the_keys_approved_and_on_
         failed, said = r.call("change", {"service": "compute", "method": "POST", **call})
         assert failed and "is outside what was approved on gcp-prod: this agent may custom change on compute: POST " in said, said
     # What is never sent stays closed whatever a scope's * stands in for.
-    wide = approved(r, "gcp-prod", GCP_CUSTOM, {"service": "iam", "method": "POST", "path": ["serviceAccounts/*/*"]},
+    wide = approved(r, "gcp-prod", GCP_CUSTOM, {"service": "run", "method": "POST", "path": ["services/*/*"]},
                     widened_because="A test of the wall.")
     assert wide["permission"] == GCP_CUSTOM
-    failed, said = r.call("change", {"service": "iam", "method": "POST", "path": "serviceAccounts/builder/keys"})
-    assert failed and said == ("iam POST serviceAccounts/builder/keys names keys, which is never opened; no change in the "
+    failed, said = r.call("change", {"service": "run", "method": "POST", "path": "services/builder/keys"})
+    assert failed and said == ("run POST services/builder/keys names keys, which is never opened; no change in the "
                                "room allows it")
-    failed, said = r.call("change", {"service": "iam", "method": "POST", "path": "serviceAccounts/builder/x", "body": {"password": "p"}})
+    failed, said = r.call("change", {"service": "run", "method": "POST", "path": "services/builder/x", "body": {"password": "p"}})
     assert failed and said == ("body.password is never written: a credential, or what a person signs in with; no change in "
                                "the room sends it")
     assert len(r.google.sent) == before
@@ -503,3 +504,104 @@ def test_an_okta_custom_change_is_held_like_any_other_and_what_okta_never_opens_
         failed, said = r.call("write", {"method": "POST", **call})
         assert failed and "is outside what was approved on okta: this agent may custom change on okta: POST" in said, said
     assert len(r.okta.sent) == before
+
+
+# ---- what decides who may do what is never changed through the room -----------------
+
+def who(label: str) -> str:
+    return f"decides who may do what on {label}, and is never changed through the room"
+
+
+def refused(r, integration, shape, scope) -> list[tuple]:
+    out = check(r, integration, shape, scope)
+    assert out["ok"] is False
+    return [(p["dimension"], p["sentence"]) for p in out["problems"]]
+
+
+def test_a_google_cloud_change_never_sets_an_iam_policy_or_touches_the_identity_services(monkeypatch):
+    r = google_cloud(monkeypatch)
+    said = who("Google Cloud")
+    policy = "zones/us-central1-a/instances/web-1:setIamPolicy"
+    assert refused(r, "gcp-prod", GCP_CUSTOM, {"service": "compute", "method": "POST", "path": policy}) == [
+        ("path", f"path {policy} {said}")]
+    for service in ("iam", "iamcredentials"):
+        assert refused(r, "gcp-prod", GCP_CUSTOM, {"service": service, "method": "POST", "path": "serviceAccounts/x"}) == [
+            ("service", f"{service} {said}")]
+    # Whatever is approved, the call itself is asked again, on the path as it was called.
+    approved(r, "gcp-prod", GCP_CUSTOM, {"service": "compute", "method": "POST", "path": ["zones/*/instances/*"]},
+             widened_because="Ledger restarts whichever instance is unhealthy.")
+    before = len(r.google.sent)
+    for service, path in (("compute", policy), ("compute", "zones/a/instances/web-1:SETIAMPOLICY"), ("iam", "serviceAccounts/x")):
+        failed, answer = r.call("change", {"service": service, "method": "POST", "path": path})
+        assert failed and answer == f"{service} {path} {said}", answer
+    assert len(r.google.sent) == before and r.events("tool.wrote") == []
+    # A described change is held to the same list: a catalogue that names one is not read.
+    rule = {"method": "POST", "path": "services/*:setIamPolicy", "segment": "^[a-z-]+$", "about": "x", "body": "none"}
+    base = "https://run.googleapis.com/v2/projects/{project}"
+    with pytest.raises(ValueError, match="decides who may do what on Google Cloud: no change may name it"):
+        rest._writes(tools_gcp.GCP, {"service": "run", "write": [rule]}, "mutate", base)
+    with pytest.raises(ValueError, match="decides who may do what"):
+        rest._writes(tools_gcp.GCP, {"service": "iam", "write": [{**rule, "path": "serviceAccounts/*"}]}, "mutate",
+                     "https://iam.googleapis.com/v1/projects/{project}")
+    # A read of the same service is the read permissions' to open, as before.
+    r.google.answers[f"https://iam.googleapis.com/v1/projects/{PROJECT}/serviceAccounts"] = {"accounts": []}
+    assert r.call("read", {"service": "iam", "path": "serviceAccounts"})[0] is False
+
+
+def test_an_azure_change_never_names_the_providers_that_decide_access_in_any_case(az):
+    r, said = az, who("Azure")
+    for path in ("providers/Microsoft.Authorization/roleAssignments/11111111-1111-1111-1111-111111111111",
+                 "resourceGroups/my-group/providers/microsoft.authorization/locks/keep",
+                 "resourceGroups/g/providers/Microsoft.Network/dnsZones/z/providers/MICROSOFT.AUTHORIZATION/policyAssignments/p",
+                 "resourceGroups/my-group/providers/Microsoft.ManagedIdentity/userAssignedIdentities/builder"):
+        assert refused(r, "azure-prod", AZ_CUSTOM, {"service": "resources", "method": "PUT", "path": path}) == [
+            ("path", f"path {path} {said}")]
+    # A * that stands where the provider would is asked again on the call's own path.
+    approved(r, "azure-prod", AZ_CUSTOM, {"service": "resources", "method": "PUT", "path": ["resourceGroups/my-group/providers/*/*/*"]},
+             widened_because="A test of the wall.")
+    before = len(r.arm.sent)
+    for path in ("resourceGroups/my-group/providers/microsoft.authorization/locks/keep",
+                 "resourceGroups/my-group/providers/Microsoft.ManagedIdentity/userAssignedIdentities/builder"):
+        failed, answer = r.call("change", {"service": "resources", "method": "PUT", "path": path, "body": {}})
+        assert failed and answer == f"resources {path} {said}", answer
+    assert len(r.arm.sent) == before and r.events("tool.wrote") == []
+    # A read of role assignments is as it was.
+    assert r.call("read", {"service": "authorization", "path": "providers/Microsoft.Authorization/roleAssignments"})[0] is False
+
+
+def test_an_okta_change_never_assigns_an_admin_role_or_names_anything_under_iam(monkeypatch):
+    r = okta_room.room(monkeypatch)
+    assert r.put(ceiling=(okta_room.READ,)).status_code == 200
+    r.grant([okta_room.READ])
+    group, user, said = okta_room.GROUP, okta_room.USER, who("Okta")
+    for path in (f"users/{user}/roles", f"users/{user}/roles/ra1/targets/groups/{group}", f"groups/{group}/roles",
+                 "iam/resource-sets", "iam/roles/custom/permissions/x"):
+        assert refused(r, "okta", "okta_custom_change", {"method": "POST", "path": path}) == [("path", f"path {path} {said}")]
+    approved(r, "okta", "okta_custom_change", {"method": "POST", "path": ["users/*/*", "*/*"]}, widened_because="A test of the wall.")
+    before = len(r.okta.sent)
+    for path in (f"users/{user}/roles", "iam/resource-sets"):
+        failed, answer = r.call("write", {"method": "POST", "path": path, "body": {"type": "SUPER_ADMIN"}})
+        assert failed and answer == f"okta {path} {said}", answer
+    assert len(r.okta.sent) == before and r.events("tool.wrote") == []
+
+
+def test_a_workspace_request_that_shares_a_file_is_flagged_for_its_reviewer_and_still_filed(monkeypatch):
+    r = workspace_room.room(monkeypatch)
+    assert r.put(ceiling=(workspace_room.READ,)).status_code == 200
+    r.grant([workspace_room.READ])
+    path = f"files/{workspace_room.FILE}/permissions"
+    out = check(r, "workspace", "gworkspace_custom_change", {"service": "drive", "method": "POST", "path": path,
+                                                             "body_key": ["role", "type", "emailAddress"]})
+    assert (out["ok"], out["problems"]) == (True, [])
+    assert out["flags"] == [CUSTOM_FLAG, {"dimension": None, "sentence": (
+        f"path {path} shares files with other people or accounts, or changes who can open them")}]
+    # One permission of a file is the same thing; any other path of Drive says nothing of sharing.
+    assert check(r, "workspace", "gworkspace_custom_change", {"service": "drive", "method": "PATCH", "path": f"{path}/anyone",
+                                                              "body_key": ["role"]})["flags"][-1]["sentence"].endswith(
+        "or changes who can open them")
+    plain = check(r, "workspace", "gworkspace_custom_change", {"service": "drive", "method": "PATCH",
+                                                               "path": f"files/{workspace_room.FILE}", "body_key": ["name"]})
+    assert plain["ok"] and plain["flags"] == [CUSTOM_FLAG]
+    filed = r.c.post("/requests", json={"agent": "ledger", "integration": "workspace", "permissions": ["gworkspace_custom_change"],
+                                        "scope": {"service": "drive", "method": "POST", "path": path}, "reason": WHY}, headers=OWNER)
+    assert filed.status_code == 201 and any(f["sentence"].endswith("or changes who can open them") for f in filed.json()["flags"])

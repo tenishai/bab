@@ -298,6 +298,18 @@ class Profile:
     # to, the base's own path included, and not only in the part of it a call names: for a
     # vendor whose base can be written at any depth of one tree of paths.
     never_whole: bool = False
+    # Never changed, whatever a catalogue or a request says: what decides who may do what.
+    # `never_grant` is matched as `never_open` is (a whole segment, or with a `/` or a `*` a
+    # glob over the whole path, in any case), `never_grant_ends` is what a path may not end
+    # with (a `:verb`), and `never_grant_services` are the services whose whole purpose is
+    # identity. Asked of a change alone, described or custom (`grants`): a read of the same
+    # path is the read permissions' to open.
+    never_grant: tuple[str, ...] = ()
+    never_grant_ends: tuple[str, ...] = ()
+    never_grant_services: tuple[str, ...] = ()
+    # Paths a custom change may name and its reviewer is told of: each a glob as above, and
+    # what a change there does, as the end of a sentence.
+    change_flags: tuple[tuple[str, str], ...] = ()
     # Keys whose values are never in an answer, by the key's own name (`ALWAYS_REDACTED`).
     always_redact: tuple[str, ...] = ()
     # Keys whose values are never in an answer whichever entry opened the call, each the
@@ -519,6 +531,31 @@ def _never_kind(profile: Profile, path: str, base: str = "") -> str | None:
     return None
 
 
+def _named_by(profile: Profile, words: tuple[str, ...], path: str) -> bool:
+    """Whether `path` is one `words` name: each a whole segment, or with a `/` or a `*` in it
+    a glob over the whole path, in any case."""
+    segments = path.lower().split("/")
+    return any(_compiled(word, profile.placeholder, "", True).fullmatch(path) is not None if "/" in word or "*" in word
+               else word.lower() in segments for word in words)
+
+
+def grants(profile: Profile, service: str, path: str, base: str = "") -> bool:
+    """Whether a change on `service` at `path` decides who may do what: the service is one
+    whose whole purpose is identity, or the path is one the profile names
+    (`never_grant`, `never_grant_ends`). No change may name it, described or custom."""
+    whole = _whole(profile, path, base)
+    return service in profile.never_grant_services \
+        or (bool(profile.never_grant_ends) and whole.lower().endswith(tuple(e.lower() for e in profile.never_grant_ends))) \
+        or _named_by(profile, profile.never_grant, whole)
+
+
+def never_granted(profile: Profile, service: str, path: str, base: str = "") -> None:
+    """A change that decides who may do what is not sent, whatever is approved."""
+    if grants(profile, service, path, base):
+        raise Refused(f"{service} {_shown(path)} decides who may do what on {profile.label}, and is never changed "
+                      "through the room")
+
+
 def _fixed(profile: Profile, path: str) -> bool:
     """Whether a path is one of the reads the vendor spells as a POST."""
     low = path.lower()
@@ -664,7 +701,12 @@ def _writes(profile: Profile, raw: dict, tier: str, base: str = "") -> tuple[Wri
         raise _Bad("write must be a list of {method, path, about, body}")
     if writes and tier == "read":
         raise _Bad("write is for a permission above the read tier: a read permission changes nothing")
-    return tuple(_write(profile, rule, tier, f"write[{i}]", base) for i, rule in enumerate(writes))
+    made = tuple(_write(profile, rule, tier, f"write[{i}]", base) for i, rule in enumerate(writes))
+    for i, rule in enumerate(made):
+        # A described change is held to what no change may name, as a custom one is.
+        if grants(profile, str(raw.get("service") or ""), rule.glob, base):
+            raise _Bad(f"write[{i}] {rule.glob!r} decides who may do what on {profile.label}: no change may name it")
+    return made
 
 
 def _data(profile: Profile, raw: dict, tier: str, base: str = "") -> dict:
@@ -2310,8 +2352,8 @@ def custom_services(profile: Profile, found: dict[str, tuple[Rest, ...]]) -> dic
     out: dict[str, Rest] = {}
     for service, rests in seen.items():
         base = rests[0].base
-        if any(rest.base != base for rest in rests) or not (profile.fixed_hosts or profile.host_field
-                                                             or profile.placeholder in base):
+        if any(rest.base != base for rest in rests) or service in profile.never_grant_services \
+                or not (profile.fixed_hosts or profile.host_field or profile.placeholder in base):
             continue
         common = tuple(pair for pair in rests[0].query if all(pair in rest.query for rest in rests))
         out[service] = Rest(service=service, base=base, query=common)
@@ -2410,17 +2452,19 @@ def change(profile: Profile, call: Call, found: dict[str, tuple[Rest, ...]], row
     toolset with code of its own sends its changes through. `row` is the connection the
     call is for and `key` what names it at the vendor ("" where the lease says). It is
     decided on the row and then on the lease, and what is never sent is refused before
-    either. The lease is the agent's on everything it holds there, or for a profile that
+    either: what the profile never opens, and what decides who may do what (`never_granted`). The lease is the agent's on everything it holds there, or for a profile that
     says so (`change_apart`) on the one permission the change is made under, so the token
     a change is sent with is one made for a change. A change is sent with the query its
     rule sets, and for a toolset of its own code or a custom change with the query its
     entry sets too, and with nothing a call wrote."""
     call.integration = where = row["id"]
     shaped(path, profile, found)
+    never_granted(profile, service, path)  # said first: it is the more telling of the two walls
     never(profile, service, path)
     under, entry, _, _ = allowed_write(profile, found, where, row["expanded"], service, method, path, body, key,
                                        call.catalogue, scopes=row.get("scopes"), text=text)
     never(profile, service, path, entry.base)
+    never_granted(profile, service, path, entry.base)
     lease = Lease(profile, call, row, key, permissions=[under] if profile.change_apart else None)
 
     def once() -> dict[str, Any]:
@@ -2608,10 +2652,13 @@ def _vet_custom(checked: shapes.Checked, action: Any, cat: Catalogue, connection
     if not named and len(services) == 1:
         named = where["service"] = [next(iter(services))]  # the vendor has one: it is the one meant
     entry = services.get(named[0]) if len(named) == 1 else None
+    closed = len(named) == 1 and named[0] in profile.never_grant_services
     if not named:
         problem("service", f"a custom change names the service it is on: one of {', '.join(services)}")
     elif len(named) > 1:
         problem("service", "a custom change is on one service: file one request for each")
+    elif closed:
+        problem("service", f"{named[0]} decides who may do what on {profile.label}, and is never changed through the room")
     elif entry is None and any(rest.service == named[0] for rests in found.values() for rest in rests):
         problem("service", f"{named[0]} cannot take a custom change: it is read at more than one address, or at one "
                            f"that is not held to this {profile.noun}")
@@ -2628,13 +2675,21 @@ def _vet_custom(checked: shapes.Checked, action: Any, cat: Catalogue, connection
         shown = _shown(path)
         why = family.custom_problem(path)
         kind = _never_kind(profile, path, entry.base if entry is not None else "") if why is None else None
-        if why:
+        if not closed and (why is None or why.startswith("names ")) \
+                and grants(profile, "", path, entry.base if entry is not None else ""):
+            problem("path", f"path {shown} decides who may do what on {profile.label}, and is never changed through the room")
+        elif why:
             problem("path", f"path {shown} {why}")
         elif kind:
             problem("path", f"path {shown} "
                             + {"data": "reads what a service holds", "credential": "hands back a credential"}.get(
                                 kind, f"is closed on {profile.label}")
                             + f": the {profile.toolset} tools never send it, and no change may name it")
+        else:
+            # What may be asked for and a reviewer should know of: said, never refused.
+            said = next((what for glob, what in profile.change_flags if _named_by(profile, (glob,), path)), None)
+            if said:
+                checked.flags.append({"dimension": None, "sentence": f"path {shown} {said}"})
     for key in where.get("body_key") or []:
         why = family.key_problem(key)
         if why:
@@ -2694,6 +2749,7 @@ def profile_for(cat: Catalogue, vendor: str) -> Profile:
         vendor=vendor, toolset=vendor, label=label, api=label, noun="connection", lister="api", data=True,
         placeholder="{host}", auth=said.auth, token_field="token", tie_field="",
         agent_in_user_agent=said.agent_in_user_agent, never_open=NEVER_OPENED, always_redact=ALWAYS_REDACTED,
+        never_grant=shapes.NEVER_GRANTED.get(vendor, ()), change_flags=shapes.CHANGE_FLAGS.get(vendor, ()),
         page_token=said.page_token, page_link=said.page_link, error_text=said.error_text,
         service_example=vendor, query_examples="limit, after", narrow=smaller, shorten=smaller, **token)
 
