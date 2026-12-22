@@ -1309,11 +1309,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                             vendor=integ.vendor, ceiling=list(integ.ceiling or []), connection=integ.id,
                             lister=lister, offers=offers if offer else None, now=now)
 
-    def put_shape_tuple(s, agent: str, shape: str, integration: str, now: datetime) -> None:
-        """The one tuple a shape's scoped grants share, written to stand for the grant just made."""
+    def settle_shape(s, agent: str, shape: str, integration: str, now: datetime, have=None) -> Tuple | None:
+        """The one tuple `agent`'s scoped grants of `shape` on `integration` share, made to
+        say what the ledger says now (`grants.settle_shape_tuple`): there while any of them
+        is neither revoked nor past its end, with the latest end among them or none when one
+        has none, and gone when none is left. Called after an approval, a revoke and a
+        sweep, so ending one grant never ends another's access."""
+        cutoff = rfc3339(now)
         ends = [g.expires_at for g in ledger.active_grants(s, agent, integration)
-                if g.permission == shape and isinstance(g.scope, dict) and not g.gated]
-        store.write([Tuple(f"agent:{agent}", shape, obj(integration), None if None in ends else max(ends))])
+                if g.permission == shape and isinstance(g.scope, dict) and not g.gated
+                and not (g.expires_at and g.expires_at <= cutoff)]
+        return grants.settle_shape_tuple(store, agent, shape, obj(integration), ends, have)
 
     def decide_scoped(s, req: Request, body: DecideBody, actor: str, now: datetime) -> dict:
         """Approve one scoped request: the scope as filed, or as the reviewer narrowed it
@@ -1361,7 +1367,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                        expires_at=rfc3339(ends) if ends else None, granted_by=actor, created_at=now, scope=doc)
         s.add(row)
         s.flush()
-        put_shape_tuple(s, req.agent, name, req.integration, now)
+        settle_shape(s, req.agent, name, req.integration, now)
         narrowed = doc.get("where") != filed.get("where")
         req.scope = doc
         req.status, req.outcome = "approved", {name: "granted", **({"narrowed_from": filed} if narrowed else {})}
@@ -2483,7 +2489,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         access away, and the room has settled who the owner is before it asks. Any other
         caller is refused as before. `on_behalf_of` is the person the room is asking for;
         it is written to the `grant.revoked` event beside `by_room`, and decides nothing.
-        The credential the agent holds there is ended either way."""
+        The credential the agent holds there is ended either way.
+        A scoped grant is one of several an agent may hold of a write shape on a connection:
+        its row ends, and the tuple they share is settled (`settle_shape`), so the others
+        keep working and the last one to go takes the tuple with it."""
         by_room = caller.actor == settings.room_actor
         if not by_room:
             reviewer(caller)
@@ -2495,7 +2504,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(404, "no such active grant")
             rel = f"{g.permission}_gated" if g.gated else g.permission
             try:
-                store.delete([Tuple(f"agent:{g.agent}", rel, obj(g.integration), g.expires_at)])
+                if isinstance(g.scope, dict):
+                    # A scoped grant shares its tuple with the agent's other grants of the
+                    # shape there: the row ends, and the tuple stays for as long as one of
+                    # those is in force.
+                    g.revoked_at, g.revoked_by = now, caller.actor
+                    settle_shape(s, g.agent, g.permission, g.integration, now)
+                else:
+                    store.delete([Tuple(f"agent:{g.agent}", rel, obj(g.integration), g.expires_at)])
             except StoreError as exc:
                 raise HTTPException(503, f"the store cannot answer: {exc}") from exc
             g.revoked_at, g.revoked_by = now, caller.actor
@@ -3009,6 +3025,15 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         now = settings.now()
         try:
             dead = grants.sweep(store, now)
+            # A scoped grant that ran out may have shared its tuple with one that has not:
+            # each shape's tuple is made to say what the ledger says now.
+            with ledger.session() as s:
+                shared = sorted({(g.agent, g.permission, g.integration) for g in s.scalars(
+                    select(GrantRow).where(GrantRow.revoked_at.is_(None), GrantRow.scope.is_not(None)))
+                    if isinstance(g.scope, dict)})
+                have = store.read_all() if shared else []
+                for agent, shape, integration in shared:
+                    settle_shape(s, agent, shape, integration, now, have)
         except StoreError as exc:
             raise HTTPException(503, f"the store cannot answer: {exc}") from exc
         settle_kept(now, force=True)

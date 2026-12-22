@@ -6,6 +6,7 @@ Sheets behind httpx. The one shape is `gworkspace_sheet_write`: cells of the spr
 a request names.
 """
 
+import datetime
 import json
 
 import httpx
@@ -19,6 +20,7 @@ from tests.test_tools_gworkspace import (
     OWNER,
     READ,
     SHEET,
+    T0,
     WRITE,
     Room,
     room,
@@ -433,3 +435,62 @@ def test_a_reviewer_may_hold_a_dimension_the_request_left_open(r):
     assert [f["sentence"] for f in again["flags"]] == ["no spreadsheet named: this request is for every spreadsheet the agent can edit"]
     assert opened(again) == [{"service": "sheets", "method": "PUT", "path": "spreadsheets/*/values/{text}"},
                              {"service": "sheets", "method": "POST", "path": "spreadsheets/*/values/{text}:append"}]
+
+
+# ---- one tuple, many grants ------------------------------------------------------------
+
+def shape_tuples(r: Room) -> list[str]:
+    return sorted(str(t) for t in r.store.tuples if t.relation == SHEET and t.user == "agent:ledger")
+
+
+def test_the_grants_of_a_shape_share_one_tuple_and_ending_one_leaves_the_others(r):
+    tuple_ = f"agent:ledger {SHEET} integration:workspace"
+    week = approved(r, {"spreadsheet": [BUDGET]}, days=7)
+    assert shape_tuples(r) == [f"{tuple_} until 2026-11-03T12:00:00Z"]
+    month = approved(r, {"spreadsheet": [FORECAST]}, days=30)
+    assert shape_tuples(r) == [f"{tuple_} until 2026-11-26T12:00:00Z"]
+    # A grant with no end beside two that have one: the tuple has none.
+    unending = approved(r, {"spreadsheet": [BUDGET], "range": "Totals"})
+    assert shape_tuples(r) == [tuple_]
+    assert [g["id"] for g in r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][1:]] == [
+        week["id"], month["id"], unending["id"]]
+    # Revoked, the tuple runs to the latest end among the ones left; the room may end a grant for an owner.
+    assert r.c.delete(f"/grants/{unending['id']}", headers=OWNER).status_code == 403
+    out = r.c.delete(f"/grants/{unending['id']}?on_behalf_of=owner@example.com", headers=ROOM_ACTOR)
+    assert out.status_code == 200 and out.json()["revoked"] == unending["id"]
+    assert shape_tuples(r) == [f"{tuple_} until 2026-11-26T12:00:00Z"]
+    assert r.events("grant.revoked")[-1] == {"grant": unending["id"], "agent": "ledger", "permission": SHEET,
+                                             "leases_ended": 0, "by_room": True, "on_behalf_of": "owner@example.com"}
+    assert r.c.delete(f"/grants/{month['id']}", headers=ADMIN).status_code == 200
+    assert shape_tuples(r) == [f"{tuple_} until 2026-11-03T12:00:00Z"]
+    assert r.c.delete(f"/grants/{month['id']}", headers=ADMIN).status_code == 404
+    # The last one to go takes the tuple with it, and nothing else on the connection.
+    assert r.c.delete(f"/grants/{week['id']}", headers=ADMIN).status_code == 200
+    assert shape_tuples(r) == [] and f"agent:ledger {READ} integration:workspace" in map(str, r.store.tuples)
+    assert [g["permission"] for g in r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"]] == [READ]
+
+
+def test_a_grant_that_runs_out_leaves_the_tuple_to_the_ones_that_have_not(r):
+    tuple_ = f"agent:ledger {SHEET} integration:workspace"
+    week = approved(r, {"spreadsheet": [BUDGET]}, days=7)
+    approved(r, {"spreadsheet": [FORECAST]}, days=30)
+    r.clock["now"] = T0 + datetime.timedelta(days=8)
+    # The week's grant has run out. Nothing is swept, since the tuple stands for the month's.
+    assert r.c.post("/sweep", headers=ADMIN).json()["expired_tuples_deleted"] == 0
+    assert shape_tuples(r) == [f"{tuple_} until 2026-11-26T12:00:00Z"]
+    states = {g["id"]: g["state"] for g in r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"]}
+    assert states[week["id"]] == "expired" and list(states.values()).count("active") == 2
+    # A grant made now, to end before the month's does, leaves the end where it is.
+    approved(r, {"spreadsheet": [BUDGET], "range": "Totals"}, days=3)
+    assert shape_tuples(r) == [f"{tuple_} until 2026-11-26T12:00:00Z"]
+    r.clock["now"] = T0 + datetime.timedelta(days=31)
+    assert r.c.post("/sweep", headers=ADMIN).json()["expired_tuples_deleted"] == 1 and shape_tuples(r) == []
+    # A tuple that went missing while a grant is in force is put back by the next sweep.
+    unending = approved(r, {"spreadsheet": [BUDGET]})
+    r.store.tuples = {t for t in r.store.tuples if t.relation != SHEET or t.user != "agent:ledger"}
+    assert r.c.post("/sweep", headers=ADMIN).status_code == 200 and shape_tuples(r) == [tuple_]
+    # A store that cannot answer refuses the revoke whole: the row is still a grant.
+    r.store.broken = True
+    assert r.c.delete(f"/grants/{unending['id']}", headers=ADMIN).status_code == 503
+    r.store.broken = False
+    assert r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]["id"] == unending["id"]

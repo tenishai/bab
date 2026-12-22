@@ -4,6 +4,12 @@ A grant is written only after the ceiling check (`ceiling.permitted`). Its expir
 comes from the action's tier unless the caller sets one; the tuple carries it as
 OpenFGA's `grant_window` condition, so the store stops honouring it on time with
 no sweeper in the path. `sweep` deletes what has already expired, for tidiness.
+
+A write shape (bab/shapes.py) may be granted to one agent on one object several
+times, each grant for a scope and with an end of its own. The store holds one
+tuple for a subject, a relation and an object, so those grants share one:
+`settle_shape_tuple` keeps it while any of them is in force and removes it when
+none is. Which grant opens what, and until when, is the ledger's to say.
 """
 
 from __future__ import annotations
@@ -45,6 +51,32 @@ def grant(store: Store, cat: Catalogue, team: str, g: ceiling.Grant, now: dateti
     store.write([t])
     log.info("granted %s", t)
     return t
+
+
+def settle_shape_tuple(store: Store, agent: str, shape: str, object: str, ends, have=None) -> Tuple | None:
+    """Make the store hold the one tuple that stands for every scoped grant of `shape`
+    that `agent` has in force on `object`, and answer it. `ends` is the end of each such
+    grant, None for one that has none: with any, the tuple runs to the latest of them, or
+    has no end when one of them has none; with none, there is no tuple. Whatever else the
+    store holds under that subject, relation and object is deleted, so a grant that was
+    revoked or ran out never leaves a tuple behind and one that stays keeps its own.
+    `have` is the store's tuples when the caller has already read them. The ceiling is
+    the caller's to check before it writes the grant this settles."""
+    ends = list(ends)
+    subject = "agent:*" if agent == "*" else (agent if ":" in agent else f"agent:{agent}")
+    key = (subject, shape, object)
+    want = None
+    if ends:
+        want = Tuple(*key, None if any(end is None for end in ends) else max(ends))
+    there = [t for t in (store.read_all() if have is None else have) if t.key == key]
+    gone = [t for t in there if t != want]
+    if gone:
+        store.delete(gone)
+    if want is not None and want not in there:
+        store.write([want])
+    if gone or (want is not None and want not in there):
+        log.info("settled %s %s %s: %s", subject, shape, object, want or "no grant in force")
+    return want
 
 
 def expired(store: Store, now: datetime) -> list[Tuple]:
