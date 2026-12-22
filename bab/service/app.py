@@ -31,7 +31,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import object_session
 from starlette.background import BackgroundTask
 
-from bab import ceiling, grants, shapes
+from bab import carried, ceiling, grants, shapes
 from bab.catalogue import Catalogue
 from bab.door import Door, Verdict, rfc3339
 from bab.service.identity import Caller, ConsoleAuth, IdentityError
@@ -94,6 +94,8 @@ SCOPE_READERS = {"rest": "bab.service.rest"}
 # AWS: a session held to the list's one action reads the values, and a check is told what
 # only the service knows about the account (bab/service/aws_changes.py).
 SCOPE_READERS["aws"] = "bab.service.aws_changes"
+# A carried server: the values are the ones the connection itself keeps (bab/carried.py).
+SCOPE_READERS[carried.NAME] = "bab.carried"
 NOT_GRANTED = "not granted"
 
 
@@ -511,9 +513,17 @@ def sign_call(params: dict, fields: dict, agent: str, tool: str, integration: st
     return None
 
 
+def _closed_to_all(rules: dict | None, tool: str) -> bool:
+    """Whether a connection's `tool_rules` name `tool` for nobody: an empty list."""
+    tools = rules.get("tools") if isinstance(rules, dict) else None
+    known = named_tool(tools, tool) if isinstance(tools, dict) else None
+    return known is not None and tools[known] == []
+
+
 def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: str, integration: str,
                   sign: dict | None = None, ruled: bool = True,
-                  never: Callable[[str], bool] | None = None) -> tuple[dict | list | None, bytes]:
+                  never: Callable[[str], bool] | None = None, scoped: carried.Held | None = None,
+                  opened: list | None = None) -> tuple[dict | list | None, bytes]:
     """What the carrier answers in the server's place, or None, and the body that goes on.
     `rules` is the connection's `tool_rules`; None is a connection that must have
     them and has none yet, which opens no tool. Only `tools/call` is held to the rules:
@@ -525,7 +535,20 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
     it is the signed one, written as JSON again. `ruled` False is a connection that signs
     and has no rules: every tool is open on it. `never` is the vendor's own word on a tool
     (a minter's `never_open`): one it names is open to nobody, whatever the rules say and
-    whatever the agent holds, and is asked before the rules are."""
+    whatever the agent holds, and is asked before the rules are.
+    `scoped` is what the agent holds of the vendor's write shapes on the connection, as the
+    ledger has it for this call (bab/carried.py `Held`). `held` never holds a shape, so no
+    rule opens a tool to one. A call the agent's whole permissions do not open is asked of
+    the scopes: it goes on when its tool is one a shape opens and its arguments fit a
+    scope in force, and is answered here with what is approved when they do not. On a
+    connection with no rules, a tool a shape names is open only to a permission the shape
+    says opens it whole, or to a scope. A tool the rules name for nobody stays closed, and
+    so does every tool of a connection that must have rules and has none. A call is held
+    to its scope again once it is signed. A call made under a scope whose credential is
+    made for that scope is sent by itself: a body that holds it and another `tools/call`
+    is refused whole. `opened` is given what each `tools/call` that names a tool goes on
+    under, in the order `carried_calls` reads them: the grant, or None for a call no
+    scope opened. It says something only of a body that goes on."""
     unread = mcp_error(None, f"this call to {integration} cannot be read against its tool rules")
     try:
         said = json.loads(content, object_pairs_hook=_said_once)
@@ -534,6 +557,7 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
         return unread, content
     asked: list[tuple[object, str | None]] = []  # each request's id, and why it is refused if it is
     signed = False
+    calls, alone = 0, None  # the tool calls in the body, and one of them that is sent by itself
     try:
         for message in said if isinstance(said, list) else [said]:
             method = _field(message, "method") if isinstance(message, dict) else None
@@ -541,28 +565,49 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
                 continue  # an answer to the server, or nothing a server takes as a request
             why = None
             if method == "tools/call":
+                calls += 1
                 params = _field(message, "params")
                 tool = _field(params, "name") if isinstance(params, dict) else None
                 named = isinstance(tool, str) and bool(tool)
+                under = None
                 if named and never is not None and never(tool):
                     why = f"{tool[:64]} on {integration} is open to no agent"
-                elif not ruled:
-                    pass  # nothing to hold the call to
-                elif not named:
-                    why = f"{agent} named no tool to call on {integration}"
-                elif rules is None:
-                    why = f"{integration} has no tool rules yet, so {agent} may not call {tool[:64]} on it"
-                elif not tool_is_open(rules, tool, held):
-                    why = f"{agent} may not call {tool[:64]} on {integration}"
+                else:
+                    gates = scoped.gates(tool) if scoped is not None and named else []
+                    if not ruled:
+                        whole = not gates or scoped.whole(gates)  # nothing else holds the call
+                    elif not named:
+                        whole, why = False, f"{agent} named no tool to call on {integration}"
+                    elif rules is None:
+                        whole, why = False, f"{integration} has no tool rules yet, so {agent} may not call {tool[:64]} on it"
+                    else:
+                        whole = tool_is_open(rules, tool, held)
+                    if why is None and not whole:
+                        why = f"{agent} may not call {tool[:64]} on {integration}"
+                        if scoped is not None and not _closed_to_all(rules, tool):
+                            verdict = scoped.decide(tool, _field(params, "arguments"))
+                            under, why = (None, verdict) if isinstance(verdict, str) else (verdict, None)
                 fields = sign.get(named_tool(sign, tool)) if sign and named and why is None else None
                 if fields:
                     why = sign_call(params, fields, agent, tool, integration)
                     signed = True
+                    if why is None and under is not None:
+                        # What goes on is the signed call: it is held to its scope as it leaves.
+                        again = scoped.decide(tool, _field(params, "arguments"))
+                        why = again if isinstance(again, str) else None
+                if why is None and under is not None and under.narrow:
+                    alone = tool
+                if opened is not None and named and tool.strip():
+                    opened.append(under if why is None else None)
             request_id = _field(message, "id")
             usable = isinstance(request_id, (str, int, float)) and not isinstance(request_id, bool)
             asked.append((request_id if usable else None, why))
-    except _SaidTwice:
+    except (_SaidTwice, carried.Twice):
         return unread, content
+    if alone is not None and calls > 1 and not any(why for _, why in asked):
+        apart = (f"{alone[:64]} on {integration} is called under an approved change, in a request of its own: send "
+                 "it apart from other tool calls")
+        asked = [(request_id, apart) for request_id, _ in asked]
     first = next((why for _, why in asked if why), None)
     if first is None:
         try:
@@ -579,6 +624,8 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
 
 # The most of a tool's name the record keeps.
 TOOL_NAME_MAX = 128
+# The most tools a connection lists under each of `spec.tools.read` and `spec.tools.write`.
+TOOLS_LISTED_MAX = 2000
 # The most of a carried answer the carrier keeps a copy of to read how a call ended. An
 # answer that says a call failed is short; a longer one is passed on and not read.
 ANSWER_READ_MAX = 64 * 1024
@@ -1040,6 +1087,27 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             for n in names:
                 if n not in known:
                     raise HTTPException(422, f"{n[:64]!r} in tool_rules.{where} is not a permission the catalogue has for {vendor}")
+
+    def tools_or_422(spec: dict) -> None:
+        """A connection's `tools`, when it has them: the tools its server offers, as the
+        room read them when it connected it. `read` and `write` are each a list of tools, a
+        tool its name or `{name, description}`. `write` is what a change that names its
+        tools is picked from (bab/carried.py `connection_values`)."""
+        if "tools" not in spec:
+            return
+        tools = spec["tools"]
+        if not isinstance(tools, dict) or set(tools) - {"read", "write"}:
+            raise HTTPException(422, "tools is an object with read and write and nothing else")
+        for kind, listed in tools.items():
+            if not isinstance(listed, list) or len(listed) > TOOLS_LISTED_MAX:
+                raise HTTPException(422, f"tools.{kind} is a list of at most {TOOLS_LISTED_MAX} tools")
+            for tool in listed:
+                name = tool.get("name") if isinstance(tool, dict) else tool
+                if not isinstance(name, str) or not name.strip() or len(name) > TOOL_NAME_MAX \
+                        or (isinstance(tool, dict) and (set(tool) - {"name", "description"}
+                                                        or not isinstance(tool.get("description", ""), str))):
+                    raise HTTPException(422, f"tools.{kind} names each tool as text of at most {TOOL_NAME_MAX} "
+                                             "characters, or as name and description")
 
     def sign_or_422(spec: dict) -> None:
         """A connection's `sign`, when it has one: for each tool, for each field, one rule.
@@ -1566,6 +1634,44 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         except Exception as exc:  # noqa: BLE001 - nor is the tidying after it
             log.warning("tool calls kept long enough were not taken off the record: %s", exc.__class__.__name__)
 
+    def record_wrote(agent: str, rows: list[dict]) -> None:
+        """One `tool.wrote` event for each carried call a scoped grant opened: who, on
+        which integration, under which permission and grant, the tool by its name, and how
+        the call ended. Never an argument or an answer. Unlike `tool.called`, the row is
+        kept. A ledger that cannot take it is a log line: the call is made by then."""
+        if not rows:
+            return
+        try:
+            now = settings.now()
+            with ledger.session() as s:
+                for row in rows:
+                    ledger.event(s, now, "tool.wrote", agent, agent=agent, via="proxy", **row)
+                s.commit()
+        except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
+            log.warning("%d change(s) %s made through a carried server were not put on record: %s", len(rows), agent,
+                        exc.__class__.__name__)
+
+    def carried_live(agent: str, integration: str) -> tuple[str, dict[str, list[dict]], bool]:
+        """What `agent` holds of the carrier's write shapes on a carried connection, read
+        from the ledger now: the row its grants are on (the connection, or the one child
+        under it the agent holds, as a lease lands on it), the scoped grants in force
+        there by permission (`Ledger.live_scopes`), and whether it holds anything else
+        there. One read each time it is asked: nothing remembers the answer."""
+        cutoff = rfc3339(settings.now())
+        with ledger.session() as s:
+            integ = s.get(Integration, integration)
+            try:
+                integ = resolve_child(s, agent, integ) if integ is not None else None
+            except HTTPException:
+                integ = None  # more than one child: the lease says so
+            if integ is None:
+                return integration, {}, True
+            live = {name: rows for name, rows in ledger.live_scopes(s, agent, integ.id, cutoff).items()
+                    if getattr(getattr(cat.action(name), "shape", None), "family", None) == carried.NAME}
+            other = any(not isinstance(g.scope, dict) and cat.action(g.permission) is not None
+                        and not (g.expires_at and g.expires_at <= cutoff) for g in ledger.active_grants(s, agent, integ.id))
+            return integ.id, live, other
+
     # ---- routes ------------------------------------------------------------
 
     @app.get("/healthz")
@@ -1639,7 +1745,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         have them, and a save without them leaves the connection with none.
         `spec.sign` says which fields of which tools the carrier signs with the agent's name
         (`sign_or_422`, `carry`), on the same terms. The room replaces the two by themselves
-        with `PUT /integrations/{id}/rules`."""
+        with `PUT /integrations/{id}/rules`.
+        `spec.tools` is what the connection's server offers, as the room read it (`read`,
+        `write`: `tools_or_422`): a change that names its tools is picked from `write`."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
         if names:
@@ -1658,6 +1766,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(422, str(exc)) from exc
         tool_rules_or_422(body.spec, body.vendor)
         sign_or_422(body.spec)
+        tools_or_422(body.spec)
         now = settings.now()
         stale: set[tuple[str, str]] = set()
         remade = False
@@ -2205,12 +2314,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         with ledger.session() as s:
             integ = integration_or_404(s, integration)
             vendor, kind, held = integ.vendor, integ.kind, list(integ.ceiling or [])
+            mint_spec = mint_spec_of(s, integ)
         label = cat.vendor(vendor).label or vendor
         found = cat.shapes_for(vendor)
 
         def why_not(action) -> str | None:
             if kind == "org":
                 return f"{integration} is an organization: a change is asked for on one of the accounts under it"
+            # A family may say a shape has nothing to be held to on this row (`unset_why`).
+            unset = getattr(shapes.family_of(action.shape), "unset_why", lambda *_: None)(action.shape, integration, mint_spec)
+            if unset:
+                return unset
             if action.name not in held:
                 return (f"{integration} grants nothing to agents as it is saved: an admin saves the connection with "
                         "what agents may hold there")
@@ -2262,7 +2376,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             values, truncated = importlib.import_module(SCOPE_READERS[action.shape.family]).scope_values(
                 cat, vendor, integration, body.agent, made, d.listing, search=search, within=(body.within or "").strip())
         except shapes.ListError as exc:
-            raise HTTPException(502, f"the {d.name}s could not be read: {exc}") from exc
+            # 502: the vendor could not be read. A reader may say otherwise (`status`): a
+            # connection that keeps no list of its own is 409.
+            raise HTTPException(getattr(exc, "status", 502), f"the {d.name}s could not be read: {exc}") from exc
         with ledger.session() as s:
             ledger.event(s, now, "scope.listed", caller.actor, agent=body.agent, integration=integration,
                          shape=action.name, dimension=d.name, values=len(values), truncated=truncated)
@@ -2575,7 +2691,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         permission, and no more of the level than that.
         A write shape is leased only while a scoped grant of it is in force, and, where
         its scope is held by bab's own tools alone (`shapes.Family.tools_alone`), only to
-        them: any other caller's lease leaves it out and names it under `refused`.
+        them: any other caller's lease leaves it out and names it under `refused`. One
+        whose scope the carrier holds (`carrier_alone`, bab/carried.py) is leased to a
+        carried call alone. Where such a shape says the credential itself is made for the
+        scope (`bind.carried.credential`), it is leased only by name, never in a lease on
+        everything, and the credential is made from the connection's settings with the
+        scopes in force in their place (`narrowed`): a GitHub token for a change is for
+        the repositories its scopes name and the permissions the shape needs. Such a
+        credential is kept apart from one made for other scopes.
         A shape whose scope is written into the credential itself (`own_session`: AWS) is
         leased only by a lease that names it and nothing else. The minter is handed the
         scoped grants in force (`scopes`), the answer names their ids under `scopes`, and
@@ -2632,6 +2755,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 s.commit()
                 raise HTTPException(403, f"{agent} holds nothing on {iid}")
             granted, gated, refused = [], [], []
+            narrowing: tuple[str, ...] = ()  # what a credential made for scopes was narrowed to
 
             def holds_outright(a) -> bool:
                 """Whether the store says the agent holds `a` here, by its own name or through
@@ -2665,11 +2789,32 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # its own: it is leased only when the lease names it and nothing else, so
                 # no read rides with a change and no change rides with a read.
                 alone = bool(body.permissions) and len(wanted) == 1
-                held_back = [a for a in granted if a.shape is not None and (
-                    not in_force.get(a.name) or (via != "tools" and shapes.family_of(a.shape).tools_alone)
-                    or (getattr(shapes.family_of(a.shape), "own_session", False) and not alone))]
+
+                def kept_back(a) -> bool:
+                    family = shapes.family_of(a.shape)
+                    if not in_force.get(a.name) or (via != "tools" and family.tools_alone):
+                        return True
+                    if getattr(family, "own_session", False) and not alone:
+                        return True
+                    if getattr(family, "carrier_alone", False):
+                        # The carrier holds the scope as it reads each call, so no other
+                        # caller is leased it; and a credential that is made for the scope
+                        # is made for a call the scope opened, never as part of everything.
+                        return via != "proxy" or (bool(a.shape.bind.get("credential")) and not body.permissions)
+                    return False
+
+                held_back = [a for a in granted if a.shape is not None and kept_back(a)]
                 refused += [a.name for a in held_back]
                 granted = [a for a in granted if a not in held_back]
+                made_for = [a for a in granted if a.shape is not None and a.shape.bind.get("credential")]
+                if made_for:
+                    try:
+                        mint_spec, narrowing = carried.FAMILY.narrowed(
+                            mint_spec, [(a.shape, [row["scope"] for row in in_force[a.name]]) for a in made_for])
+                    except carried.NothingLeft:
+                        # Nothing the scopes name is the connection's any more: no credential is made.
+                        refused += [a.name for a in made_for]
+                        granted = [a for a in granted if a not in made_for]
             # The scoped grants a session of its own is made from, as the ledger has them now.
             scoped = {a.name: in_force[a.name] for a in granted
                       if a.shape is not None and getattr(shapes.family_of(a.shape), "own_session", False)}
@@ -2697,6 +2842,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # Such a credential is good for the grants it was made from and no others:
                 # one made before a grant was approved, revoked or ran out is not handed out again.
                 key = (*key, tuple(sorted(grant for ids in scoped_ids.values() for grant in ids)))
+            elif narrowing:
+                # One narrowed to what its scopes name is kept apart from one narrowed to anything else.
+                key = (*key, narrowing)
             resolved = {"resolved_from": body.integration} if iid != body.integration else {}
             said_scopes = {"scopes": scoped_ids} if scoped else {}
             held = live.get(key)
@@ -2842,6 +2990,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         if proxy_verifier is None:
             return _mcp_refusal(501, "this service is not set up to carry MCP calls (BAB_PROXY_TOKEN_AUDIENCE)")
         started, known = time.monotonic(), {}
+        wrote: dict[int, carried.Opened] = {}  # the calls of this request a scoped grant opened, by their place
 
         def on_record(asked: bytes, outcome: str | Callable[[list[tuple[object, str]]], list[str]],
                       ended: float | None = None) -> None:
@@ -2856,13 +3005,19 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 record_calls(known["agent"], "proxy", [
                     {"integration": integration[:64], "tool": tool, "outcome": how, "ms": ms}
                     for (_, tool), how in zip(calls, outcomes, strict=True)])
+                # A call a scoped grant opened, once it may have been sent: the change is on
+                # the record that is kept, under the grant it was made under.
+                record_wrote(known["agent"], [
+                    {"integration": known.get("on", integration[:64]), "permission": wrote[n].permission, "tool": tool,
+                     "outcome": how, "grant": wrote[n].grant}
+                    for n, ((_, tool), how) in enumerate(zip(calls, outcomes, strict=True)) if n in wrote and how != "refused"])
             except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
                 log.warning("a carried call on %s was not put on record: %s", integration[:64], exc.__class__.__name__)
 
         def recorded(asked: bytes, outcome: str) -> BackgroundTask | None:
             return BackgroundTask(on_record, asked, outcome) if request.method == "POST" else None
 
-        def settle() -> tuple[str, str, dict[str, str], Callable[[bytes], tuple[dict | list | None, bytes]] | None]:
+        def settle() -> tuple[str, str, dict[str, str], Callable | None]:
             agent = known["agent"] = proxied_agent(authorization)
             with ledger.session() as s:
                 integ = integration_or_404(s, integration)
@@ -2877,29 +3032,75 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(409, str(exc)) from exc
             if not address:
                 raise HTTPException(409, f"{integration!r} names no address to call (url)")
-            lease = lease_for(agent, LeaseBody(integration=integration), "proxy")
+            # The vendor's write shapes that the carrier holds, and what the agent holds of
+            # them here, read from the ledger for this call and for no other.
+            offered = tuple(a for a in cat.shapes_for(vendor) if a.shape.family == carried.NAME)
+            on, live, other = carried_live(agent, integration) if offered else (integration, {}, True)
+            known["on"] = on
+            made_for = sorted(name for name in live if cat.action(name).shape.bind.get("credential"))
+            if made_for and not other:
+                # Nothing is held here but changes whose credential is made for their scopes:
+                # what is not a call one of them opens (the server's greeting, its list of
+                # tools) is sent with the credential made for all of them.
+                lease = lease_for(agent, LeaseBody(integration=on, permissions=made_for), "proxy")
+            else:
+                lease = lease_for(agent, LeaseBody(integration=integration), "proxy")
             sign_in = carried_sign_in(vendor, lane, lease.get("credential") or {})
             if not lease.get("granted") or not sign_in:
                 raise HTTPException(403, f"{agent} holds nothing on {integration}")
             sign = spec.get("sign") if isinstance(spec.get("sign"), dict) else None
             # A vendor's own word on its tools: one it names is open to nobody (Wiz).
             never = getattr(minters.get(vendor), "never_open", None)
+            # What the agent holds is what this lease was granted: the same answer the
+            # credential was made from, so no second lease is taken to read it. A level it
+            # was granted is every permission the level covers, so a rule that names one
+            # of those is met by the level. A write shape is never among them: it opens a
+            # tool by its scope, not by a rule.
+            held = [name for name in cat.expanded(lease["granted"]) if getattr(cat.action(name), "shape", None) is None]
+            scoped = None
+            if offered and (live or any(not a.shape.bind["named_by"] for a in offered)):
+                # A lane that asks the server to read only changes nothing: no scope opens a tool on it.
+                scoped = carried.Held(offered, live, held, agent, integration,
+                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES)
             ruled = True
             if "tool_rules" in spec:
                 rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}
             elif getattr(minters.get(vendor), "carried_only", False):
                 rules = None  # one account for every agent, and nothing yet says whose tools are whose
-            elif sign or never is not None:
+            elif sign or never is not None or scoped is not None:
                 rules, ruled = None, False
             else:
                 return agent, address, sign_in, None
-            # What the agent holds is what this lease was granted: the same answer the
-            # credential was made from, so no second lease is taken to read it. A level it
-            # was granted is every permission the level covers, so a rule that names one
-            # of those is met by the level.
-            held = list(cat.expanded(lease["granted"]))
-            return agent, address, sign_in, lambda content: refused_calls(
-                content, rules, held, agent, integration, sign, ruled, never)
+
+            def decide(content: bytes) -> tuple[dict | list | None, bytes, dict[str, str] | None]:
+                """`refused_calls` for this request, and the sign-in of a credential made
+                for the scopes its call was opened by, when there is such a call."""
+                opened: list = []
+                answer, body = refused_calls(content, rules, held, agent, integration, sign, ruled, never, scoped, opened)
+                if answer is not None:
+                    return answer, body, None
+                wrote.update({n: under for n, under in enumerate(opened) if under is not None})
+                names = sorted({under.permission for under in wrote.values() if under.narrow})
+                if not names:
+                    return None, body, None
+                # One call, by itself (`refused_calls`): it is answered under its own id.
+                (request_id, tool), *_ = carried_calls(content)
+                try:
+                    made = lease_for(agent, LeaseBody(integration=on, permissions=names), "proxy")
+                    token = carried_sign_in(vendor, lane, made.get("credential") or {})
+                    why = None if set(names) <= set(made.get("granted") or []) and token else (
+                        f"{agent}'s access on {integration} changed while {tool[:64]} was read; ask again")
+                except HTTPException as exc:
+                    token = None
+                    why = exc.detail if isinstance(exc.detail, str) else (
+                        f"{agent}'s access on {integration} changed while {tool[:64]} was read; ask again")
+                if why is not None:
+                    wrote.clear()
+                    refusal = mcp_error(request_id, why)
+                    return ([refusal] if content.lstrip().startswith(b"[") else refusal), body, None
+                return None, body, token
+
+            return agent, address, sign_in, decide
 
         try:
             agent, address, sign_in, refused = await run_in_threadpool(settle)
@@ -2921,10 +3122,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         headers["Accept-Encoding"] = "identity"
         content = asked = await request.body()
         if refused is not None and request.method == "POST":
-            answer, signed = refused(content)
+            # Off the event loop: it may read the ledger and make a credential.
+            answer, signed, made = await run_in_threadpool(refused, content)
             if answer is not None:
                 log.info("carry: a tool call by %s on %s was refused and not sent on", agent, integration)
                 return JSONResponse(answer, background=recorded(asked, "refused"))
+            if made:
+                headers.update(made)  # the credential made for the scopes the call was opened by
             if signed is not content:
                 # The body is now the carrier's own JSON, so it is named as that; its length
                 # is counted when the request is built, and the caller's is never passed on.

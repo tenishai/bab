@@ -1101,14 +1101,18 @@ def test_the_github_catalogue_is_three_labelled_levels(world):
          "description": "Read code, issues, pull requests, checks and workflow runs", "room_default": True,
          "covers": [], "level": None, "hidden": False}]
     # Read is the one level the room may allow itself (on an agent's own repository set).
-    assert [p["room_default"] for p in tree["groups"][1]["permissions"]] == [False, False]
-    assert [(p["name"], p["label"]) for p in tree["groups"][1]["permissions"]] == [
-        ("github_pulls_review", "Review pull requests"), ("github_pulls_write", "Open pull requests")]
+    assert [p["room_default"] for p in tree["groups"][1]["permissions"]] == [False, False, False, False]
+    # The two levels that change things are kept for the grants that name them and no longer
+    # offered: each is asked for as the shape after it, for the repositories a request names.
+    assert [(p["name"], p["label"], p["hidden"], p.get("shape")) for p in tree["groups"][1]["permissions"]] == [
+        ("github_pulls_review", "Review pull requests", True, None), ("github_pulls_write", "Open pull requests", True, None),
+        ("github_pulls_review_in", "Review pull requests in a repository", False, True),
+        ("github_pulls_open_in", "Open pull requests in a repository", False, True)]
     # A vendor's row with no label of its own gets null, and nothing but GitHub's Read is a room default.
     rows = [p for v in ("aws", "datadog") for g in c.get(f"/catalogue/{v}", headers=OWNER).json()["groups"] for p in g["permissions"]]
     assert {p["name"]: p["label"] for p in rows}["datadog_logs_read"] is None
     assert not any(p["room_default"] for p in rows)
-    assert c.get("/catalogue", headers=OWNER).json()["vendors"][5]["permissions"] == {"read": 1, "mutate": 2}
+    assert c.get("/catalogue", headers=OWNER).json()["vendors"][5]["permissions"] == {"read": 1, "mutate": 4}
 
 
 def test_a_child_may_hang_under_a_service_connection_one_level_deep(world):
@@ -1645,9 +1649,11 @@ def test_an_owners_pick_changes_the_repositories_and_nothing_else(repos):
     assert put("github-watson", made, ["github_repos_read"], headers=ADMIN).status_code == 200
     r = put("github-watson", {"name": "anything", "installation_id": "999", "repositories": [" acme-docs ", "acme-docs", "acme-web"]},
             ["github_repos_read", "github_pulls_write"])
-    assert (r.status_code, r.json()["ceiling"]) == (200, ["github_repos_read"])
+    # (The vendor's write shapes ride with any ceiling: each is granted only for a scope a reviewer approves.)
+    short = ["github_repos_read", "github_pulls_review_in", "github_pulls_open_in"]
+    assert (r.status_code, r.json()["ceiling"]) == (200, short)
     held = row("github-watson")
-    assert (held["ceiling"], held["name"], held["repositories"]) == (["github_repos_read"], "docs only", ["acme-docs", "acme-web"])
+    assert (held["ceiling"], held["name"], held["repositories"]) == (short, "docs only", ["acme-docs", "acme-web"])
     grant(c, "watson", "github-watson", ["github_repos_read"])
     c.post("/leases/for-agent", json={"agent": "watson", "integration": "github"}, headers=GATEWAY)
     assert gh.minted[-1]["spec"].get("installation_id") != "999"

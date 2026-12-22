@@ -1443,26 +1443,186 @@ actions:
   - {name: atlassian_confluence_comments_read, tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "Read comments on pages"}
   # One writing level for Jira (tenishai/kobo, 2026-11-03). The gateway's atlassian target keeps the
   # creating, editing, commenting and transitioning tools behind a scope only this permission opens;
-  # the connection's shared credential is the outer wall, and a room connected read-only never offers it.
-  - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues",
+  # the connection's shared credential is the outer wall. Kept for the grants that name it and no
+  # longer offered: work on issues is asked for as `atlassian_jira_project_write` below, for the
+  # projects a request names.
+  - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues", hidden: true,
      description: "Create and edit issues, add comments and move issues between statuses"}
+  # A WRITE SHAPE ON A CARRIED SERVER (`bind.carried`, bab/carried.py): four tools of
+  # Atlassian's own MCP server, each open under a scope that names its `action` (or names
+  # none) and held to the scope's projects. A new issue's `projectKey` is one of them. An
+  # issue that is there is named by its key, whose project is one of them (`pattern`, with
+  # `{value}` standing for a project): an issue's number alone, or a link to it, cannot be
+  # held to a project and is answered with `say`. One shape with `action`, not four: a
+  # request then says everything an agent does in a project in one line a reviewer reads,
+  # and a reviewer narrows it by taking an action away. A project is written, not listed:
+  # the server has no tool of its own that lists projects. The connection is one account
+  # for every agent, so its tool rules are asked first, as they always were, and a tool
+  # they name for nobody stays closed. The tools and their arguments are named as
+  # Atlassian's server lists them.
+  - name: atlassian_jira_project_write
+    tier: mutate
+    vendor: atlassian
+    group: Jira
+    label: "Work on the issues of a Jira project"
+    description: "Create, comment on, edit and move the issues of the Jira projects a request names"
+    extra:
+      shape:
+        say: "Work on issues of {project}: {action}"
+        not:
+          - "Issues of any other project, and making, changing or deleting a project."
+          - "Deleting an issue or a comment, and moving an issue to another project."
+          - "Confluence: no page is made or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: project
+            about: "The Jira projects whose issues the agent may work on, each by its key, in capitals: OPS. A key
+              holds on every Jira site the connection's account reaches."
+            required: true
+            max: 3
+            absent: "every project the connection's account can change"
+            values: pattern
+            pattern: {regex: "^[A-Z][A-Z0-9_]{1,9}$"}
+            example: "OPS"
+          - name: action
+            about: "What the agent may do with a project's issues: create them, comment on them, edit their
+              fields, or transition them through their workflow. Left out, all four."
+            required: false
+            max: 4
+            absent: "create, comment, edit and transition"
+            values: enum
+            enum: [create, comment, edit, transition]
+            example: "comment"
+        bind:
+          carried:
+            tools:
+              createJiraIssue:
+                when: {action: create}
+                hold:
+                  - {argument: projectKey, dimension: project}
+                  - argument: parent
+                    dimension: project
+                    pattern: "{value}-[1-9][0-9]{0,9}"
+                    like: "{value}-123"
+                    optional: true
+                    say: "a parent is named by its key, as in OPS-123, and is an issue of a project that was approved"
+              addOrEditJiraIssueComment:
+                when: {action: comment}
+                hold:
+                  - &jira_issue_of_project
+                    argument: issueIdOrKey
+                    dimension: project
+                    pattern: "{value}-[1-9][0-9]{0,9}"
+                    like: "{value}-123"
+                    say: "an issue is named by its key, as in OPS-123: its number alone or a link cannot be held to a project"
+              editJiraIssue:
+                when: {action: edit}
+                hold:
+                  - *jira_issue_of_project
+              transitionJiraIssue:
+                when: {action: transition}
+                hold:
+                  - *jira_issue_of_project
 
-  # ---- github: three levels, each a superset of the one before (Read < Review < Open). Each row
+  # ---- github: Read, and two changes that are asked for one scope at a time. Each row
   # names the GitHub App permissions it needs; the minter narrows an installation token to their
   # union (write wins over read per permission) and to the leased integration's `repositories`.
   # `label` is what a console shows; the names stay because grants carry them.
   # `room_default` on Read: the room allows it itself on an agent's own repository set (an agent
-  # is born reading its own repository); every other level, and Read anywhere else, is a reviewer's. ----
+  # is born reading its own repository); every other permission, and Read anywhere else, is a reviewer's.
+  # Review and Open pull requests are kept for the grants that name them and no longer
+  # offered: each is asked for as the shape below it, for the repositories a request names. ----
   - {name: github_repos_read,    tier: read,   vendor: github, group: Repositories,  label: "Read",
      room_default: true,
      description: "Read code, issues, pull requests, checks and workflow runs",
      extra: {permissions: {metadata: read, contents: read, issues: read, pull_requests: read, checks: read, actions: read}}}
   - {name: github_pulls_review,  tier: mutate, vendor: github, group: Pull requests, label: "Review pull requests",
+     hidden: true,
      description: "Comment on, approve or request changes to pull requests",
-     extra: {permissions: {metadata: read, contents: read, issues: read, pull_requests: write, checks: read, actions: read}}}
+     extra: {permissions: &github_review_token {metadata: read, contents: read, issues: read, pull_requests: write, checks: read, actions: read}}}
   - {name: github_pulls_write,   tier: mutate, vendor: github, group: Pull requests, label: "Open pull requests",
+     hidden: true,
      description: "Create branches and commits and open pull requests",
-     extra: {permissions: {metadata: read, contents: write, issues: read, pull_requests: write, checks: read, actions: read}}}
+     extra: {permissions: &github_open_token {metadata: read, contents: write, issues: read, pull_requests: write, checks: read, actions: read}}}
+  # WRITE SHAPES ON A CARRIED SERVER (`bind.carried`, bab/carried.py): the tools of GitHub's
+  # own MCP server a scope opens, each with its `owner` and `repo` held to the repositories
+  # the scope names. `repo` is listed from the agent's own repository set, as the row keeps
+  # it (`list: {from: connection}`). `credential` says the token itself is made for the
+  # scope: a call a scope opens is sent with an installation token for the repositories the
+  # agent's scopes of that shape name and the permissions the shape needs, so GitHub holds
+  # the scope too, and the token a read is sent with is the one it always was. `whole`
+  # names the permissions that open the same tools without a scope, for a grant made
+  # before the shape. The tools are named as GitHub's server lists them.
+  - name: github_pulls_review_in
+    tier: mutate
+    vendor: github
+    group: Pull requests
+    label: "Review pull requests in a repository"
+    description: "Comment on and review pull requests in the repositories a request names"
+    extra:
+      permissions: *github_review_token
+      shape:
+        say: "Comment on and review pull requests in {repo}"
+        not:
+          - "Any other repository."
+          - "Branches, commits and files: no code is changed, and no pull request is opened, merged or closed."
+          - "Repository settings, secrets, workflows, releases and who has access."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: repo
+            about: "The repositories the agent may comment and review in, each as owner/name, from the agent's own
+              repository set on the connection."
+            required: true
+            max: 3
+            absent: "every repository in the agent's set"
+            values: listed
+            list: {from: connection, key: repositories}
+            example: "acme/acme-infra"
+        bind:
+          carried:
+            whole: [github_pulls_review, github_pulls_write]
+            credential: {repositories: repo}
+            tools:
+              add_issue_comment: &github_in_repo
+                hold:
+                  - {arguments: [owner, repo], join: "/", dimension: repo, fold: true}
+              pull_request_review_write: *github_in_repo
+  - name: github_pulls_open_in
+    tier: mutate
+    vendor: github
+    group: Pull requests
+    label: "Open pull requests in a repository"
+    description: "Create branches and commits and open and update pull requests in the repositories a request names"
+    extra:
+      permissions: *github_open_token
+      shape:
+        say: "Create branches and commits and open pull requests in {repo}"
+        not:
+          - "Any other repository."
+          - "Merging a pull request, deleting a file, and making or forking a repository."
+          - "Workflow files, repository settings, secrets, releases and who has access."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: repo
+            about: "The repositories the agent may push branches and commits to and open pull requests in, each as
+              owner/name, from the agent's own repository set on the connection."
+            required: true
+            max: 3
+            absent: "every repository in the agent's set"
+            values: listed
+            list: {from: connection, key: repositories}
+            example: "acme/acme-infra"
+        bind:
+          carried:
+            whole: [github_pulls_write]
+            credential: {repositories: repo}
+            tools:
+              create_branch: *github_in_repo
+              create_or_update_file: *github_in_repo
+              push_files: *github_in_repo
+              create_pull_request: *github_in_repo
+              update_pull_request: *github_in_repo
+              update_pull_request_branch: *github_in_repo
 
   # ---- okta: three permissions, each with what it opens to bab's `okta` toolset (`rest`).
   # An entry is gcp's (`service`, `base`, `allow`, `examples`) with the host written as the
@@ -1552,10 +1712,14 @@ actions:
               path: "logs"
               query: {filter: 'eventType eq "group.user_membership.add"', limit: 20, sortOrder: DESCENDING}
               keep: [published, eventType, displayMessage, outcome.result, actor.alternateId, actor.displayName, target, client.userAgent.rawUserAgent]
+  # Kept for the grants that name it and no longer offered: adding a person to a group is
+  # asked for as `okta_group_member_add` and assigning one to an app as `okta_app_assign`,
+  # each for the groups or the apps a request names. The profile rule opens nothing and has no shape.
   - name: okta_access_write
     tier: mutate
     vendor: okta
     group: Access
+    hidden: true
     label: "Change group membership and assignments"
     description: "Add a person to a group, assign a person to an app, and set the profile attributes the room allows"
     extra:
@@ -1568,13 +1732,15 @@ actions:
           max: {limit: 200}
           omit: *okta_directory_omit
           write:
-            - method: PUT
+            - &okta_group_add
+              method: PUT
               path: "groups/*/users/*"
               segment: "^[A-Za-z0-9]{16,40}$"
               about: "Add a person to a group: the group's Okta id, then the person's. Adding someone who is already
                 a member changes nothing."
               body: none
-            - method: POST
+            - &okta_app_add
+              method: POST
               path: "apps/*/users"
               segment: "^[A-Za-z0-9]{16,40}$"
               about: "Assign a person to an app directly, not through a group: the app's Okta id in the path, the
@@ -1604,6 +1770,122 @@ actions:
                     profile:
                       type: object
                       properties: {}
+  # Two write shapes (`extra.shape`, described where the gworkspace shapes are): each holds
+  # one rule of `okta_access_write` to the groups, the apps and the people a request names.
+  # A group, an app and a person are real ones, read with the connection's own token as the
+  # directory read opens them. Only a group Okta itself keeps the members of is a value: the
+  # members of a group an app or a rule fills are not added by hand.
+  - name: okta_group_member_add
+    tier: mutate
+    vendor: okta
+    group: Access
+    label: "Add people to a group"
+    description: "Add a person to the Okta groups a request names"
+    extra:
+      rest:
+        - service: okta
+          base: "https://{host}/api/v1"
+          write:
+            - *okta_group_add
+      shape:
+        say: "Add {person} to {group}"
+        not:
+          - "Any other group, and taking anyone out of a group."
+          - "Making, renaming or deleting a group, and changing what a group is assigned."
+          - "Passwords, sign-in factors, sessions and admin roles: these are never read or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: group
+            about: "The Okta groups the agent may add people to, by id. A person added to a group is given
+              what the group gives: the apps and the access assigned to it."
+            required: true
+            max: 3
+            absent: "any group"
+            values: listed
+            list:
+              through: okta_directory_read
+              service: okta
+              path: "groups"
+              query: {limit: 200}
+              search: {q: "{search}"}
+              value: id
+              label: profile.name
+              keep: {type: OKTA_GROUP}
+              one:
+                path: "groups/*"
+                keep: {type: OKTA_GROUP}
+            example: "00g1abcdEFGH2ijkl3m4"
+          - name: person
+            about: "The people the agent may add, by Okta id. Left out, the agent may add anyone to the groups
+              named."
+            required: false
+            max: 10
+            absent: "anyone"
+            values: listed
+            list: &okta_people
+              through: okta_directory_read
+              service: okta
+              path: "users"
+              query: {limit: 200}
+              search: {q: "{search}"}
+              value: id
+              label: profile.login
+              one:
+                path: "users/*"
+            example: "00u1abcdEFGH2ijkl3m4"
+        bind:
+          rest:
+            path: [group, person]
+  - name: okta_app_assign
+    tier: mutate
+    vendor: okta
+    group: Access
+    label: "Assign people to an app"
+    description: "Assign a person directly to the Okta apps a request names"
+    extra:
+      rest:
+        - service: okta
+          base: "https://{host}/api/v1"
+          write:
+            - *okta_app_add
+      shape:
+        say: "Assign {person} to {app}"
+        not:
+          - "Any other app, and taking an assignment away."
+          - "Changing an app: its settings, its sign-on and the groups assigned to it stay as they are."
+          - "Passwords, sign-in factors, sessions and admin roles: these are never read or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: app
+            about: "The Okta apps the agent may assign people to, by id."
+            required: true
+            max: 3
+            absent: "any app"
+            values: listed
+            list:
+              through: okta_directory_read
+              service: okta
+              path: "apps"
+              query: {limit: 200}
+              search: {q: "{search}"}
+              value: id
+              label: label
+              one:
+                path: "apps/*"
+            example: "0oa1abcdEFGH2ijkl3m4"
+          - name: person
+            about: "The people the agent may assign, by Okta id. Left out, the agent may assign anyone to the
+              apps named."
+            required: false
+            max: 10
+            absent: "anyone"
+            values: listed
+            list: *okta_people
+            example: "00u1abcdEFGH2ijkl3m4"
+        bind:
+          rest:
+            path: [app]
+            body: {id: person}
 
   # ---- fastly: one level over five reads, and one permission that changes something. Each
   # says what it opens to bab's `fastly` toolset (`rest`), in the shape the okta permissions
@@ -1768,10 +2050,13 @@ actions:
             - about: "The user the connection's token belongs to, and its role."
               path: "current_user"
               keep: [id, login, name, role, customer_id]
+  # Kept for the grants that name it and no longer offered: a purge is asked for as
+  # `fastly_key_purge` below, for the services and the keys a request names.
   - name: fastly_purge_write
     tier: mutate
     vendor: fastly
     group: Cache
+    hidden: true
     label: "Purge by surrogate key"
     description: "Purge every object tagged with one surrogate key from one service's cache. Purging a whole service is not offered."
     extra:
@@ -1782,13 +2067,68 @@ actions:
           # text, sent as one segment whatever it says, so it can never spell another path.
           # purge_all is another path, which no rule names.
           write:
-            - method: POST
+            - &fastly_purge
+              method: POST
               path: "service/*/purge/{text}"
               segment: "^[A-Za-z0-9]{16,40}$"
               about: "Purge every object tagged with one surrogate key from one service's cache: the service's id
                 in the path, the key as text. Fastly fetches each object again the next time it is asked for."
               body: none
               example: {path: "service/SU1Z0isxPaozGVKXdv0eY/purge/{text}", text: "product-1234"}
+  # A write shape (`extra.shape`, described where the gworkspace shapes are): the one purge
+  # rule, held to the services a request names and to the keys it names. A key is written
+  # whole, or as the start of the keys meant with a * after it, which a reviewer is shown.
+  - name: fastly_key_purge
+    tier: mutate
+    vendor: fastly
+    group: Cache
+    label: "Purge surrogate keys from a service"
+    description: "Purge the objects tagged with the surrogate keys a request names from the cache of the services it names"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          write:
+            - *fastly_purge
+      shape:
+        say: "Purge {surrogate_key} from {service}"
+        not:
+          - "Any other service, and purging everything a service holds at once."
+          - "Changing a service: no version, VCL, backend, domain or setting is made, edited or activated."
+          - "API tokens, logging endpoints, dictionary items and secret stores: these are never read or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Fastly services whose cache the agent may purge from, by id."
+            required: true
+            max: 2
+            absent: "every service"
+            values: listed
+            list:
+              through: fastly_services_read
+              service: fastly
+              path: "service"
+              query: {per_page: 100}
+              value: id
+              label: name
+              one:
+                path: "service/*"
+            example: "SU1Z0isxPaozGVKXdv0eY"
+          - name: surrogate_key
+            about: "The surrogate keys the agent may purge, each written whole: product-1234. One that ends
+              in * stands for every key that starts the same way, as in product-*. Each key holds on every
+              service named. Left out, any key."
+            required: true
+            max: 5
+            absent: "any surrogate key"
+            values: pattern
+            pattern: {regex: '^([^\s*]{1,199}\*?|\*)$'}
+            wildcard: flagged
+            example: "product-1234"
+        bind:
+          rest:
+            path: [service]
+            text: surrogate_key
 
   # ---- amplitude: one level. The room holds one service account (a client id and secret) and
   # each lease is a token Amplitude issues for it, read-only by Amplitude's own scope: Amplitude
@@ -1924,7 +2264,8 @@ actions:
               path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}"
               text: "Sheet1!A1:C10"
   # Kept for the grants that name it and no longer offered: a change to a sheet's cells is
-  # asked for as `gworkspace_sheet_write` below, for the spreadsheets it names.
+  # asked for as `gworkspace_sheet_write` below, for the spreadsheets it names, a change to
+  # a Doc's text as `gworkspace_doc_write` and a new file as `gworkspace_file_create`.
   - name: gworkspace_files_write
     tier: mutate
     vendor: gworkspace
@@ -1981,7 +2322,8 @@ actions:
                 path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}:append"
                 text: "Sheet1!A:C"
                 body: {values: [["Grace", 17, true]]}
-        - service: docs
+        - &gworkspace_doc_changes
+          service: docs
           base: "https://docs.googleapis.com/v1"
           write:
             - method: POST
@@ -2028,7 +2370,8 @@ actions:
                   requests:
                     - insertText: {endOfSegmentLocation: {segmentId: ""}, text: "\nA new last paragraph."}
                     - replaceAllText: {containsText: {text: "DRAFT", matchCase: true}, replaceText: "FINAL"}
-        - service: drive
+        - &gworkspace_file_making
+          service: drive
           base: "https://www.googleapis.com/drive/v3"
           write:
             - method: POST
@@ -2129,14 +2472,152 @@ actions:
             text: range
             unbounded: ["POST spreadsheets/*/values/{text}:append"]
             table: values
-  # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
-  # every server, granted per connection: holding one on a server says nothing about the
-  # next. The server sees the connection's one token; the gateway reads the grant and decides
-  # which of the server's tools the agent may call. ----
+  # The text of the Docs a request names: the one Docs rule, its * held to them.
+  - name: gworkspace_doc_write
+    tier: mutate
+    vendor: gworkspace
+    group: Files
+    label: "Change the text of a Doc"
+    description: "Add text to the Google Docs a request names, and replace text in them"
+    extra:
+      scopes: ["documents"]
+      rest:
+        - *gworkspace_doc_changes
+      shape:
+        say: "Change the text of {document}"
+        not:
+          - "Any other Doc, and any Sheet, Slides file or other file."
+          - "Deleting, renaming, moving or sharing a Doc, or changing who can open it."
+          - "Formatting, images, tables, comments and suggestions: text is added at the end or replaced, and
+            nothing else is changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: document
+            about: "The Google Docs the agent may change, by id. Each must be shared with the agent's own Google
+              address as an editor."
+            required: true
+            max: 3
+            absent: "every Doc the agent can edit"
+            values: listed
+            list:
+              through: gworkspace_files_read
+              service: drive
+              path: "files"
+              query:
+                q: "mimeType = 'application/vnd.google-apps.document' and trashed = false"
+                fields: "files(id,name,capabilities/canEdit),nextPageToken"
+                orderBy: "modifiedTime desc"
+                pageSize: 100
+                corpora: allDrives
+              search:
+                q: "mimeType = 'application/vnd.google-apps.document' and trashed = false and name contains '{search}'"
+              items: files
+              value: id
+              label: name
+              keep: {capabilities.canEdit: true}
+              one:
+                path: "files/*"
+                query: {fields: "id,name,mimeType,capabilities/canEdit"}
+                keep: {mimeType: "application/vnd.google-apps.document", capabilities.canEdit: true}
+            example: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF"
+        bind:
+          rest:
+            path: [document]
+  # A new file in the folders a request names: the one rule that makes a file, its
+  # `parents` held to them. The rule takes one parent and must be given it, so a file is
+  # made in a folder that was named or not at all. A lease for it also carries the scope
+  # that sees a shared folder: Drive takes a parent only from a token that can see it, and
+  # the permission opens no read.
+  - name: gworkspace_file_create
+    tier: mutate
+    vendor: gworkspace
+    group: Files
+    label: "Make files in a folder"
+    description: "Make a new, empty Doc, Sheet or Slides file in the shared drive folders a request names"
+    extra:
+      scopes: ["drive.readonly", "drive.file"]
+      rest:
+        - *gworkspace_file_making
+      shape:
+        say: "Make new files in {folder}"
+        not:
+          - "Any other folder, and a file in the agent's own Drive."
+          - "Changing, moving, deleting or sharing a file that is already there, or changing who can open it."
+          - "Uploading a file: a new Doc, Sheet or Slides file starts empty."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: folder
+            about: "The folders the agent may make files in, by id. Each must be in a shared drive the agent's
+              own Google address is a member of, with the right to edit."
+            required: true
+            max: 2
+            absent: "any folder the agent can edit"
+            values: listed
+            list:
+              through: gworkspace_files_read
+              service: drive
+              path: "files"
+              query:
+                q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+                fields: "files(id,name,capabilities/canEdit),nextPageToken"
+                orderBy: "modifiedTime desc"
+                pageSize: 100
+                corpora: allDrives
+              search:
+                q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '{search}'"
+              items: files
+              value: id
+              label: name
+              keep: {capabilities.canEdit: true}
+              one:
+                path: "files/*"
+                query: {fields: "id,name,mimeType,capabilities/canEdit"}
+                keep: {mimeType: "application/vnd.google-apps.folder", capabilities.canEdit: true}
+            example: "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        bind:
+          rest:
+            body: {parents: folder}
+  # ---- mcp: any MCP server the room connects: its read tools, and a change that is asked
+  # for the tools it is for. The same names on every server, granted per connection: holding
+  # one on a server says nothing about the next. The server sees the connection's one token;
+  # the gateway and the carrier read the grant and decide which of the server's tools the
+  # agent may call. Every tool is kept for the grants that name it and no longer offered. ----
   - {name: mcp_tools_read, tier: read, vendor: mcp, group: Tools, label: "Use its read tools",
      description: "Call the tools the server marks as read-only"}
-  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool",
+  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool", hidden: true,
      description: "Call every tool the server offers, including the ones that change things"}
+  # A WRITE SHAPE ON A CARRIED SERVER (`bind.carried`, bab/carried.py) whose tools the
+  # catalogue cannot know: `named_by` says the scope's own values are the tools it opens.
+  # They are listed from what the connection keeps (`spec.tools.write`: the tools the
+  # server marks as changing something, which the room sends when it connects the server).
+  # Nothing here knows a tool's arguments, so none is held, and every request of the shape
+  # says so to its reviewer.
+  - name: mcp_tools_call
+    tier: mutate
+    vendor: mcp
+    group: Tools
+    label: "Call named tools"
+    description: "Call the tools a request names, among the ones the server marks as changing something"
+    extra:
+      shape:
+        say: "Call {tool}"
+        not:
+          - "Any tool that is not named, and any tool of another server."
+          - "Reading: the tools the server marks as read-only are the agent's read access, and are not changed by this."
+        dimensions:
+          - name: tool
+            about: "The tools the agent may call, by the names the server lists them under, among the ones it
+              marks as changing something."
+            required: true
+            max: 3
+            absent: "every tool the server offers"
+            values: listed
+            list: {from: connection, key: tools.write}
+            example: "create_ticket"
+        bind:
+          carried:
+            named_by: tool
+            whole: [mcp_tools_write]
 
   # ---- agents: talking to another team's agent is a permission its owner requests ----
   - {name: a2a_ask, tier: read, vendor: agents, group: Colleagues, description: "Ask this agent for help; it answers from what it knows and never borrows a credential for the asker"}

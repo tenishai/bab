@@ -35,24 +35,27 @@ def test_okta_is_a_service_with_two_standing_reads_and_a_thirty_day_write():
     cat = load("catalogues/room.yaml")
     assert cat.vendor("okta").kind == "service" and cat.vendor("okta").label == "Okta"
     assert {a.name: a.tier for a in cat.for_vendor("okta")} == {
-        "okta_directory_read": "read", "okta_logs_read": "read", "okta_access_write": "mutate"}
+        "okta_directory_read": "read", "okta_logs_read": "read", "okta_access_write": "mutate",
+        "okta_group_member_add": "mutate", "okta_app_assign": "mutate"}
     # Each says what it opens to bab's own tools and nothing a minter reads; none is a room default.
     assert not any(a.room_default for a in cat.for_vendor("okta"))
-    assert all(set(a.extra) == {"rest"} for a in cat.for_vendor("okta")) and cat.vendor("okta").api is not None
+    assert all(set(a.extra) - {"shape"} == {"rest"} for a in cat.for_vendor("okta")) and cat.vendor("okta").api is not None
 
 
 def test_an_mcp_server_and_amplitude_are_services_whose_levels_are_granted_per_connection():
-    """Any MCP server shares two names, read tools and every tool, whatever the server: the
-    model is written once, so a server a room connects later needs no new relation."""
+    """Any MCP server shares the same names, whatever the server: its read tools, every tool
+    (kept for the grants that name it), and the tools a request names. The model is written
+    once, so a server a room connects later needs no new relation."""
     cat = load("catalogues/room.yaml")
     assert (cat.vendor("mcp").kind, cat.vendor("mcp").label) == ("service", "MCP server")
     assert (cat.vendor("amplitude").kind, cat.vendor("amplitude").label) == ("service", "Amplitude")
     assert {a.name: (a.tier, a.group, a.label) for a in cat.for_vendor("mcp")} == {
         "mcp_tools_read": ("read", "Tools", "Use its read tools"),
-        "mcp_tools_write": ("mutate", "Tools", "Use every tool")}
+        "mcp_tools_write": ("mutate", "Tools", "Use every tool"),
+        "mcp_tools_call": ("mutate", "Tools", "Call named tools")}
     assert {a.name: (a.tier, a.group, a.label) for a in cat.for_vendor("amplitude")} == {
         "amplitude_read": ("read", "Analytics", "Read and query analytics")}
-    assert not any(a.room_default or a.extra for v in ("mcp", "amplitude") for a in cat.for_vendor(v))
+    assert not any(a.room_default or set(a.extra) - {"shape"} for v in ("mcp", "amplitude") for a in cat.for_vendor(v))
 
 
 def test_wiz_is_a_service_with_full_read_access_over_seven_reads_and_no_write():
@@ -219,12 +222,15 @@ def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offer
     reads = lambda v: sorted(a.name for a in cat.for_vendor(v) if a.tier == "read" and not a.level)
     assert hidden["aws"] == reads("aws") and len(hidden["aws"]) == 43
     assert hidden["gcp"] == [n for n in reads("gcp") if n != "gcp_vertex_ai_user"] and len(hidden["gcp"]) == 25
-    assert hidden["atlassian"] == reads("atlassian") and len(hidden["atlassian"]) == 9
+    # (Jira's one writing level is hidden too: work on issues is asked for one scope at a time.)
+    assert hidden["atlassian"] == sorted([*reads("atlassian"), "atlassian_jira_issues_write"]) and len(hidden["atlassian"]) == 10
     assert hidden["azure"] == reads("azure") and len(hidden["azure"]) == 16
     # Datadog's twelve reads stay offered one by one beside the level.
-    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian", "gworkspace"))
-    # A change that is asked for as a scope takes the place of the level that changed files whole.
-    assert hidden["gworkspace"] == ["gworkspace_files_write"]
+    whole = {"gworkspace": ["gworkspace_files_write"], "okta": ["okta_access_write"], "fastly": ["fastly_purge_write"],
+             "github": ["github_pulls_review", "github_pulls_write"], "mcp": ["mcp_tools_write"]}
+    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian", *whole))
+    # A change that is asked for as a scope takes the place of the permission that changed things whole.
+    assert {v: hidden[v] for v in whole} == whole
     assert len(cat.action("datadog_all_read").covers) == 12 and len(cat.action("azure_all_read").covers) == 16
 
 
@@ -333,9 +339,17 @@ def test_a_write_shape_is_read_with_the_permission_it_is_on():
                                 "example": "c-1"}
 
 
-def test_the_rooms_one_shape_is_cells_of_named_spreadsheets():
+def test_the_rooms_first_shape_is_cells_of_named_spreadsheets():
     cat = load("catalogues/room.yaml")
-    assert [a.name for a in cat.shapes_for("gworkspace")] == ["gworkspace_sheet_write"]
+    assert [a.name for a in cat.actions if a.shape and a.shape.family == "carried"] == [
+        "atlassian_jira_project_write", "github_pulls_review_in", "github_pulls_open_in", "mcp_tools_call"]
+    # Datadog, Amplitude and Wiz have no change that is asked for this way.
+    assert not any(cat.shapes_for(v) for v in ("datadog", "amplitude", "wiz"))
+    assert [a.name for a in cat.actions if a.shape and a.shape.family == "rest"] == [
+        "okta_group_member_add", "okta_app_assign", "fastly_key_purge", "gworkspace_sheet_write", "gworkspace_doc_write",
+        "gworkspace_file_create"]
+    assert [a.name for a in cat.shapes_for("gworkspace")] == ["gworkspace_sheet_write", "gworkspace_doc_write",
+                                                             "gworkspace_file_create"]
     act = cat.action("gworkspace_sheet_write")
     assert (act.tier, act.hidden, act.extra["scopes"]) == ("mutate", False, ["spreadsheets"])
     # It changes what the level before it changed in a sheet, and reads nothing.
@@ -414,7 +428,7 @@ def test_the_rooms_one_shape_is_cells_of_named_spreadsheets():
     ({"list_": {"path": "users/tokens"}}, "shape dimension board list reads 'users/tokens', which is never opened (tokens)"),
     # How a scope holds the rules.
     ({"bind": {"path": []}}, "has 1 * in its path and bind.rest.path names 0: every * is pinned by a dimension"),
-    ({"bind": {"path": ["card"]}}, "shape bind.rest.path names card, which must be required and not a pattern"),
+    ({"bind": {"path": ["card"]}}, "shape bind.rest.path names card, which must not be a pattern"),
     ({"bind": {"path": ["room"]}}, "shape bind.rest.path names a dimension for each * of a rule's path, in order"),
     ({"bind": {"text": "board"}}, "shape bind.rest.text names the pattern dimension a rule's {text} must lie within"),
     ({"bind": {"text": None}}, "shape dimension card narrows nothing: bind.rest says what each dimension holds"),
