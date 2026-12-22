@@ -315,7 +315,8 @@ class RestFamily:
     values it must be one of. `text` names the dimension a rule's `{text}` must lie within.
     `unbounded` lists the rules, each as `METHOD path`, whose change can land past their
     `{text}`: such a rule is opened only by a value with no edge of its own. `body` names,
-    for a dotted key of a rule's body, the dimension its value must be one of. `table`
+    for a dotted key of a rule's body, the dimension its value must be one of, and for a
+    key that holds a list the dimension every item of it must be one of. `table`
     names the key of a rule's body that holds the rows written at the `{text}`: the table
     is then held to the value too, and not only the range that says where it starts.
 
@@ -359,9 +360,9 @@ class RestFamily:
         if not isinstance(path, list) or not all(isinstance(name, str) and name in names for name in path):
             raise ShapeError("bind.rest.path names a dimension for each * of a rule's path, in order")
         for name in path:
-            if not names[name].required or names[name].values == "pattern":
-                raise ShapeError(f"bind.rest.path names {name}, which must be required and not a pattern: a * is "
-                                 "one of the values asked for")
+            if names[name].values == "pattern":
+                raise ShapeError(f"bind.rest.path names {name}, which must not be a pattern: a * is one of the "
+                                 "values asked for")
         if not isinstance(text, str) or (text and (text not in names or names[text].values != "pattern")):
             raise ShapeError("bind.rest.text names the pattern dimension a rule's {text} must lie within")
         keys = [_rule_key(rule.get("method"), rule.get("path")) for _, rule in rules]
@@ -515,7 +516,12 @@ class RestFamily:
                 return False
         for key, name in (shape.bind.get("body") or {}).items():
             values = where.get(name)
-            if values and _scalar(_dig(body, key)) not in values:
+            if not values:
+                continue
+            # A key that holds a list is held whole: something is in it, and each is a value.
+            sent = _dig(body, key)
+            sent = sent if isinstance(sent, list) else [sent]
+            if not sent or any(_scalar(item) not in values for item in sent):
                 return False
         return True
 

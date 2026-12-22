@@ -44,6 +44,7 @@ DRIVE, SHEETS, DOCS = ("https://www.googleapis.com/drive/v3", "https://sheets.go
 FILE, FOLDER = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF", "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
 READ, WRITE = "gworkspace_files_read", "gworkspace_files_write"
 SHEET = "gworkspace_sheet_write"
+DOC, CREATE = "gworkspace_doc_write", "gworkspace_file_create"
 ASK = "its owner can ask for it"
 IDS = "^[A-Za-z0-9_-]{10,128}$"
 FILE_FIELDS = "id,name,mimeType,modifiedTime,webViewLink,size,parents,capabilities/canEdit"
@@ -234,10 +235,12 @@ def test_google_workspace_is_rows_in_the_catalogue_and_no_module():
     acts = cat.for_vendor("gworkspace")
     assert [(a.name, a.tier, a.group, a.label) for a in acts] == [
         (READ, "read", "Files", "Read shared files"), (WRITE, "mutate", "Files", "Change shared files"),
-        (SHEET, "mutate", "Files", "Change cells in a Sheet")]
+        (SHEET, "mutate", "Files", "Change cells in a Sheet"), (DOC, "mutate", "Files", "Change the text of a Doc"),
+        (CREATE, "mutate", "Files", "Make files in a folder")]
     # The level that changes files is kept for the grants that name it and no longer offered:
-    # a change to a sheet is asked for as a scope (tests/test_scoped.py).
-    assert [a.hidden for a in acts] == [False, True, False] and [bool(a.shape) for a in acts] == [False, False, True]
+    # each change is asked for as a scope (tests/test_scoped.py, tests/test_scoped_vendors.py).
+    assert [a.hidden for a in acts] == [False, True, False, False, False]
+    assert [bool(a.shape) for a in acts] == [False, False, True, True, True]
     assert acts[0].extra["scopes"] == ["drive.readonly", "documents.readonly", "spreadsheets.readonly",
                                        "presentations.readonly"]
     assert acts[1].extra["scopes"] == ["drive.readonly", "drive.file", "documents", "spreadsheets", "presentations"]
@@ -341,7 +344,7 @@ def test_the_card_is_listed_once_there_is_a_connection_and_agents_have_an_addres
         "required_scope": "gworkspace:read", "labels": {"vendor": "gworkspace"}}
     assert [{k: v for k, v in t.items() if k != "description"} for t in card["tools"]] == [
         {"name": "api", "permissions": ["*"], "risk": "low"}, {"name": "read", "permissions": ["*"], "risk": "low"},
-        {"name": "write", "permissions": [WRITE, SHEET], "risk": "write", "required_scope": "gworkspace:write"}]
+        {"name": "write", "permissions": [WRITE, SHEET, DOC, CREATE], "risk": "write", "required_scope": "gworkspace:write"}]
     # Nothing was asked of Google to list it, and nothing is leased until a tool calls.
     assert r.tokens.calls == [] and r.google.sent == [] and r.leases() == []
     # The connection gone, so is the card.
@@ -781,7 +784,8 @@ def test_a_change_no_rule_allows_is_not_sent(writer):
 
 def test_the_read_level_changes_nothing_and_a_change_is_decided_again_on_the_lease(monkeypatch):
     change = {"service": "docs", "method": "POST", "path": f"documents/{FILE}:batchUpdate", "body": APPEND}
-    lacking = (f"docs POST documents/{FILE}:batchUpdate is opened by gworkspace_files_write, which you do not hold on "
+    # What its owner can ask for is the change that is still offered: the one asked for as a scope.
+    lacking = (f"docs POST documents/{FILE}:batchUpdate is opened by gworkspace_doc_write, which you do not hold on "
                f"workspace; {ASK}")
     # The read level alone: refused on the row, before a lease, and its lease reads and no more.
     r = holding(monkeypatch, (READ,))

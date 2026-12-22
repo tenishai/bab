@@ -38,6 +38,7 @@ ALL, SERVICES, VCL, TLS, STATS, ACCOUNT, PURGE = (
     "fastly_all_read", "fastly_services_read", "fastly_vcl_read", "fastly_tls_read", "fastly_stats_read",
     "fastly_account_read", "fastly_purge_write")
 READS = (SERVICES, VCL, TLS, STATS, ACCOUNT)
+KEY_PURGE = "fastly_key_purge"
 EVERY = (ALL, *READS, PURGE)
 
 
@@ -163,8 +164,12 @@ def test_fastly_is_rows_in_the_catalogue_on_one_address_with_the_token_in_a_head
         (ALL, "read", "Access level", "Full read access"),
         (SERVICES, "read", "Services", "Services and configuration"), (VCL, "read", "Services", "VCL"),
         (TLS, "read", "TLS", "TLS certificates and domains"), (STATS, "read", "Statistics", "Traffic statistics"),
-        (ACCOUNT, "read", "Account", "Account"), (PURGE, "mutate", "Cache", "Purge by surrogate key")]
-    assert cat.action(ALL).covers == READS and not any(a.hidden or a.room_default for a in cat.for_vendor("fastly"))
+        (ACCOUNT, "read", "Account", "Account"), (PURGE, "mutate", "Cache", "Purge by surrogate key"),
+        (KEY_PURGE, "mutate", "Cache", "Purge surrogate keys from a service")]
+    # The purge that was granted whole is kept for the grants that name it and no longer offered.
+    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("fastly")[-2:]] == [(True, False), (False, True)]
+    assert cat.action(ALL).covers == READS and not any(a.room_default for a in cat.for_vendor("fastly"))
+    assert [a.name for a in cat.for_vendor("fastly") if a.hidden] == [PURGE]
     tools.load(("fastly",), cat)
     profile = next(p for p, (read, _) in rest._parsed.items() if read is cat and p.vendor == "fastly")
     assert (profile.fixed_hosts, profile.hosts, profile.host_field, profile.kept_token, profile.auth) == (
@@ -173,7 +178,7 @@ def test_fastly_is_rows_in_the_catalogue_on_one_address_with_the_token_in_a_head
     assert {r.base for rests in found.values() for r in rests} == {API}
     # One rule changes something, and it is the purge of one key on one service.
     assert [(name, w.method, w.glob, w.kind, w.segment) for name, rests in found.items() for r in rests for w in r.writes] == [
-        (PURGE, "POST", "service/*/purge/{text}", "none", "^[A-Za-z0-9]{16,40}$")]
+        (name, "POST", "service/*/purge/{text}", "none", "^[A-Za-z0-9]{16,40}$") for name in (PURGE, KEY_PURGE)]
     assert found[PURGE][0].allow == () and found[TLS][0].accept == "application/vnd.api+json"
     # Nothing listed reads a token, a logging endpoint, a dictionary's items or a secret store.
     listed = [glob for rests in found.values() for r in rests for glob in r.allow]
@@ -196,7 +201,7 @@ def test_a_connection_is_one_token_kept_with_no_host_and_its_card_is_listed_once
         "fastly", "/tools/fastly", "fastly:read", {"vendor": "fastly"})
     assert [{k: v for k, v in t.items() if k != "description"} for t in card["card"]["tools"]] == [
         {"name": "api", "permissions": ["*"], "risk": "low"}, {"name": "read", "permissions": ["*"], "risk": "low"},
-        {"name": "write", "permissions": [PURGE], "risk": "write", "required_scope": "fastly:write"}]
+        {"name": "write", "permissions": [PURGE, KEY_PURGE], "risk": "write", "required_scope": "fastly:write"}]
     for credential, says in (({"token": ""}, "Fastly is connected with token: token missing"),
                              ({"token": TOKEN, "host": "api.fastly.com"}, "Fastly is connected with token and nothing else"),
                              ({"token": "two words"}, "token must be the Fastly API token alone")):
@@ -335,7 +340,7 @@ def test_a_purge_is_one_key_on_one_service_only_with_the_purge_permission_and_is
     purge = {"method": "POST", "path": f"service/{SERVICE}/purge/{{text}}", "text": "product/1234 red"}
     reader = holding(monkeypatch, (ALL,))
     assert reader.said("write", purge) == (
-        f"fastly POST service/{SERVICE}/purge/{{text}} is opened by fastly_purge_write, which you do not hold on "
+        f"fastly POST service/{SERVICE}/purge/{{text}} is opened by fastly_key_purge, which you do not hold on "
         "fastly; its owner can ask for it")
     assert reader.fastly.sent == [] and reader.events("tool.wrote") == []
     r = holding(monkeypatch, (PURGE,))

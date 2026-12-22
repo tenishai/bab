@@ -15,6 +15,7 @@ import pytest
 from bab import catalogue
 from tests.test_tools_gworkspace import (
     ADMIN,
+    CREATE,
     DRIVE,
     FILE,
     OWN,
@@ -28,6 +29,7 @@ from tests.test_tools_gworkspace import (
     holding,
     room,
 )
+from tests.test_tools_gworkspace import DOC as DOC_WRITE
 
 BUDGET, FORECAST = FILE, "1ForecastForecastForecastForecastForecast01"
 VIEWED, DOC, GONE = ("1ViewOnlyViewOnlyViewOnlyViewOnlyViewOnly02", "1DocDocDocDocDocDocDocDocDocDocDocDocDoc003",
@@ -108,10 +110,11 @@ def opened(out) -> list[dict]:
 def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_each_is(r):
     # Connected with the read level alone: the shape rides with any ceiling, and a reviewer is the control.
     row = next(i for i in r.c.get("/integrations", headers=ADMIN).json()["integrations"] if i["integration"] == "workspace")
-    assert row["ceiling"] == [READ, SHEET]
+    assert row["ceiling"] == [READ, SHEET, DOC_WRITE, CREATE]
     out = r.c.get("/integrations/workspace/shapes", headers=OWNER).json()
     assert (out["integration"], out["vendor"], out["why_not"]) == ("workspace", "gworkspace", None)
-    (shape,) = out["shapes"]
+    assert [s["shape"] for s in out["shapes"]] == [SHEET, DOC_WRITE, CREATE]
+    shape = out["shapes"][0]
     assert (shape["shape"], shape["label"], shape["say"], shape["offered"], shape["why_not"]) == (
         SHEET, "Change cells in a Sheet", "Change cells of {range} in {spreadsheet}", True, None)
     assert shape["does_not_open"] == NOTS and shape["days"] == {"default": None, "min": 1, "max": 365}
@@ -124,18 +127,19 @@ def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_ea
         "pattern": {"form": "a1"}, "under": "spreadsheet", "when_absent": "any sheet", "example": "Sheet1!A1:D50"}
     # The catalogue marks it, so a picker of permissions leaves it out; no other row carries the key.
     rows = [p for g in r.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]]
-    assert [(p["name"], p["hidden"], p.get("shape")) for p in rows] == [(READ, False, None), (WRITE, True, None), (SHEET, False, True)]
+    assert [(p["name"], p["hidden"], p.get("shape")) for p in rows] == [
+        (READ, False, None), (WRITE, True, None), (SHEET, False, True), (DOC_WRITE, False, True), (CREATE, False, True)]
     # Nothing was asked of Google to say it, and it is the console's to read, not an agent's.
     assert r.google.sent == [] and r.c.get("/integrations/workspace/shapes").status_code == 401
     assert r.c.get("/integrations/nope/shapes", headers=OWNER).status_code == 404
     # A vendor with no shape says so; a connection that grants nothing is not offered one.
-    assert r.c.put("/integrations/okta", json={"vendor": "okta", "spec": {"domain": "acme.okta.com"},
-                                               "ceiling": ["okta_directory_read"]}, headers=ADMIN).status_code == 200
-    assert r.c.get("/integrations/okta/shapes", headers=OWNER).json() == {
-        "integration": "okta", "vendor": "okta", "shapes": [],
-        "why_not": "Okta has no change that can be asked for this way yet"}
+    assert r.c.put("/integrations/datadog", json={"vendor": "datadog", "spec": {}, "ceiling": ["datadog_logs_read"]},
+                   headers=ADMIN).status_code == 200
+    assert r.c.get("/integrations/datadog/shapes", headers=OWNER).json() == {
+        "integration": "datadog", "vendor": "datadog", "shapes": [],
+        "why_not": "Datadog has no change that can be asked for this way yet"}
     assert r.c.put("/integrations/empty", json={"vendor": "gworkspace", "spec": {}, "ceiling": []}, headers=ADMIN).status_code == 200
-    (closed,) = r.c.get("/integrations/empty/shapes", headers=OWNER).json()["shapes"]
+    closed = r.c.get("/integrations/empty/shapes", headers=OWNER).json()["shapes"][0]
     assert (closed["offered"], closed["why_not"]) == (False, (
         "empty grants nothing to agents as it is saved: an admin saves the connection with what agents may hold there"))
 
@@ -145,8 +149,8 @@ def test_a_room_that_cannot_lease_offers_no_shape_and_lists_nothing(monkeypatch)
     assert bare.put(ceiling=(READ,)).status_code == 200
     cannot = ("the permission service cannot make a credential for workspace yet, so it can neither read what a change "
               "would be for nor carry one out; an admin finishes the connection")
-    (shape,) = bare.c.get("/integrations/workspace/shapes", headers=OWNER).json()["shapes"]
-    assert (shape["offered"], shape["why_not"]) == (False, cannot)
+    for shape in bare.c.get("/integrations/workspace/shapes", headers=OWNER).json()["shapes"]:
+        assert (shape["offered"], shape["why_not"]) == (False, cannot)
     listed = bare.c.post("/integrations/workspace/scope-values", json={"agent": "ledger", "shape": SHEET, "dimension": "spreadsheet"},
                          headers=OWNER)
     assert (listed.status_code, listed.json()["detail"]) == (409, cannot)
@@ -543,7 +547,7 @@ def test_a_change_goes_to_the_spreadsheet_that_was_approved_and_to_no_other(r, c
     assert r.events("tool.refused")[-1] == {"agent": "ledger", "toolset": "gworkspace", "tool": "write",
                                             "integration": "workspace", "reason": outside(FORECAST, may, "POST")}
     # What the shape does not hold, it does not open: a Doc, a new file, a sheet's structure.
-    assert "is opened by gworkspace_files_write, which you do not hold on workspace" in r.said(
+    assert "is opened by gworkspace_doc_write, which you do not hold on workspace" in r.said(
         "write", {"service": "docs", "method": "POST", "path": f"documents/{BUDGET}:batchUpdate", "body": {"requests": []}})
     assert "no permission in the room allows POST" in r.said(
         "write", {"service": "sheets", "method": "POST", "path": f"spreadsheets/{BUDGET}:batchUpdate", "body": {"requests": []}})
@@ -739,11 +743,12 @@ def test_a_connection_made_before_a_shape_gains_it_when_the_service_starts():
     c = TestClient(app)
     listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]}
     # The shape rides with a ceiling that reads; a change of any other kind is still not added to one.
-    assert listed == {"workspace": [READ, SHEET], "idle": [], "okta": ["okta_directory_read", "okta_logs_read"]}
+    assert listed == {"workspace": [READ, SHEET, DOC_WRITE, CREATE], "idle": [],
+                      "okta": ["okta_directory_read", "okta_logs_read", "okta_group_member_add", "okta_app_assign"]}
     assert Tuple("team:sre", f"ceiling_{SHEET}", "integration:workspace") in store.tuples
     assert not [t for t in store.tuples if t.relation in (f"ceiling_{WRITE}", "ceiling_okta_access_write")]
     caught = [e["detail"] for e in c.get("/events?kind=integration.ceiling_caught_up", headers=ADMIN).json()["events"]]
-    assert {"integration": "workspace", "added": [SHEET]} in caught and len(caught) == 2
+    assert {"integration": "workspace", "added": [SHEET, DOC_WRITE, CREATE]} in caught and len(caught) == 2
 
 
 def test_nothing_secret_is_in_an_answer_an_event_a_ledger_row_or_a_log_line(r, caplog):

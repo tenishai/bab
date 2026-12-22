@@ -1413,10 +1413,14 @@ actions:
               path: "logs"
               query: {filter: 'eventType eq "group.user_membership.add"', limit: 20, sortOrder: DESCENDING}
               keep: [published, eventType, displayMessage, outcome.result, actor.alternateId, actor.displayName, target, client.userAgent.rawUserAgent]
+  # Kept for the grants that name it and no longer offered: adding a person to a group is
+  # asked for as `okta_group_member_add` and assigning one to an app as `okta_app_assign`,
+  # each for the groups or the apps a request names. The profile rule opens nothing and has no shape.
   - name: okta_access_write
     tier: mutate
     vendor: okta
     group: Access
+    hidden: true
     label: "Change group membership and assignments"
     description: "Add a person to a group, assign a person to an app, and set the profile attributes the room allows"
     extra:
@@ -1429,13 +1433,15 @@ actions:
           max: {limit: 200}
           omit: *okta_directory_omit
           write:
-            - method: PUT
+            - &okta_group_add
+              method: PUT
               path: "groups/*/users/*"
               segment: "^[A-Za-z0-9]{16,40}$"
               about: "Add a person to a group: the group's Okta id, then the person's. Adding someone who is already
                 a member changes nothing."
               body: none
-            - method: POST
+            - &okta_app_add
+              method: POST
               path: "apps/*/users"
               segment: "^[A-Za-z0-9]{16,40}$"
               about: "Assign a person to an app directly, not through a group: the app's Okta id in the path, the
@@ -1465,6 +1471,122 @@ actions:
                     profile:
                       type: object
                       properties: {}
+  # Two write shapes (`extra.shape`, described where the gworkspace shapes are): each holds
+  # one rule of `okta_access_write` to the groups, the apps and the people a request names.
+  # A group, an app and a person are real ones, read with the connection's own token as the
+  # directory read opens them. Only a group Okta itself keeps the members of is a value: the
+  # members of a group an app or a rule fills are not added by hand.
+  - name: okta_group_member_add
+    tier: mutate
+    vendor: okta
+    group: Access
+    label: "Add people to a group"
+    description: "Add a person to the Okta groups a request names"
+    extra:
+      rest:
+        - service: okta
+          base: "https://{host}/api/v1"
+          write:
+            - *okta_group_add
+      shape:
+        say: "Add {person} to {group}"
+        not:
+          - "Any other group, and taking anyone out of a group."
+          - "Making, renaming or deleting a group, and changing what a group is assigned."
+          - "Passwords, sign-in factors, sessions and admin roles: these are never read or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: group
+            about: "The Okta groups the agent may add people to, by id. A person added to a group is given
+              what the group gives: the apps and the access assigned to it."
+            required: true
+            max: 3
+            absent: "any group"
+            values: listed
+            list:
+              through: okta_directory_read
+              service: okta
+              path: "groups"
+              query: {limit: 200}
+              search: {q: "{search}"}
+              value: id
+              label: profile.name
+              keep: {type: OKTA_GROUP}
+              one:
+                path: "groups/*"
+                keep: {type: OKTA_GROUP}
+            example: "00g1abcdEFGH2ijkl3m4"
+          - name: person
+            about: "The people the agent may add, by Okta id. Left out, the agent may add anyone to the groups
+              named."
+            required: false
+            max: 10
+            absent: "anyone"
+            values: listed
+            list: &okta_people
+              through: okta_directory_read
+              service: okta
+              path: "users"
+              query: {limit: 200}
+              search: {q: "{search}"}
+              value: id
+              label: profile.login
+              one:
+                path: "users/*"
+            example: "00u1abcdEFGH2ijkl3m4"
+        bind:
+          rest:
+            path: [group, person]
+  - name: okta_app_assign
+    tier: mutate
+    vendor: okta
+    group: Access
+    label: "Assign people to an app"
+    description: "Assign a person directly to the Okta apps a request names"
+    extra:
+      rest:
+        - service: okta
+          base: "https://{host}/api/v1"
+          write:
+            - *okta_app_add
+      shape:
+        say: "Assign {person} to {app}"
+        not:
+          - "Any other app, and taking an assignment away."
+          - "Changing an app: its settings, its sign-on and the groups assigned to it stay as they are."
+          - "Passwords, sign-in factors, sessions and admin roles: these are never read or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: app
+            about: "The Okta apps the agent may assign people to, by id."
+            required: true
+            max: 3
+            absent: "any app"
+            values: listed
+            list:
+              through: okta_directory_read
+              service: okta
+              path: "apps"
+              query: {limit: 200}
+              search: {q: "{search}"}
+              value: id
+              label: label
+              one:
+                path: "apps/*"
+            example: "0oa1abcdEFGH2ijkl3m4"
+          - name: person
+            about: "The people the agent may assign, by Okta id. Left out, the agent may assign anyone to the
+              apps named."
+            required: false
+            max: 10
+            absent: "anyone"
+            values: listed
+            list: *okta_people
+            example: "00u1abcdEFGH2ijkl3m4"
+        bind:
+          rest:
+            path: [app]
+            body: {id: person}
 
   # ---- fastly: one level over five reads, and one permission that changes something. Each
   # says what it opens to bab's `fastly` toolset (`rest`), in the shape the okta permissions
@@ -1629,10 +1751,13 @@ actions:
             - about: "The user the connection's token belongs to, and its role."
               path: "current_user"
               keep: [id, login, name, role, customer_id]
+  # Kept for the grants that name it and no longer offered: a purge is asked for as
+  # `fastly_key_purge` below, for the services and the keys a request names.
   - name: fastly_purge_write
     tier: mutate
     vendor: fastly
     group: Cache
+    hidden: true
     label: "Purge by surrogate key"
     description: "Purge every object tagged with one surrogate key from one service's cache. Purging a whole service is not offered."
     extra:
@@ -1643,13 +1768,68 @@ actions:
           # text, sent as one segment whatever it says, so it can never spell another path.
           # purge_all is another path, which no rule names.
           write:
-            - method: POST
+            - &fastly_purge
+              method: POST
               path: "service/*/purge/{text}"
               segment: "^[A-Za-z0-9]{16,40}$"
               about: "Purge every object tagged with one surrogate key from one service's cache: the service's id
                 in the path, the key as text. Fastly fetches each object again the next time it is asked for."
               body: none
               example: {path: "service/SU1Z0isxPaozGVKXdv0eY/purge/{text}", text: "product-1234"}
+  # A write shape (`extra.shape`, described where the gworkspace shapes are): the one purge
+  # rule, held to the services a request names and to the keys it names. A key is written
+  # whole, or as the start of the keys meant with a * after it, which a reviewer is shown.
+  - name: fastly_key_purge
+    tier: mutate
+    vendor: fastly
+    group: Cache
+    label: "Purge surrogate keys from a service"
+    description: "Purge the objects tagged with the surrogate keys a request names from the cache of the services it names"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          write:
+            - *fastly_purge
+      shape:
+        say: "Purge {surrogate_key} from {service}"
+        not:
+          - "Any other service, and purging everything a service holds at once."
+          - "Changing a service: no version, VCL, backend, domain or setting is made, edited or activated."
+          - "API tokens, logging endpoints, dictionary items and secret stores: these are never read or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Fastly services whose cache the agent may purge from, by id."
+            required: true
+            max: 2
+            absent: "every service"
+            values: listed
+            list:
+              through: fastly_services_read
+              service: fastly
+              path: "service"
+              query: {per_page: 100}
+              value: id
+              label: name
+              one:
+                path: "service/*"
+            example: "SU1Z0isxPaozGVKXdv0eY"
+          - name: surrogate_key
+            about: "The surrogate keys the agent may purge, each written whole: product-1234. One that ends
+              in * stands for every key that starts the same way, as in product-*. Each key holds on every
+              service named. Left out, any key."
+            required: true
+            max: 5
+            absent: "any surrogate key"
+            values: pattern
+            pattern: {regex: '^([^\s*]{1,199}\*?|\*)$'}
+            wildcard: flagged
+            example: "product-1234"
+        bind:
+          rest:
+            path: [service]
+            text: surrogate_key
 
   # ---- amplitude: one level. The room holds one service account (a client id and secret) and
   # each lease is a token Amplitude issues for it, read-only by Amplitude's own scope: Amplitude
@@ -1785,7 +1965,8 @@ actions:
               path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}"
               text: "Sheet1!A1:C10"
   # Kept for the grants that name it and no longer offered: a change to a sheet's cells is
-  # asked for as `gworkspace_sheet_write` below, for the spreadsheets it names.
+  # asked for as `gworkspace_sheet_write` below, for the spreadsheets it names, a change to
+  # a Doc's text as `gworkspace_doc_write` and a new file as `gworkspace_file_create`.
   - name: gworkspace_files_write
     tier: mutate
     vendor: gworkspace
@@ -1842,7 +2023,8 @@ actions:
                 path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}:append"
                 text: "Sheet1!A:C"
                 body: {values: [["Grace", 17, true]]}
-        - service: docs
+        - &gworkspace_doc_changes
+          service: docs
           base: "https://docs.googleapis.com/v1"
           write:
             - method: POST
@@ -1889,7 +2071,8 @@ actions:
                   requests:
                     - insertText: {endOfSegmentLocation: {segmentId: ""}, text: "\nA new last paragraph."}
                     - replaceAllText: {containsText: {text: "DRAFT", matchCase: true}, replaceText: "FINAL"}
-        - service: drive
+        - &gworkspace_file_making
+          service: drive
           base: "https://www.googleapis.com/drive/v3"
           write:
             - method: POST
@@ -1990,6 +2173,111 @@ actions:
             text: range
             unbounded: ["POST spreadsheets/*/values/{text}:append"]
             table: values
+  # The text of the Docs a request names: the one Docs rule, its * held to them.
+  - name: gworkspace_doc_write
+    tier: mutate
+    vendor: gworkspace
+    group: Files
+    label: "Change the text of a Doc"
+    description: "Add text to the Google Docs a request names, and replace text in them"
+    extra:
+      scopes: ["documents"]
+      rest:
+        - *gworkspace_doc_changes
+      shape:
+        say: "Change the text of {document}"
+        not:
+          - "Any other Doc, and any Sheet, Slides file or other file."
+          - "Deleting, renaming, moving or sharing a Doc, or changing who can open it."
+          - "Formatting, images, tables, comments and suggestions: text is added at the end or replaced, and
+            nothing else is changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: document
+            about: "The Google Docs the agent may change, by id. Each must be shared with the agent's own Google
+              address as an editor."
+            required: true
+            max: 3
+            absent: "every Doc the agent can edit"
+            values: listed
+            list:
+              through: gworkspace_files_read
+              service: drive
+              path: "files"
+              query:
+                q: "mimeType = 'application/vnd.google-apps.document' and trashed = false"
+                fields: "files(id,name,capabilities/canEdit),nextPageToken"
+                orderBy: "modifiedTime desc"
+                pageSize: 100
+                corpora: allDrives
+              search:
+                q: "mimeType = 'application/vnd.google-apps.document' and trashed = false and name contains '{search}'"
+              items: files
+              value: id
+              label: name
+              keep: {capabilities.canEdit: true}
+              one:
+                path: "files/*"
+                query: {fields: "id,name,mimeType,capabilities/canEdit"}
+                keep: {mimeType: "application/vnd.google-apps.document", capabilities.canEdit: true}
+            example: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF"
+        bind:
+          rest:
+            path: [document]
+  # A new file in the folders a request names: the one rule that makes a file, its
+  # `parents` held to them. The rule takes one parent and must be given it, so a file is
+  # made in a folder that was named or not at all. A lease for it also carries the scope
+  # that sees a shared folder: Drive takes a parent only from a token that can see it, and
+  # the permission opens no read.
+  - name: gworkspace_file_create
+    tier: mutate
+    vendor: gworkspace
+    group: Files
+    label: "Make files in a folder"
+    description: "Make a new, empty Doc, Sheet or Slides file in the shared drive folders a request names"
+    extra:
+      scopes: ["drive.readonly", "drive.file"]
+      rest:
+        - *gworkspace_file_making
+      shape:
+        say: "Make new files in {folder}"
+        not:
+          - "Any other folder, and a file in the agent's own Drive."
+          - "Changing, moving, deleting or sharing a file that is already there, or changing who can open it."
+          - "Uploading a file: a new Doc, Sheet or Slides file starts empty."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: folder
+            about: "The folders the agent may make files in, by id. Each must be in a shared drive the agent's
+              own Google address is a member of, with the right to edit."
+            required: true
+            max: 2
+            absent: "any folder the agent can edit"
+            values: listed
+            list:
+              through: gworkspace_files_read
+              service: drive
+              path: "files"
+              query:
+                q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+                fields: "files(id,name,capabilities/canEdit),nextPageToken"
+                orderBy: "modifiedTime desc"
+                pageSize: 100
+                corpora: allDrives
+              search:
+                q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false and name contains '{search}'"
+              items: files
+              value: id
+              label: name
+              keep: {capabilities.canEdit: true}
+              one:
+                path: "files/*"
+                query: {fields: "id,name,mimeType,capabilities/canEdit"}
+                keep: {mimeType: "application/vnd.google-apps.folder", capabilities.canEdit: true}
+            example: "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        bind:
+          rest:
+            body: {parents: folder}
   # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
   # every server, granted per connection: holding one on a server says nothing about the
   # next. The server sees the connection's one token; the gateway reads the grant and decides
