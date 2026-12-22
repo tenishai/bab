@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.46] - 2026-12-22
+
 ### Added
 
 - **Okta is a toolset made from the catalogue, with no code of its own.** Name `okta` in
