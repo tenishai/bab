@@ -8,6 +8,9 @@ says which agent may see which tool.
 A toolset is declared once (`Toolset`, `Tool`). `tools/list`, the cards the room reads
 and the tests all read that one declaration. `mount` puts the toolsets a service was
 started with on `POST /tools/{toolset}` and lists them on `GET /tools/cards`.
+
+A toolset is a module of its own (`OWN`) or, for a vendor whose API the catalogue
+describes, the catalogue's data read by rest.py (`load`).
 """
 
 import asyncio
@@ -18,7 +21,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -105,7 +108,12 @@ class Call:
     names)` is the same reading of them.
     A tool says which integration and which operation the call was for by setting the two
     fields; they go in the log line and the call's `tool.called` row and nowhere else, so
-    neither is ever made from an argument's value."""
+    neither is ever made from an argument's value.
+    A tool that changes something at a vendor says so by adding to `wrote`, once for each
+    request it sent: `{integration, permission, method, glob, status}`, the status the
+    vendor answered with or None when it did not answer. Each is one `tool.wrote` event,
+    written whether the tool then returns or raises. Never a path as it was called, and
+    never a body."""
 
     agent: str
     arguments: dict
@@ -114,6 +122,7 @@ class Call:
     held: Callable[[str], list[dict]]
     integration: str | None = None
     operation: str | None = None
+    wrote: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -134,6 +143,10 @@ class Toolset:
     scope: str
     description: str
     tools: tuple[Tool, ...]
+    # The toolset calls its vendor with a credential a room hands over, so it can work only
+    # once bab keeps one for a connection of the vendor: until then its card is not listed
+    # and a call to it is refused in a sentence (`mount`).
+    needs_connection: bool = False
 
     def tool(self, name: str) -> Tool | None:
         return next((t for t in self.tools if t.name == name), None)
@@ -182,15 +195,29 @@ def named(raw: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(n.strip().lower() for n in raw.split(",") if n.strip()))
 
 
+def described(cat: Catalogue | None) -> tuple[str, ...]:
+    """The vendors whose API the catalogue describes (`vendors.<name>.rest`): each can be
+    a toolset with no module of its own. A name in `OWN` is the module's."""
+    return tuple(v.name for v in (cat.vendors if cat is not None else ()) if v.api is not None and v.name not in OWN)
+
+
 def load(names, cat: Catalogue | None = None) -> tuple[Toolset, ...]:
     """The toolsets named, each imported and asked whether it can run here (`ready`), with
-    the catalogue the service was started on when there is one. One that is not bab's, or
-    that lacks what it needs (a package, or what the catalogue has to say for it), is a
-    `ToolsetError` with one line."""
+    the catalogue the service was started on when there is one. A name that is not a
+    module's is looked up among the vendors whose API that catalogue describes, and built
+    from what it says (rest.py `toolset_for`). One that is neither, or that lacks what it
+    needs (a package, or what the catalogue has to say for it), is a `ToolsetError` with
+    one line."""
     found = []
     for name in names:
+        if name in described(cat):
+            from bab.service import rest  # here, not at the top: rest.py reads this module
+
+            found.append(rest.toolset_for(cat, name))
+            continue
         if name not in OWN:
-            raise ToolsetError(f"BAB_TOOLS names {name!r}; the toolsets bab has are: {', '.join(sorted(OWN))}")
+            raise ToolsetError(f"BAB_TOOLS names {name!r}; the toolsets bab has are: "
+                               f"{', '.join(sorted({*OWN, *described(cat)}))}")
         module = importlib.import_module(OWN[name])
         ready = getattr(module, "ready", None)
         if ready is not None:
@@ -235,13 +262,17 @@ def _rpc_error(request_id, code: int, said: str) -> dict:
 def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callable[[str], str] | None,
           console: Callable[..., Caller], lease_for: Callable[..., dict], forget_live: Callable[[Any], None],
           ledger: Ledger, cat: Catalogue, now: Callable[[], Any], workers: int = DEFAULT_WORKERS,
-          called: Callable[[str, str, list[dict]], None] | None = None) -> None:
+          called: Callable[[str, str, list[dict]], None] | None = None,
+          connected: Callable[[str], bool] | None = None) -> Callable[[Any], None]:
     """Serve `toolsets` on `app`. `proxied_agent` is how a forwarded token becomes an agent
     (None: no audience is set for such tokens, and every call answers 501); `lease_for` and
     `forget_live` are the service's own, so a tool's lease is the lease any other caller
     gets, with its ledger row marked `via: tools`. `called` is the service's too
     (`record_calls`): it puts a call on record as one `tool.called` event and never raises;
-    None records nothing."""
+    None records nothing. `connected(vendor)` says whether bab keeps a credential for a
+    connection of that vendor, which a toolset that `needs_connection` is held to (None:
+    no such toolset can work). Returns what drops the leases held here for the
+    (agent, integration) pairs it is given, for a save that changes what a lease is made from."""
     on = {t.name: t for t in toolsets}
     if on and proxied_agent is None:
         log.warning("BAB_TOOLS names %s and BAB_PROXY_TOKEN_AUDIENCE is not set: the tools answer 501", ", ".join(on))
@@ -302,6 +333,33 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
             recent[key] = (at, got)
         return got
 
+    def forget(pairs) -> None:
+        """Drop the lease held here for each (agent, integration): the next call asks again."""
+        with recent_lock:
+            for key in set(pairs):
+                recent.pop(key, None)
+
+    def can_work(toolset: Toolset) -> bool:
+        return not toolset.needs_connection or (connected is not None and connected(toolset.vendor))
+
+    def on_wrote(toolset: Toolset, agent: str, call: Call) -> None:
+        """One `tool.wrote` event for each request a tool sent that changes something: who,
+        through which toolset, on which integration, under which permission, the method, the
+        rule's own path glob and the vendor's status. A ledger that cannot take the row is a
+        log line: the change is made by then, and the agent is still told how it went."""
+        if not call.wrote:
+            return
+        try:
+            with ledger.session() as s:
+                for sent in call.wrote:
+                    ledger.event(s, now(), "tool.wrote", agent, agent=agent, toolset=toolset.name,
+                                 integration=sent.get("integration"), permission=sent.get("permission"),
+                                 method=sent.get("method"), glob=sent.get("glob"), status=sent.get("status"))
+                s.commit()
+        except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
+            log.warning("%d change(s) %s made through %s were not put on record: %s", len(call.wrote), agent,
+                        toolset.name, exc.__class__.__name__)
+
     def on_record(toolset: Toolset, agent: str, tool: str, outcome: str, ms: int, call: Call | None = None) -> None:
         """One `tool.called` row: what the log line says of the call, and no more."""
         if called is not None:
@@ -321,6 +379,10 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                     lease=lambda integration, fresh=False: lease(call, integration, fresh),
                     held=lambda vendor: held(agent, vendor))
         try:
+            if not can_work(toolset):
+                label = cat.vendor(toolset.vendor).label or toolset.vendor
+                raise Refused(f"{label} is not connected here with a token the permission service keeps, so "
+                              f"{toolset.name}.{tool.name} cannot run; an admin connects it under Admin > Integrations")
             value = tool.run(call)
             text, failed, outcome = bounded(value if isinstance(value, str) else json.dumps(value)), False, "ok"
         except ToolError as exc:
@@ -333,6 +395,7 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         except Exception as exc:  # noqa: BLE001 - the model gets a sentence, and what went wrong may carry a parameter
             said = f"{toolset.name}.{tool.name} failed: {exc.__class__.__name__}"
             text, failed, outcome = said, True, f"error {exc.__class__.__name__}"
+        on_wrote(toolset, agent, call)
         ms = int((time.monotonic() - started) * 1000)
         log.info("tool %s.%s by %s on %s (%s): %s in %dms", toolset.name, tool.name, agent,
                  call.integration or "-", call.operation or "-", outcome, ms)
@@ -380,10 +443,15 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
 
     @app.get("/tools/cards")
     def tool_cards(_: Annotated[Caller, Depends(console)]):
-        """The toolsets that are on, as the room reads them: where each is served and its card."""
+        """The toolsets that are on, as the room reads them: where each is served and its card.
+        A toolset that needs a connection is listed only once bab keeps a credential for one:
+        a room sends a vendor's calls here as soon as it reads a card of the vendor's name,
+        so a card is a promise that the tools can work."""
         served = on if proxied_agent is not None else {}
         cards = []
         for t in served.values():
+            if not can_work(t):
+                continue
             card = t.card()
             for tool in card["tools"]:
                 # A level that covers a permission a tool names opens the tool too, so it is
@@ -438,3 +506,5 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         except _SaidTwice:
             return JSONResponse(status_code=400, content=_rpc_error(request_id, -32600, "a field is named more than once"))
         return JSONResponse(_rpc_error(request_id, -32601, f"this server has no method {method[:64]!r}"))
+
+    return forget

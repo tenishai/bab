@@ -10,7 +10,9 @@ what the agent may do changes (see DatadogMinter.mint_standing).
 Three vendors have no identity of bab's to trust and are connected with a credential the
 room hands over: any MCP server (a bearer token), Amplitude (a service account) and
 Atlassian (an account's email and API token). bab keeps that credential in the secret
-store, never in its ledger (see KeptCredential).
+store, never in its ledger (see KeptCredential). A vendor whose API the catalogue describes
+(`vendors.<name>.rest`) is connected the same way with one token, and needs no minter of
+its own here: `KeptTokenMinter` is made from what the catalogue says.
 
 An MCP server whose app issues its own tokens is the third way: bab signs in with its own
 signed identity, names the agent, and the app answers with a token for that agent that
@@ -34,7 +36,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from bab.catalogue import Action
+from bab.catalogue import Action, Catalogue, Vendor
 from bab.service import models as discovery
 from bab.service.keys import (
     NAME_OK,
@@ -1899,7 +1901,10 @@ class KeptCredential:
     def keep(self, integration_id: str, credential: dict) -> None:
         self._keep(integration_id, credential, self.fields, self.label)
 
-    def _keep(self, integration_id: str, credential: dict, fields: tuple[str, ...], label: str) -> None:
+    def _keep(self, integration_id: str, credential: dict, fields: tuple[str, ...], label: str,
+              also: dict[str, str] | None = None) -> None:
+        """`also` is kept beside the credential's own fields: what bab itself knows of the
+        connection the credential was handed over for, and holds a later lease to."""
         given = credential if isinstance(credential, dict) else {}
         values = {f: str(given.get(f) or "").strip() for f in fields}
         missing = [f for f, v in values.items() if not v]
@@ -1912,7 +1917,7 @@ class KeptCredential:
         if not self.connections.configured:
             raise NotConfigured(CONNECTIONS_NOT_CONFIGURED)
         try:
-            self.connections.put(integration_id, values)
+            self.connections.put(integration_id, {**values, **(also or {})})
         except KeyStoreError as exc:
             raise MintError(f"the credential for {integration_id} was not kept: {exc}") from exc
 
@@ -2383,7 +2388,99 @@ class AtlassianMinter(KeptCredential):
         return
 
 
-def default_minters() -> dict[str, Minter]:
+KEPT_TOKEN_MAX = 4096
+# A token is one run of visible characters: it is sent in a header, so nothing in it may end one.
+_KEPT_TOKEN = re.compile(r"[\x21-\x7e]+")
+KEPT_TOKEN_NOTE = ("the connection's one token, kept by the permission service and used by its own tools alone: "
+                   "the vendor sees the connection, and the tools hold the agent to what it was granted")
+
+
+class KeptTokenMinter(KeptCredential):
+    """A vendor whose API takes one static token, made from what the catalogue says of it
+    (`Vendor.api`): no code of the vendor's own. The room hands the token over once, in the
+    body of the connect, and it is kept as every such credential is.
+
+    The token is the whole connection at the vendor, whatever an agent was granted, so it
+    never leaves this process (`tools_only`): a lease on such a connection is minted for
+    bab's own tools and for no other caller, and the tools are what hold a call to the
+    grant. A lease's credential is `{token, host}`.
+
+    The host is the connection's own (`spec[<api.host>]`) and is held to the vendor's
+    suffixes when the connection is saved (`check_spec`, for a host that is written), when
+    the token is kept and on every mint. It is kept beside the token: a token is handed over for one host, so a
+    connection whose host has changed since mints nothing until the token is handed over
+    again (`remade` ends what is in hand). Nothing is made at the vendor, so there is
+    nothing to end there: `end` is how the service marks such a lease over."""
+
+    fields = ("token",)
+    tools_only = True
+
+    def __init__(self, vendor: Vendor, connections: Connections | None = None, now=time.time):
+        if vendor.api is None:
+            raise ValueError(f"{vendor.name} says nothing of its API in the catalogue (vendors.{vendor.name}.rest)")
+        super().__init__(connections, now)
+        self.name, self.label, self.api = vendor.name, vendor.label or vendor.name, vendor.api
+
+    def host(self, spec: dict | None) -> str:
+        """The connection's host, or `BadCredential` in a sentence that repeats nothing a
+        person typed: a token pasted into the wrong field is then in no answer."""
+        host = self.api.host_of((spec or {}).get(self.api.host))
+        if host is None:
+            names = list(self.api.hosts)
+            ends = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+            raise BadCredential(f"{self.api.host} must be the {self.label} host alone: one name before {ends}, in lower "
+                                f"case, with no https://, no port and no path, e.g. acme{names[0]}")
+        return host
+
+    def check_spec(self, spec: dict | None) -> None:
+        """A host that is written must be the vendor's. One that is not written at all is
+        a connection saved before bab kept this vendor's token, or one a room has yet to
+        finish: it is saved as it was, no token is kept for it (`keep` needs the host) and
+        nothing is minted for it."""
+        if (spec or {}).get(self.api.host) not in (None, ""):
+            self.host(spec)
+
+    def keep(self, integration_id: str, credential: dict, spec: dict | None = None) -> None:
+        host = self.host(spec)
+        token = credential.get("token") if isinstance(credential, dict) else None
+        if isinstance(token, str) and token.strip() and (
+                len(token.strip()) > KEPT_TOKEN_MAX or not _KEPT_TOKEN.fullmatch(token.strip())):
+            raise BadCredential(f"token must be the {self.label} API token alone: one run of characters with no "
+                                f"space in it, at most {KEPT_TOKEN_MAX} long")
+        self._keep(integration_id, credential, self.fields, self.label, also={"host": host})
+
+    def remade(self, old: dict | None, new: dict | None) -> bool:
+        """Did a save change the host? Then what is in hand was made for the old one."""
+        return (old or {}).get(self.api.host) != (new or {}).get(self.api.host)
+
+    def settled(self, integration_id: str, spec: dict | None) -> None:
+        """Such a save is on the books. The token stays kept, for the host it was handed
+        over for: `mint` is what refuses it for another."""
+        return
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        try:
+            host = self.host(spec)
+        except BadCredential as exc:
+            raise NotConfigured(f"{integration_id} cannot be used: {exc}; an admin can save the connection again") from None
+        kept = self._credential(integration_id).values
+        if kept.get("host") != host:
+            raise NotConfigured(f"the host of {integration_id} has changed since its token was kept: an admin can "
+                                "save the connection again with its token")
+        return Minted(credential={"token": kept["token"], "host": host}, expires_at=self.now() + max(1, int(seconds)),
+                      handle={"connection": integration_id}, note=KEPT_TOKEN_NOTE)
+
+    def end(self, handle):
+        return
+
+
+def kept_token_minters(cat: Catalogue | None, connections: Connections | None = None, now=time.time) -> dict[str, Minter]:
+    """A minter for each vendor whose API the catalogue describes, by the vendor's name."""
+    return {v.name: KeptTokenMinter(v, connections, now) for v in (cat.vendors if cat is not None else ())
+            if v.api is not None}
+
+
+def default_minters(cat: Catalogue | None = None) -> dict[str, Minter]:
     """Datadog and GitHub are always registered; whether each can mint is decided per call
     from its mounted Secret (`BAB_DATADOG_DIR` /etc/bab/datadog, `BAB_GITHUB_DIR`
     /etc/bab/github) or, failing that, the environment. AWS and Google Cloud mint with bab's
@@ -2396,16 +2493,19 @@ def default_minters() -> dict[str, Minter]:
     same store at a path of its own, read back from `BAB_CONNECTIONS_DIR` /etc/bab/connections; without a
     store such a connection is refused. An MCP server whose app issues its own tokens is
     signed in to with bab's own identity: the metadata server's, or the token mounted at
-    `BAB_IDENTITY_TOKEN_FILE`."""
+    `BAB_IDENTITY_TOKEN_FILE`. A vendor whose API `cat` describes (`vendors.<name>.rest`) is
+    connected with one token kept in that store too (`KeptTokenMinter`), unless a minter
+    above already has its name."""
     dd_keys = sero_keys_from_env(os.environ, os.environ.get(DD_KEYS_DIR_ENV, "").strip() or DD_DEFAULT_KEYS_DIR,
                                  web_identity_token)
     connections = connections_from_env(os.environ, web_identity_token)
     gcp = GcpMinter(agent_account=os.environ.get(GCP_AGENT_ACCOUNT_ENV, ""))
-    return {"aws": AwsMinter(),
-            "gcp": gcp,
-            "gworkspace": WorkspaceMinter(gcp),
-            "datadog": DatadogMinter.from_dir(os.environ.get(DD_DIR_ENV, "").strip() or DD_DEFAULT_DIR, keys=dd_keys),
-            "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
-            "mcp": McpMinter(connections),
-            "amplitude": AmplitudeMinter(connections),
-            "atlassian": AtlassianMinter(connections)}
+    coded = {"aws": AwsMinter(),
+             "gcp": gcp,
+             "gworkspace": WorkspaceMinter(gcp),
+             "datadog": DatadogMinter.from_dir(os.environ.get(DD_DIR_ENV, "").strip() or DD_DEFAULT_DIR, keys=dd_keys),
+             "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
+             "mcp": McpMinter(connections),
+             "amplitude": AmplitudeMinter(connections),
+             "atlassian": AtlassianMinter(connections)}
+    return {**kept_token_minters(cat, connections), **coded}

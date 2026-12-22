@@ -155,6 +155,7 @@ GCP = rest.Profile(
     service_example="compute", query_examples="fields, pageToken, filter",
     narrow=NARROW, shorten="trim it with fields=, or ask for a smaller page",
     forbidden=lambda data, message, at: _forbidden(_error(data), message, at),
+    not_found="the resource is not there, or the path or the location is wrong",
     transport=lambda: TRANSPORT, now=lambda: _now(), clock=lambda: _clock())
 
 

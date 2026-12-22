@@ -1196,6 +1196,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         for key in [k for k in live if (k[0], k[1]) in pairs]:
             live.pop(key, None)
 
+    # What bab's own tools hold of a lease for a few seconds (tools.py `mount`), dropped
+    # when a connection is saved with a new credential or new settings a credential is
+    # made from. Set once the tools are mounted.
+    tools_forget: list[Callable[[set], None]] = []
+
+    def connected(vendor: str) -> bool:
+        """Does bab hold a connection of `vendor` with a credential kept for it? What a
+        toolset built from the catalogue needs before its card is shown or a tool of it runs."""
+        has = getattr(minters.get(vendor), "has_credential", None)
+        if has is None:
+            return False
+        with ledger.session() as s:
+            ids = list(s.scalars(select(Integration.id).where(Integration.vendor == vendor)))
+        return any(has(iid) for iid in ids)
+
     def prune_calls(now: datetime) -> None:
         """Delete the `tool.called` rows older than `Settings.tool_call_days`, at most every
         PRUNE_EVERY_S and one pass at a time. Nothing in the service runs on a timer, so the
@@ -1291,12 +1306,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         A set that changes under grants drops the credential cached for it, so the next lease carries
         the new set.
         A `credential` is what a vendor with no identity of bab's to trust is connected with (an MCP
-        server, Amplitude, Atlassian): a reviewer's to hand over, kept by the vendor's minter in the secret store
+        server, Amplitude, Atlassian, a vendor whose API the catalogue describes): a reviewer's to hand
+        over, kept by the vendor's minter in the secret store
         and never in the ledger or an answer. Without one, what is kept stays; with one, every lease
         made from the old one is ended. A vendor that keeps none refuses it (422).
         A minter may say a save changed how its credentials are made (`remade`: an MCP server's
-        sign-in, token address or the server a token is for): the leases in hand end the same way,
-        and the minter is told once the save is on the books (`settled`).
+        sign-in, token address or the server a token is for; the host of a vendor whose API the
+        catalogue describes): the leases in hand end the same way, what bab's own tools hold of
+        them is dropped, and the minter is told once the save is on the books (`settled`).
         A `parent` hangs this row under an organization (a cloud account under its hub) or under a
         service connection (a repository set under the GitHub connection), one level deep: the parent
         must be the same vendor and must not have a parent of its own.
@@ -1398,6 +1415,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                          ceiling=len(names), teams=len(teams), **({"credential": "kept"} if kept else {}))
             s.commit()
         forget_live(stale)
+        if kept or remade:
+            for forget in tools_forget:
+                forget(stale)
         if remade:
             minter.settled(integration, spec)
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
@@ -2059,6 +2079,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         ledger row are the same whether the agent asked with its own token (via None), the
         tool gateway asked for it (via "gateway"), a carried call needed it (via "proxy") or
         one of bab's own tools did (via "tools"). The caller is settled before this runs.
+        A connection whose minter is `carried_only` is leased to a carried call alone, and
+        one whose minter is `tools_only` to bab's own tools alone: every other caller is
+        answered 409 in a sentence, before a grant is checked or a credential read.
         A level is leased by its own name: the answer and the ledger row say the level, and
         the minter is handed it with the permissions it covers (`minted_from`). A lease
         that names a permission the agent holds only through a level is given that
@@ -2091,6 +2114,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # This connection's credential is the room's one account. bab signs a call in
                 # with it when it carries one (`/mcp/<integration>`) and hands it to nobody.
                 raise HTTPException(409, f"{integ.id} is used through the tool gateway; nothing is leased for it")
+            if via != "tools" and getattr(minter, "tools_only", False):
+                # This connection's credential is the one token the vendor knows the room by.
+                # bab's own tools call the vendor with it (`/tools/<vendor>`), and it is
+                # handed to no caller: not the agent, not a gateway, not a carried call.
+                raise HTTPException(409, f"{integ.id} is used through the permission service's own tools; "
+                                         "nothing is leased for it")
             mint_spec = dict(integ.spec or {})
             if integ.parent:
                 parent = s.get(Integration, integ.parent)
@@ -2557,9 +2586,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     # bab's own tools (`BAB_TOOLS`). Imported here because the module reads this one's helpers.
     from bab.service.tools import mount as mount_tools
 
-    mount_tools(app, tuple(toolsets), proxied_agent=proxied_agent if proxy_verifier is not None else None,
-                console=console_caller, lease_for=lease_for, forget_live=forget_live, ledger=ledger, cat=cat,
-                now=settings.now, workers=settings.tools_workers, called=record_calls)
+    tools_forget.append(mount_tools(
+        app, tuple(toolsets), proxied_agent=proxied_agent if proxy_verifier is not None else None,
+        console=console_caller, lease_for=lease_for, forget_live=forget_live, ledger=ledger, cat=cat,
+        now=settings.now, workers=settings.tools_workers, called=record_calls, connected=connected))
 
     _ = Verdict  # re-exported through /check's verdict values
     # Once at start: a new release may carry a catalogue with permissions the connections

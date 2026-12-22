@@ -216,8 +216,9 @@ principal the vendor trusts.
 | Datadog | a **scoped application key**: one per agent, kept across leases, where bab has a key store; else one per lease, deleted at expiry | the key's own `scopes` | the lease is an hour; bab deletes the key when the agent's access changes |
 | Amplitude (built) | client-credentials exchange of the connection's service account at Amplitude's token endpoint for its region (`us`, `eu`), scope read only | the token's scope; the gateway holds the agent to its grant | the token's own life less a minute, an hour at most |
 | Any MCP server (built) | nothing is made: the lease carries the bearer token the room kept for that connection | the gateway only: it offers the agent the read tools or every tool, by the level it holds | the lease is an hour; the token is the connection's until a reviewer replaces it |
+| A vendor the catalogue describes: Okta (built) | nothing is made: bab keeps the connection's one API token, with the host it was handed over for | bab's own tools only: the token is leased to them and to no other caller, and they send a call only when a permission the lease grants opens it | the lease is an hour; the token is the connection's until a reviewer replaces it |
 | Fastly | create a token with `scope` and `expires_at` | the token's scope | expires itself |
-| OAuth vendors (Atlassian, Okta, Wiz) | client-credentials access token with scopes | the scopes | vendor default, about 1 h |
+| OAuth vendors (Atlassian, Wiz; Okta later, in place of its static token) | client-credentials access token with scopes | the scopes | vendor default, about 1 h |
 
 The gateway's AWS handler (`liminal` 0.6, built this week) becomes
 `bab/minters/aws.py` with the trust pointed at bab's identity instead of
@@ -419,7 +420,7 @@ agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. There are three: `aws`, `gcp` and `k8s` |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Three are modules: `aws`, `gcp` and `k8s`. One more is there for each vendor whose API the catalogue describes: `okta` in `catalogues/room.yaml` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 | `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
@@ -429,7 +430,10 @@ JSON-RPC message a POST, with no session. `GET /tools/cards` lists the
 toolsets that are on for the console. A tool's lease is the lease
 `POST /leases` gives, and its ledger row carries `via: tools`. What a tool
 will not do for an agent is a tool result with one sentence, and a
-`tool.refused` event in the ledger.
+`tool.refused` event in the ledger. A change a tool makes at a vendor is a
+`tool.wrote` event: the agent, the toolset, the integration, the permission
+that allowed it, the method, the rule's own path and the vendor's status. It
+never holds the path as it was called or the body, and it is never deleted.
 
 ### Every tool call is on record
 
@@ -495,6 +499,32 @@ permissions an agent holds. So the catalogue says what each permission opens
 call only when a permission the lease grants opens it. A catalogue whose
 `extra.rest` cannot be used stops the start with one line.
 
+The `okta` toolset has no module. The catalogue says what Okta's API is like
+(`vendors.okta.rest`: how the token is sent, which hosts are Okta's, how a
+next page is named) and what each Okta permission opens (`extra.rest`), and
+one engine reads both. It has three tools: `api` (what the agent may call:
+the paths, the query parameters, the changes and their body, with examples;
+nothing is sent to Okta), `read` (one GET, one page) and `write` (one change
+that a rule of a permission the agent holds allows: a method, a path and a
+body of the one shape the rule says). `okta_directory_read` opens people,
+groups, apps and app assignments. `okta_logs_read` opens the system log,
+inside a window the tool sets: an hour unless asked, a day at most, 90 days
+back at most. `okta_access_write` adds a person to a group and assigns a
+person to an app; its rule for a person's profile attributes ships with no
+attribute listed, so it opens nothing until a room lists one, and what a
+person signs in with can never be listed.
+
+The connection's one token is all of what Okta knows the room by, so it is
+kept by bab and used by these tools alone: `POST /leases` and
+`POST /leases/for-agent` answer 409 for such a connection. Its card is in
+`GET /tools/cards` only once a token is kept for a connection, because a
+room sends a vendor's calls to bab as soon as it reads a card of that name.
+Whatever the catalogue says, the engine opens no path that names tokens,
+keys, secrets, credentials, sign-in factors, sessions, an account's
+lifecycle, admin roles or grants, and it leaves credentials out of every
+answer. Each call's User-Agent carries the agent's name, so Okta's own log
+says which agent called.
+
 The `k8s` toolset reads what runs in a Google Cloud project's GKE clusters,
 through GKE Connect Gateway, with the same lease the `gcp` toolset takes. It
 has six tools: `clusters` (the clusters of the projects the agent may read,
@@ -519,7 +549,7 @@ instance):
 | `decisions` | a reviewer's verdict on a request: who, when, approve or deny, reason |
 | `grants` | an active permission with its expiry and the tuple it wrote |
 | `leases` | a minted credential: agent, integration, permissions, task, issued, expires, consistency token |
-| `events` | everything else bab did (sweeps, revokes, minter failures), and every tool call (`tool.called`, kept `BAB_TOOL_CALL_DAYS` days). `agent` is the agent a row is about, indexed with the kind |
+| `events` | everything else bab did (sweeps, revokes, minter failures), every tool call (`tool.called`, kept `BAB_TOOL_CALL_DAYS` days) and every change one of bab's own tools made at a vendor (`tool.wrote`, kept like any other event). `agent` is the agent a row is about, indexed with the kind |
 
 Per-call activity lives with the vendor and names the agent: CloudTrail
 rows carry the session name `bab-<agent>` in the assumed-role ARN, GitHub audit carries the installation token's

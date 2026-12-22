@@ -6,7 +6,70 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Okta is a toolset made from the catalogue, with no code of its own.** Name `okta` in
+  `BAB_TOOLS` and bab serves it at `/tools/okta` with three tools. `api` says what the
+  calling agent may call: the paths, the query parameters, the changes and their body,
+  with examples. `read` is one GET, one page: a list comes back as `{items, count, next}`,
+  and `keep` names the keys to keep from each item. `write` makes one change that a rule
+  of a permission the agent holds allows, and each change is a `tool.wrote` event in the
+  ledger with its method, the rule's path and Okta's status, never its body.
+  - `okta_directory_read` opens people, groups, apps and app assignments.
+  - `okta_logs_read` is new (read tier, group Audit): the system log, inside a window
+    the tool sets. An hour unless asked, a day at most, 90 days back at most.
+  - `okta_access_write` adds a person to a group and assigns a person to an app, both by
+    Okta id. Its rule for profile attributes ships with no attribute listed, so it opens
+    nothing. A room that wants one lists it in its catalogue; what a person signs in
+    with (`login`, `email`, `secondEmail`, `mobilePhone`, `primaryPhone`) can never be
+    listed.
+  - Whatever a catalogue says, the toolset opens no path with a segment named `tokens`,
+    `api-tokens`, `keys`, `secrets`, `credentials`, `factors`, `sessions`, `lifecycle`,
+    `roles`, `authn`, `oauth2` or `grants`, and leaves `_links`, `credentials` and app
+    sign-on settings out of every answer.
+  - Each call's User-Agent is `bab-tools agent/<name>`, so Okta's system log shows which
+    agent called.
+- **A vendor can be described as data.** `vendors.<name>.rest` in a catalogue says what
+  the vendor's API is like: `scope`, `write_scope`, `about`, `hosts`,
+  `connect: {keep: [token], host: <key>}`, `auth` (`Bearer` or `SSWS`),
+  `agent_in_user_agent`, `page` and `error_text`. An `extra.rest` entry of such a vendor
+  may also say `params`, `defaults`, `max`, `omit`, `window` and `write`. A block or an
+  entry that is the wrong shape stops the start with one line. `bab/service/rest.py`
+  `toolset_for` builds the toolset, and `KeptTokenMinter` keeps the connection's token.
+- **A token bab keeps for such a vendor is used by bab's own tools and handed to no
+  caller.** `POST /leases` and `POST /leases/for-agent` answer 409 for the connection.
+
 ### Changed
+
+- **Install notes: what a room does for Okta to work.**
+  - **What a room sends for Okta.** `PUT /integrations/{id}` with `vendor: okta`,
+    `spec.domain` and `credential: {"token": "<the API token>"}`. `domain` is the host
+    alone, in lower case: one name before `.okta.com`, `.oktapreview.com` or
+    `.okta-emea.com`, for example `acme.okta.com`. A scheme, a port, a path or upper case
+    is answered 422. bab needs its secret store named (`BAB_SERO_*`) to keep the token;
+    without one the save is answered 409. A save with no `domain` and no `credential` is
+    still taken, as it was before: it is a connection the tools cannot use.
+  - **An Okta connection made before this release has to be saved again with its token.**
+    bab holds no token for it yet. Until it does, `GET /tools/cards` does not list `okta`
+    and a call to `/tools/okta` is refused in a sentence, so a room that reads the cards
+    keeps sending Okta's calls where it sent them before.
+  - **Changing an Okta connection's host needs the token again.** A save that changes
+    `domain` without a `credential` ends the leases in hand, and nothing is minted for the
+    connection until it is saved with its token.
+  - **`okta_logs_read` is a new permission.** An Okta connection whose ceiling already
+    holds a read permission gains it when bab starts, like any permission a new catalogue
+    adds. An agent that should read the system log needs it granted.
+  - Add `okta` to `BAB_TOOLS` to turn the toolset on. It is off by default.
+- **A lease on a connection whose token bab keeps for its own tools is marked ended in
+  the ledger** when the connection is saved with a new token or a new host, or when the
+  agent's access to it changes.
+- **`rest.py` reads more of what a vendor can be.** A `Profile` may take its host from
+  the lease's credential (`host_field`, `host_of`), page by the `Link` header
+  (`page_link`), say that its token is one bab keeps (`kept_token`: a 401 is then not
+  asked again with a new lease), name paths that are never opened as whole segments
+  (`never_open`), and leave out `forbidden` for a 403 sentence every vendor can have.
+  `_exchange` is `_send` with the answer's headers. Google Cloud's toolset is unchanged:
+  `tests/test_gcp_golden.py` passes with its fixtures as they were.
 
 - **What the Google Cloud toolset does that is no vendor's is one module,
   `bab/service/rest.py`.** For people building on bab: nothing an agent, a room or a
@@ -18,8 +81,7 @@ All notable changes to bab are documented here. The format follows
   `tools_gcp` had (`rules`, `opened`, `Lease`, `_send`, `answered` and the rest) are
   still there with that profile in them; `tools_gcp.At` carries `key` and `extra` where
   it had `project` and `roles`. `Vendor` gains `rest`, the mapping under
-  `vendors.<name>.rest` in a catalogue, kept as written: nothing reads it yet and no
-  route shows it.
+  `vendors.<name>.rest` in a catalogue, kept as written, and no route shows it.
 
 ## [0.4.45] - 2026-12-21
 
