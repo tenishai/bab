@@ -481,6 +481,70 @@ scope is held by bab's own tools and by nothing in the credential, a
 credential for the shape is leased to those tools alone. Each change is on
 record as `tool.wrote` with the id of the grant it was made under.
 
+**Two families.** A shape's `bind` names the family that enforces it.
+
+- `rest`: the REST engine, above. A dimension pins a `*` of a write rule's
+  path, holds its `{text}`, or holds a value of its body; a key of the body
+  that holds a list is held whole, so every item is a value of the scope.
+- `carried`: the carrier, for a vendor's own MCP server or one a room
+  connects (bab/carried.py). `bind.carried.tools` names the tools a scope
+  opens and, for each, what the scope holds its arguments to: one of the
+  scope's values, text that fits a pattern made from one of them (an issue
+  key of an approved project), or one of a fixed list. A tool may be open
+  only under a scope that names an action. For a server whose tools the
+  catalogue cannot know, `named_by` says the scope's own values are the
+  tools, and every request of the shape tells its reviewer that nothing
+  holds their arguments.
+
+**The carrier and a scope.** The carrier reads the agent's scoped grants on
+the connection from the ledger for every call it carries. A call the
+agent's whole permissions open goes on as it always did. Any other call
+goes on when its tool is one a shape opens and its arguments fit a scope in
+force. A call outside every scope is answered by the carrier, in a sentence
+that says what is approved, and nothing is sent. An argument that is left
+out, is not text, or is named twice in two spellings does not fit. A tool
+is matched the way the carrier matches every tool: whatever its case and
+the space around it. A tool only a shape opens, with no scope in force,
+opens for nobody. A shape never opens a tool through a connection's
+`tool_rules`; a tool the rules name for nobody stays closed; a connection
+that must have rules and has none opens nothing; and a vendor's own word
+that a tool is open to no agent is asked first. A call that is signed is
+held to its scope again as it leaves. A carried call a scoped grant opened
+is on record as `tool.wrote`, with the tool's name, how the call ended and
+the grant's id, and never an argument.
+
+**Where the vendor holds the scope too.** A shape may say the credential
+itself is made for the scope (`bind.carried.credential`). GitHub's shapes
+do: a call a scope opens is sent with an installation token for the
+repositories the agent's scopes of that shape name, with the app
+permissions the shape needs, so GitHub refuses what the carrier would. Such
+a shape is leased only by name, to a carried call: a lease on everything
+the agent holds leaves it out, so the token a read is sent with is the one
+it always was, on both lanes, and a gateway that asks for a token of its
+own is leased the read. The call is sent by itself. No such credential is
+made where the connection keeps no list for the scope to be within, so a
+change is asked for on an agent's own repository set.
+
+**The shapes the room's catalogue has.**
+
+| Vendor | Shape | Dimensions | Held by |
+|---|---|---|---|
+| Google Workspace | `gworkspace_sheet_write` | `spreadsheet`, `range` | REST engine |
+| Google Workspace | `gworkspace_doc_write` | `document` | REST engine |
+| Google Workspace | `gworkspace_file_create` | `folder` | REST engine: the new file's one parent |
+| Okta | `okta_group_member_add` | `group`, `person` | REST engine |
+| Okta | `okta_app_assign` | `app`, `person` | REST engine: the app in the path, the person in the body |
+| Fastly | `fastly_key_purge` | `service`, `surrogate_key` | REST engine |
+| GitHub | `github_pulls_review_in`, `github_pulls_open_in` | `repo` | carrier (`owner`, `repo`) and the token |
+| Atlassian | `atlassian_jira_project_write` | `project`, `action` | carrier (`projectKey`, `issueIdOrKey`, `parent`) |
+| MCP server | `mcp_tools_call` | `tool` | carrier: the tool's name |
+
+The permission each took the place of (`gworkspace_files_write`,
+`okta_access_write`, `fastly_purge_write`, `github_pulls_review`,
+`github_pulls_write`, `atlassian_jira_issues_write`, `mcp_tools_write`) is
+hidden: kept for the grants that name it, opening what it always opened,
+and no longer offered. Datadog, Amplitude and Wiz have no shape.
+
 | Method | Path | Who | Purpose |
 |---|---|---|---|
 | GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its dimensions, `offered` and `why_not` |
@@ -529,6 +593,9 @@ will not do for an agent is a tool result with one sentence, and a
 `tool.wrote` event: the agent, the toolset, the integration, the permission
 that allowed it, the method, the rule's own path and the vendor's status. It
 never holds the path as it was called or the body, and it is never deleted.
+A carried call that a scoped grant opened leaves one too: the agent, `via:
+proxy`, the integration the grant is on, the permission, the tool's name,
+how the call ended and the grant's id.
 
 ### Every tool call is on record
 
@@ -555,7 +622,7 @@ and no token or credential: the same rule the log line follows.
 | outcome | bab's own tools | a carried call |
 |---|---|---|
 | `ok` | the tool answered | the server answered the call with no error |
-| `refused` | the agent may not do this (a `tool.refused` event keeps the sentence) | the connection's tool rules do not open the tool, the call could not be signed, or the agent holds nothing on the connection |
+| `refused` | the agent may not do this (a `tool.refused` event keeps the sentence) | the connection's tool rules do not open the tool, the call is outside every scope the agent holds, the call could not be signed, or the agent holds nothing on the connection |
 | `invalid` | the call cannot be read, or names a tool the toolset does not have | |
 | `denied` | the vendor said no | |
 | `failed` | the vendor could not be reached or refused the call | the call could not be made, the server could not be reached, or it stopped answering part way |
@@ -632,7 +699,9 @@ inside a window the tool sets: an hour unless asked, a day at most, 90 days
 back at most. `okta_access_write` adds a person to a group and assigns a
 person to an app; its rule for a person's profile attributes ships with no
 attribute listed, so it opens nothing until a room lists one, and what a
-person signs in with can never be listed.
+person signs in with can never be listed. It is kept for the grants that
+name it; each of its two changes is now asked for as a shape, for the groups
+or the apps a request names (`okta_group_member_add`, `okta_app_assign`).
 
 The connection's one token is all of what Okta knows the room by, so it is
 kept by bab and used by these tools alone: `POST /leases` and
@@ -655,7 +724,8 @@ is sent. `fastly_all_read` is the level over five reads: services and what a
 version is made of, VCL, TLS, traffic statistics and the account. The TLS
 paths are JSON:API, so their entry asks for that form (`accept`) and pages
 with `page[number]` and `page[size]`. `fastly_purge_write` holds the one
-change: a purge of one surrogate key on one service. No row reads an API
+change: a purge of one surrogate key on one service, now asked for as the
+shape `fastly_key_purge`, for the services and the keys a request names. No row reads an API
 token, a logging endpoint, a dictionary's items or a secret store, and no row
 uploads VCL, activates a version or purges a whole service.
 
@@ -754,7 +824,7 @@ instance):
 | `decisions` | a reviewer's verdict on a request: who, when, approve or deny, reason |
 | `grants` | an active permission with its expiry and the tuple it wrote |
 | `leases` | a minted credential: agent, integration, permissions, task, issued, expires, consistency token |
-| `events` | everything else bab did (sweeps, revokes, minter failures), every tool call (`tool.called`, kept `BAB_TOOL_CALL_DAYS` days) and every change one of bab's own tools made at a vendor (`tool.wrote`, kept like any other event). `agent` is the agent a row is about, indexed with the kind |
+| `events` | everything else bab did (sweeps, revokes, minter failures), every tool call (`tool.called`, kept `BAB_TOOL_CALL_DAYS` days) and every change one of bab's own tools made at a vendor, or a carried call made under a scoped grant (`tool.wrote`, kept like any other event). `agent` is the agent a row is about, indexed with the kind |
 
 Per-call activity lives with the vendor and names the agent: CloudTrail
 rows carry the session name `bab-<agent>` in the assumed-role ARN, GitHub audit carries the installation token's

@@ -6,6 +6,85 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **More changes are asked for one scope at a time.** Nine shapes beside
+  `gworkspace_sheet_write`, each over what its vendor already opened:
+  - **Okta.** `okta_group_member_add`: `group` (the groups Okta keeps the members of,
+    listed with a search) and `person` (listed, or left out for anyone).
+    `okta_app_assign`: `app` and `person`.
+  - **Fastly.** `fastly_key_purge`: `service` (listed) and `surrogate_key`, each key
+    written whole, or one beginning with `*` after it, which a reviewer is shown.
+  - **Google Workspace.** `gworkspace_doc_write`: `document`, the Docs the agent's own
+    Google address can edit. `gworkspace_file_create`: `folder`, the one parent a new
+    file is made in.
+  - **GitHub.** `github_pulls_review_in` (comment on and review pull requests) and
+    `github_pulls_open_in` (branches, commits, open and update a pull request): `repo`,
+    listed from the agent's own repository set.
+  - **Jira.** `atlassian_jira_project_write`: `project`, a project key, and `action`
+    (`create`, `comment`, `edit`, `transition`; left out, all four).
+  - **A connected MCP server.** `mcp_tools_call`: `tool`, listed from the tools the
+    connection keeps as changing something (`spec.tools.write`).
+- **A write shape may be on a carried MCP server.** A second family, `bind.carried`
+  (bab/carried.py), says which of a server's tools a scope opens and what the scope
+  holds each tool's arguments to: one of the scope's values, text that fits a pattern
+  made from one of them, or one of a fixed list. `when` opens a tool only under a scope
+  that names an action. `named_by` is for a server whose tools the catalogue cannot
+  know: the scope's own values are the tools.
+  - **Held on every call.** The carrier reads the agent's scoped grants from the ledger
+    for each call it carries. A call the agent's whole permissions do not open goes on
+    when its tool is one a shape opens and its arguments fit a scope in force. A call
+    outside every scope is answered in a sentence that says what is approved, and
+    nothing is sent. An argument that is left out, is not text, or is named twice does
+    not fit. A tool only a shape opens, with no scope in force, opens for nobody.
+  - **What still decides first.** A vendor's own word that a tool is open to no agent,
+    a connection's `tool_rules` (a shape never opens a tool through them, and a tool
+    they name for nobody stays closed), and a batch going on whole or not at all. A
+    call that is signed is held to its scope again as it leaves.
+  - **GitHub holds the scope too.** A call a scope opens is sent with an installation
+    token made for the repositories the agent's scopes of that shape name, with the app
+    permissions the shape needs. The token a read is sent with is unchanged, on both
+    lanes. Such a call is sent in a request of its own.
+  - **Jira by the issue's key.** A new issue is held by `projectKey`, and by `parent`
+    when it names one. An issue that is there is named by its key, whose project is an
+    approved one. An issue's number alone, or a link to it, is answered with a sentence
+    that says to use the key.
+  - **A flag on every request for named tools.** Nothing knows the arguments of a
+    connected server's tools, so a request for `mcp_tools_call` always carries
+    "arguments are not constrained" for its reviewer.
+  - **On record.** A carried call a scoped grant opened leaves a `tool.wrote` event:
+    the agent, `via: proxy`, the integration, the permission, the tool, how the call
+    ended and the grant's id. Never an argument.
+- **`opens` for a carried shape.** Each entry is `{tool, arguments, line}`: the tool, what
+  each held argument is held to (`one_of`, or `like` for a pattern), and one plain line
+  that says it.
+- **`spec.tools` on a connection.** `{read, write}`, each a list of tools, a tool its
+  name or `{name, description}`. It is checked when the connection is saved.
+  `POST /integrations/{id}/scope-values` lists `write` for `mcp_tools_call`.
+- **Values a connection keeps.** A `listed` dimension may say `list: {from: connection,
+  key}`: its values are read from the connection's own row, and nothing is asked of the
+  vendor. A connection that keeps none answers 409 with the sentence.
+
+### Changed
+
+- **Six more permissions are no longer offered.** `okta_access_write`,
+  `fastly_purge_write`, `github_pulls_review`, `github_pulls_write`,
+  `atlassian_jira_issues_write` and `mcp_tools_write` are `hidden` in the room's
+  catalogue, as `gworkspace_files_write` is. A grant that names one works as before
+  and runs to its own end.
+- **A refusal names the change that can be asked for.** Where a write is opened by a
+  hidden permission and by a shape, the sentence names the shape.
+- **A GitHub tool a shape names is answered by the carrier.** A call for one that
+  nothing the agent holds opens is refused in a sentence and is not sent on. Every
+  other GitHub call is carried as before.
+- **A change is asked for where there is a set to hold it to.** A GitHub shape is
+  offered on an agent's own repository set. A row that is every repository, or that
+  names no repositories, says why not.
+- **A path's `*` may be left open.** A dimension that pins a `*` of a write rule's path
+  need not be `required`: left out, it holds nothing, as a scope that leaves it out says.
+- **A list in a body is held whole.** A bound key of a write rule's body that holds a
+  list fits a scope when it holds something and every item is a value of the scope.
+
 ## [0.4.54] - 2026-12-22
 
 ### Added
