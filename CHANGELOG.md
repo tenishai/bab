@@ -6,6 +6,16 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **A carried call by an agent that holds nothing on a connection leaves no lease event.**
+  A tool gateway asks every MCP server it fronts what it offers each time an agent lists its
+  tools. That ask is not an agent asking for a credential, so it is no longer written down
+  as `lease.refused`, and a room's record of refused attempts holds only what an agent
+  asked for. The call is still answered 403, and a `tools/call` made there is still on
+  record as `tool.called`, refused. A lease an agent or a gateway asks for by name is
+  recorded as before.
+
 ## [0.4.48] - 2026-12-22
 
 ### Added
