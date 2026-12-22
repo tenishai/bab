@@ -2809,6 +2809,12 @@ def test_a_carried_call_the_service_refuses_is_on_record_as_refused(monkeypatch)
         ("pay", "list_things", "ok"), ("pay", "create_thing", "refused"), ("pay", "list_things", "refused"),
         ("pay", "create_thing", "refused"), ("docs", "read_page", "refused"), ("nowhere", "read_page", "failed")]
     assert all(row["agent"] == "ledger" and row["via"] == "proxy" for row in on_record(c))
+    # Asking a server the agent holds nothing on what it offers is not asking for a
+    # credential: it leaves no lease event, while the same ask for a lease does.
+    refused = lambda: c.get("/events?kind=lease.refused", headers=OWNER).json()["events"]
+    assert refused() == []
+    assert c.post("/leases", json={"integration": "docs"}, headers=MINE).status_code == 403
+    assert [(e["detail"]["integration"], e["detail"]["reason"]) for e in refused()] == [("docs", "not granted")]
     assert "an-argument" not in everything_written_down(c, ledger)
 
 

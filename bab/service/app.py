@@ -2158,8 +2158,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 if cat.action(g.permission) and not g.gated]
             if not wanted:
                 drop_standing(agent, iid, integ.vendor)  # every grant lapsed or was taken back: nothing is left to carry
-                ledger.event(s, now, "lease.refused", agent, agent=agent, integration=iid, permissions=[],
-                             reason=NOT_GRANTED, via=via)
+                if via != "proxy":
+                    # A carried call leaves no lease event when the agent holds nothing on the
+                    # connection. A gateway asks every server it fronts what it offers each
+                    # time an agent lists its tools, and that is not an agent asking for a
+                    # credential. A tool call it does make there is on record as
+                    # `tool.called`, refused (`carry`).
+                    ledger.event(s, now, "lease.refused", agent, agent=agent, integration=iid, permissions=[],
+                                 reason=NOT_GRANTED, via=via)
                 s.commit()
                 raise HTTPException(403, f"{agent} holds nothing on {iid}")
             granted, gated, refused = [], [], []
@@ -2309,7 +2315,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         `POST /leases` does (same grant checks, same cache, same ledger row, marked
         `via: proxy`), and sends the call on to the server with that credential. The gateway
         holds no credential and the agent never sees one. bab opens nothing for an agent that
-        holds no permission on the connection.
+        holds no permission on the connection, and writes no lease event for it: a gateway
+        asks every server what it offers whenever an agent lists its tools, so only a
+        `tools/call` there is on record (`tool.called`, refused).
         Which of the server's tools those permissions open is the connection's to say
         (`spec.tool_rules`, see `refused_calls`): with rules, a `tools/call` for a tool the
         lease's `granted` permissions do not open is answered here, a JSON-RPC error under
