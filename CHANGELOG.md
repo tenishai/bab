@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.54] - 2026-12-22
+
 ### Added
 
 - **A change is asked for one scope at a time.** A permission above the read tier may carry
