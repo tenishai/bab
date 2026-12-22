@@ -1571,6 +1571,12 @@ GCP_OWN = "bab's own identity"
 # (agent-{agent}@<project>.iam.gserviceaccount.com). Unset, no lease goes through one.
 GCP_AGENT_ACCOUNT_ENV = "BAB_GCP_AGENT_ACCOUNT"
 GCP_NARROWING_NOTE = "narrowing is bab's check only, the token carries the role pack"
+# The key of a connection's settings that names the service account its changes run as.
+GCP_CHANGE_ACCOUNT = "change_service_account"
+GCP_NO_CHANGE_ACCOUNT = ("this project names no service account for changes (change_service_account) yet, so the "
+                         "change would be refused until it does")
+GCP_CHANGE_NOTE = ("used by the permission service's own tools alone, for a change a reviewer approved; the tools hold "
+                   "every call to the approved scope")
 # The tree walk under a folder or organization: how deep, how many folders in all, and the page size.
 # A folder tree is read with two searches (every project and every folder bab may see), not a
 # walk of two calls per folder: a 2026-11-09 walk of a 100-folder tree hit Resource Manager's
@@ -1616,9 +1622,19 @@ class GcpMinter:
     connection's `service_account`, or bab's own where the connection names none (bab, through
     the agent, back to bab). Nothing may run as the agent's account, or it could ask for the
     token itself. Where Google refuses the chain (an agent that is not a link yet) bab asks
-    directly, as before, and the note says the log does not name the agent."""
+    directly, as before, and the note says the log does not name the agent.
+
+    A change runs as an identity of its own. A read lease may be handed to an agent or a
+    gateway, so the identity reads run as must never be able to change anything. A
+    connection that takes changes names a second service account
+    (`change_service_account`) that carries the roles for them, and a token for it is made
+    only for a lease that names write shapes and nothing else (`changes_apart`): the
+    service leases such a shape to bab's own tools alone, and only by its own name. A
+    connection that names no such account makes no token for a change (`cannot_change`)."""
 
     name = "gcp"
+    # A write shape is leased by its own name and never beside a read (app.py `lease_for`).
+    changes_apart = True
 
     def __init__(self, http=None, now=time.time, agent_account: str = ""):
         self.http = http or self._http
@@ -1734,10 +1750,31 @@ class GcpMinter:
         who = f"{service_account} (Cloud Audit Logs do not name the agent: {link} is not a link to it)" if link else service_account
         return token, min(ends, self.now() + seconds), who
 
+    def cannot_change(self, spec: dict | None) -> str | None:
+        """Why no change can be made on a connection as it is saved, or None: it names no
+        service account for changes. Read from the row alone; Google is not asked whether
+        that account holds a role."""
+        named = str((spec or {}).get(GCP_CHANGE_ACCOUNT) or "").strip()
+        return None if named else GCP_NO_CHANGE_ACCOUNT
+
     def mint(self, agent, integration_id, spec, permissions, seconds):
         project = str((spec or {}).get("project") or "").strip()
         if not project:
             raise MintError(f"integration {integration_id!r} names no Google Cloud project")
+        changing = [p for p in permissions if getattr(p, "shape", None) is not None]
+        if changing:
+            # A change: the token is for the connection's identity for changes, and for
+            # nothing that reads. One lease is never both.
+            if len(changing) != len(permissions):
+                raise MintError("a change is leased by itself: no read is made with the identity changes run as")
+            sa = str((spec or {}).get(GCP_CHANGE_ACCOUNT) or "").strip()
+            if not sa:
+                raise MintError(f"integration {integration_id!r} names no service account for changes "
+                                f"({GCP_CHANGE_ACCOUNT}), so no change can be made there; an admin saves the "
+                                "connection with one")
+            token, ends, who = self._token_for(sa, seconds, agent)
+            return Minted(credential={"gcp_access_token": token, "gcp_project": project}, expires_at=ends, handle={},
+                          note=f"access token for {who}; {GCP_CHANGE_NOTE}")
         sa = str((spec or {}).get("service_account") or "").strip() or None
         token, ends, who = self._token_for(sa, seconds, agent)
         return Minted(credential={"gcp_access_token": token, "gcp_project": project}, expires_at=ends, handle={},

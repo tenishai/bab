@@ -69,7 +69,8 @@
           "pairingkey"
         ],
         "service": "compute",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_compute_read"
@@ -110,7 +111,8 @@
           "masterauth"
         ],
         "service": "container",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_gke_read"
@@ -149,7 +151,8 @@
           "env.value"
         ],
         "service": "run",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_run_read"
@@ -182,7 +185,8 @@
           "environmentvariables"
         ],
         "service": "cloudfunctions",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_functions_read"
@@ -221,7 +225,8 @@
         ],
         "redact": [],
         "service": "storage",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_storage_read"
@@ -261,7 +266,8 @@
         "query": [],
         "redact": [],
         "service": "artifactregistry",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_artifactregistry_read"
@@ -306,7 +312,8 @@
           "privatekey"
         ],
         "service": "sqladmin",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_sql_read"
@@ -352,7 +359,8 @@
         "query": [],
         "redact": [],
         "service": "bigquery",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_bigquery_read"
@@ -395,7 +403,8 @@
         "query": [],
         "redact": [],
         "service": "spanner",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_spanner_read"
@@ -429,7 +438,8 @@
         "query": [],
         "redact": [],
         "service": "redis",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_memorystore_read"
@@ -472,7 +482,8 @@
         "query": [],
         "redact": [],
         "service": "dns",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_dns_read"
@@ -501,7 +512,8 @@
         "query": [],
         "redact": [],
         "service": "networkmanagement",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_network_read"
@@ -545,7 +557,8 @@
         "query": [],
         "redact": [],
         "service": "iam",
-        "tools": []
+        "tools": [],
+        "writes": []
       },
       {
         "allow": [],
@@ -573,7 +586,8 @@
         "query": [],
         "redact": [],
         "service": "cloudresourcemanager",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_iam_read"
@@ -616,7 +630,8 @@
         "query": [],
         "redact": [],
         "service": "cloudkms",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_kms_read"
@@ -652,7 +667,8 @@
         "query": [],
         "redact": [],
         "service": "secretmanager",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_secretmanager_read"
@@ -683,7 +699,8 @@
         "query": [],
         "redact": [],
         "service": "securitycenter",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_securitycenter_read"
@@ -717,7 +734,8 @@
           "versionedresources"
         ],
         "service": "cloudasset",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_asset_read"
@@ -769,7 +787,8 @@
         "service": "logging",
         "tools": [
           "logs"
-        ]
+        ],
+        "writes": []
       }
     ],
     "permission": "gcp_logging_read"
@@ -834,7 +853,8 @@
         "service": "monitoring",
         "tools": [
           "metrics"
-        ]
+        ],
+        "writes": []
       },
       {
         "allow": [
@@ -856,7 +876,8 @@
         "query": [],
         "redact": [],
         "service": "monitoring",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_monitoring_read"
@@ -898,7 +919,8 @@
         "query": [],
         "redact": [],
         "service": "clouderrorreporting",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_errorreporting_read"
@@ -942,7 +964,8 @@
           "pushendpoint"
         ],
         "service": "pubsub",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_pubsub_read"
@@ -981,7 +1004,8 @@
           "workerpools.metadata"
         ],
         "service": "dataflow",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_dataflow_read"
@@ -1007,7 +1031,8 @@
         "query": [],
         "redact": [],
         "service": "cloudresourcemanager",
-        "tools": []
+        "tools": [],
+        "writes": []
       },
       {
         "allow": [
@@ -1031,7 +1056,8 @@
         "query": [],
         "redact": [],
         "service": "serviceusage",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_resourcemanager_read"
@@ -1055,9 +1081,158 @@
         "query": [],
         "redact": [],
         "service": "cloudbilling",
-        "tools": []
+        "tools": [],
+        "writes": []
       }
     ],
     "permission": "gcp_billing_read"
+  },
+  {
+    "opens": [
+      {
+        "allow": [],
+        "base": "https://dns.googleapis.com/dns/v1/projects/{project}",
+        "deny": [],
+        "examples": [],
+        "post": [],
+        "query": [],
+        "redact": [],
+        "service": "dns",
+        "tools": [],
+        "writes": [
+          {
+            "about": "Create a record set in a managed zone: the zone's name in the path, and in the body the record's full name with the dot at its end, its type, its TTL in seconds and its values.",
+            "body": {
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z0-9_*-]+(\\.[A-Za-z0-9_*-]+)*\\.$",
+                  "type": "string"
+                },
+                "rrdatas": {
+                  "items": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                "ttl": {
+                  "type": "integer"
+                },
+                "type": {
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME",
+                    "TXT",
+                    "MX",
+                    "SRV",
+                    "CAA",
+                    "NS",
+                    "PTR",
+                    "SPF",
+                    "NAPTR",
+                    "DS",
+                    "HTTPS",
+                    "SVCB",
+                    "TLSA",
+                    "SSHFP"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "ttl",
+                "rrdatas"
+              ],
+              "type": "object"
+            },
+            "example": {
+              "body": {
+                "name": "app.dev.example.com.",
+                "rrdatas": [
+                  "192.0.2.10"
+                ],
+                "ttl": 300,
+                "type": "A"
+              },
+              "path": "managedZones/my-zone/rrsets"
+            },
+            "glob": "managedZones/*/rrsets",
+            "kind": "schema",
+            "method": "POST",
+            "query": [],
+            "segment": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}$"
+          },
+          {
+            "about": "Update a record set that is there: the zone, the record's full name and its type in the path, and the whole record set in the body, its name and type the same as the path's.",
+            "body": {
+              "properties": {
+                "name": {
+                  "pattern": "^[A-Za-z0-9_*-]+(\\.[A-Za-z0-9_*-]+)*\\.$",
+                  "type": "string"
+                },
+                "rrdatas": {
+                  "items": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                "ttl": {
+                  "type": "integer"
+                },
+                "type": {
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME",
+                    "TXT",
+                    "MX",
+                    "SRV",
+                    "CAA",
+                    "NS",
+                    "PTR",
+                    "SPF",
+                    "NAPTR",
+                    "DS",
+                    "HTTPS",
+                    "SVCB",
+                    "TLSA",
+                    "SSHFP"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "ttl",
+                "rrdatas"
+              ],
+              "type": "object"
+            },
+            "example": {
+              "body": {
+                "name": "app.dev.example.com.",
+                "rrdatas": [
+                  "192.0.2.11"
+                ],
+                "ttl": 300,
+                "type": "A"
+              },
+              "path": "managedZones/my-zone/rrsets/app.dev.example.com./A"
+            },
+            "glob": "managedZones/*/rrsets/*/*",
+            "kind": "schema",
+            "method": "PATCH",
+            "query": [],
+            "segment": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}$"
+          }
+        ]
+      }
+    ],
+    "permission": "gcp_dns_records_change"
   }
 ]

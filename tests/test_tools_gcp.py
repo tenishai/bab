@@ -194,19 +194,22 @@ def wide(monkeypatch):
 
 # ---- the wire ----------------------------------------------------------------------
 
-def test_the_wire_lists_the_four_tools_and_the_card_says_any_permission_opens_them(one):
+def test_the_wire_lists_the_five_tools_and_the_card_says_any_permission_opens_them(one):
     out = one.rpc("initialize", {"protocolVersion": "2025-06-18"}).json()["result"]
     assert out["serverInfo"]["name"] == "bab-gcp" and out["capabilities"] == {"tools": {}}
     listed = one.rpc("tools/list").json()["result"]["tools"]
-    assert [t["name"] for t in listed] == ["projects", "read", "logs", "metrics"]
+    assert [t["name"] for t in listed] == ["projects", "read", "change", "logs", "metrics"]
     assert listed == [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in TOOLSET.tools]
     cards = one.c.get("/tools/cards", headers=OWNER).json()["cards"]
     assert [(c["name"], c["path"]) for c in cards] == [("gcp", "/tools/gcp")]
     card = cards[0]["card"]
     assert {k: v for k, v in card.items() if k != "tools"} == {
         "handler": "gcp", "description": TOOLSET.description, "required_scope": "gcp:read", "labels": {"vendor": "gcp"}}
-    assert [(t["name"], t["permissions"], t["risk"]) for t in card["tools"]] == [
-        ("projects", ["*"], "low"), ("read", ["*"], "low"), ("logs", ["*"], "low"), ("metrics", ["*"], "low")]
+    # Which change a call may make is decided on each call, as which read is; the one tool that changes
+    # anything asks a gateway for a scope of its own.
+    assert [(t["name"], t["permissions"], t["risk"], t.get("required_scope")) for t in card["tools"]] == [
+        ("projects", ["*"], "low", None), ("read", ["*"], "low", None), ("change", ["*"], "write", "gcp:write"),
+        ("logs", ["*"], "low", None), ("metrics", ["*"], "low", None)]
     assert one.rpc("tools/list", headers={}).status_code == 401
 
 
@@ -219,9 +222,11 @@ def test_every_google_cloud_read_permission_in_the_catalogue_says_what_it_opens(
     # Vertex AI is model access, not a read, and what runs in a cluster is read by the k8s toolset:
     # each opens nothing here, and says so by having no `rest`.
     # A level has none either: it opens what the permissions it covers open.
+    # A custom change has no rule of its own either: what it opens is what a request names.
     assert [a.name for a in cat.for_vendor("gcp") if a.name not in found and not a.level] == [
-        "gcp_gke_workloads_read", "gcp_vertex_ai_user"]
-    assert all(rest.examples for rests in found.values() for rest in rests)
+        "gcp_gke_workloads_read", "gcp_vertex_ai_user", "gcp_custom_change"]
+    assert all(rest.examples for rests in found.values() for rest in rests if not rest.writes)
+    assert [name for name, rests in found.items() if any(rest.writes for rest in rests)] == ["gcp_dns_records_change"]
     assert [name for name, rests in found.items() for rest in rests if rest.tools] == ["gcp_logging_read", "gcp_monitoring_read"]
     # The series and the entries are read inside a window, so no path opens them.
     for name, service, path in (("gcp_monitoring_read", "monitoring", "timeSeries"),

@@ -16,6 +16,52 @@ All notable changes to bab are documented here. The format follows
   decides it afterwards decides nothing. A request that was already decided or taken
   back answers 409, one that is not there 404. It works for scoped and for ordinary
   requests, and leaves a `request.withdrawn` event that says who had filed it.
+- **A custom change for the vendors bab reaches over REST.** `gcp_custom_change`,
+  `azure_custom_change`, `okta_custom_change`, `fastly_custom_change` and
+  `gworkspace_custom_change` are for a change no shape describes. The request names the
+  `service`, the `method`s (POST, PUT, PATCH), the `path`s under that service's address
+  and, where it can, the keys of the body (`body_key`).
+  - **Checked for form, shown as it will be held.** `opens` lists each method on each
+    path with the address and the keys a body may set (`{service, method, path, body,
+    custom, base}`; `body` is `"any"` or `{keys}`). The line reads "Custom change on
+    compute: POST zones/...".
+  - **Always flagged.** Every such request carries "custom change: not one of the room's
+    described changes". A path with a `*` is flagged again: a `*` is one whole segment.
+    A request that names no key of the body says the body is not held.
+  - **Refused only for what is not a request, or is never sent.** No service, no method,
+    no path, a path or a key that is not one, `**`, a DELETE. And what the vendor's own
+    tool never opens: a path segment that is never opened, a key that is never written,
+    a Google Cloud call that reads data or hands back a credential, a path the Azure
+    tool keeps closed. The same lists are asked again on every call.
+  - **Held on every call.** A call is sent when a custom change the agent holds has a
+    scope in force that names its service, its method and its path and holds the keys
+    of its body. It is on record as `tool.wrote` under the scope's own path.
+  - **A described change is suggested where one covers what is asked.**
+  - `GET /integrations/{id}/shapes` lists it last, marked `custom`, as it does for AWS.
+- **Changes on Google Cloud.** The `gcp` toolset has a tool that changes things,
+  `gcp.change` (scope `gcp:write`): one POST, PUT or PATCH that a change approved for
+  the agent allows, on record as `tool.wrote` with the grant.
+  - **DNS records in a Cloud DNS managed zone** (`gcp_dns_records_change`): the managed
+    zones a request names, listed from the project, and the record names and types it
+    names. A record set is made or updated; none is deleted. A wildcard name is taken
+    and flagged.
+  - **A change runs as an identity of its own.** A connection that takes changes names
+    `change_service_account`. A token for it is made only for a lease that names write
+    shapes and nothing else, and such a lease is given to bab's own tools alone. The
+    identity reads run as is given no role that changes anything, and a lease handed to
+    an agent or a gateway is always that one's.
+  - **A project that names no identity for changes is flagged.** A request there tells
+    its reviewer so and may still be filed. `docs/design-leases.md` says what that
+    identity should be allowed to do.
+- **Changes on Azure.** The `azure` toolset has `azure.change` (scope `azure:write`),
+  held the same way and sent with the `api-version` its entry sets.
+  - **DNS records in an Azure DNS zone** (`azure_dns_records_change`): one resource
+    group and the zones in it, both listed, and the record types and names a request
+    names. A record set is made, replaced or updated; none is deleted.
+  - The app registration is the outer wall: `docs/design-leases.md` says what to assign.
+- **A toolset with code of its own can hold write rules.** A Google Cloud or Azure
+  permission above the read tier may list `write` rules under `extra.rest`, as an Okta
+  one does, and a write shape holds them to a scope.
 - **A change on AWS can be asked for one scope at a time.** A third family of write shapes,
   `aws`, is enforced by AWS itself: the scope a reviewer approves is the policy of the
   session a change runs on.
@@ -141,6 +187,15 @@ All notable changes to bab are documented here. The format follows
   names no repositories, says why not.
 - **A path's `*` may be left open.** A dimension that pins a `*` of a write rule's path
   need not be `required`: left out, it holds nothing, as a scope that leaves it out says.
+- **A `*` of a path may be pinned by written text.** A dimension whose values are a
+  pattern may pin a `*` of a write rule's path or hold a value of its body: a value with
+  a `*` of its own stands for any text there. A rule with fewer `*` than a shape pins is
+  pinned by the first of them.
+- **A listed value may hold `_`**, and a list may be read inside the value of the
+  dimension it is under (`{within}`) where the read it goes through writes a `*`.
+- **The `gcp` and `azure` tool lists are one longer.** Each gains `change`. Every
+  connection of the five vendors above gains its vendor's new shapes in its ceiling when
+  the service starts, as shapes always do.
 - **A list in a body is held whole.** A bound key of a write rule's body that holds a
   list fits a scope when it holds something and every item is a value of the scope.
 

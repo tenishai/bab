@@ -20,6 +20,13 @@ profile rest.py reads it with (`AZURE`), which subscription a call is for, Azure
 words for a refusal, and the toolset with its three tools that are not a plain read:
 `query` (Resource Graph, the one POST), `metrics` and `activity`.
 
+A change is `change`: one POST, PUT or PATCH that a write shape of the catalogue allows
+(`extra.rest` `write` rules, each held to a scope a reviewer approved) or that a custom
+change approved for the agent names, sent by rest.py `change` and put on record as
+`tool.wrote`. The token is the app registration's, as for a read: it never leaves this
+process, and these tools hold every call, so what the app registration is assigned
+beside Reader is the outer wall and an approved scope the inner one.
+
 Settled, in this order, each as a sentence:
 
 - the subscription: a row the agent holds, by its subscription id or the room's name for it;
@@ -27,8 +34,9 @@ Settled, in this order, each as a sentence:
   of the letters, since Azure reads a path in any case;
 - the path's shape: plain characters, under the service's base and nowhere else, on
   Azure Resource Manager's one host;
-- what is never sent, whatever the catalogue says: any method but GET (and the one POST
-  that is a Resource Graph query), a path where a service keeps or hands back credentials
+- what is never sent, whatever the catalogue says: from a read, any method but GET (and
+  the one POST that is a Resource Graph query); from a read or a change, a path where a
+  service keeps or hands back credentials
   or stored values (`NEVER_OPEN`, looked for in the whole path of the address), the query
   key that widens an answer (`$expand`);
 - what is never in an answer, whichever entry opened the call: the values under `REDACT`;
@@ -53,6 +61,7 @@ from bab.service.tools import Call, Failed, Invalid, Refused, Tool, Toolset, Too
 NAME = "azure"
 VENDOR = "azure"
 READ_SCOPE = "azure:read"
+WRITE_SCOPE = "azure:write"
 # The subscription an example is checked with when the catalogue is read.
 SAMPLE_SUBSCRIPTION = "00000000-0000-4000-8000-000000000000"
 # Azure Resource Manager, named whole: a suffix would let a base sit on a host a customer names.
@@ -208,7 +217,7 @@ AZURE = rest.Profile(
     placeholder="{subscription}", sample=SAMPLE_SUBSCRIPTION, hosts=(), exact_hosts=(HOST,),
     auth="Bearer", token_field="azure_access_token", tie_field="azure_subscription", user_agent="bab-tools",
     never_open=NEVER_OPEN, never_whole=True, never_query=NEVER_QUERY, redact=REDACT,
-    dollar_query=True, loose_paths=True, page_next="nextLink", error_text=("error", "message"),
+    dollar_query=True, loose_paths=True, page_next="nextLink", error_text=("error", "message"), writes=True,
     service_example="compute", query_examples="$filter, $top, $skiptoken",
     narrow=NARROW, shorten="ask for a smaller page with $top, or name a narrower path",
     forbidden=_forbidden,
@@ -404,13 +413,16 @@ def subscriptions(call: Call) -> dict[str, Any]:
             "permissions": [{"permission": levels[name].label or name, "covers": list(levels[name].covers)}
                             if name in levels else
                             {"permission": name, "opens": rest._opens(AZURE, found.get(name, ()), subscription),
-                             **({"tables": list(graph_of(cat, name))} if graph_of(cat, name) else {})}
+                             **({"tables": list(graph_of(cat, name))} if graph_of(cat, name) else {}),
+                             **rest.approved(cat, name, row.get("scopes"))}
                             for name in row["expanded"]],
             **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
             "note": "pass a service and a path under it to azure.read; a path is what follows the subscription in an "
                     "address, and a resource's id is one too. * in a path is one name, ** is the rest. tables are the "
                     "Resource Graph tables azure.query reads. A permission that opens nothing here has no tool in "
-                    "this toolset"}
+                    "this toolset"
+                    + (". A permission that lists approved_for allows its changes, with azure.change, for those and "
+                       "nothing else" if any(getattr(cat.action(name), "shape", None) for name in row["expanded"]) else "")}
 
 
 def read(call: Call) -> str:
@@ -449,6 +461,19 @@ def read(call: Call) -> str:
         return rest.paged(AZURE, rest.veiled(AZURE, now.rest, data), url, set_here)
 
     return rest.fitted(AZURE, lease.ask(once))
+
+
+def change(call: Call) -> dict[str, Any]:
+    """One change on one of the subscription's APIs: a method, a path and a body that a
+    change approved for the agent there allows (rest.py `change`). It is sent with the
+    `api-version` its entry sets, and with no query of the call's own."""
+    arguments = call.arguments
+    method, body = rest.changed(AZURE, arguments)
+    service = _service(arguments)
+    call.operation = service
+    row = subscription_row(call)
+    subscription = subscription_id(row)
+    return rest.change(AZURE, call, _rules(call), row, subscription, service, method, _path(arguments, subscription), body)
 
 
 # ---- query: Resource Graph ----------------------------------------------------------
@@ -844,6 +869,21 @@ TOOLSET = Toolset(
                                                             "or what next held in the answer before."},
              }, "required": ["service", "path"]},
              run=_named("read", read)),
+        Tool(name="change",
+             description="Make one change on one of a subscription's Azure APIs: a POST, PUT or PATCH on a path, "
+                         "with a body, that a change approved for you on that subscription allows and nothing else "
+                         "(azure.subscriptions lists what is approved, under approved_for). It is put on record under "
+                         "your name. Nothing is ever deleted.",
+             input_schema={"type": "object", "properties": {
+                 "subscription": _SUBSCRIPTION,
+                 "service": {"type": "string", "description": "The service's short name, as azure.subscriptions lists it."},
+                 "method": {"type": "string", "enum": list(rest.WRITE_METHODS)},
+                 "path": {"type": "string", "description": "The path after the subscription, as the approved change "
+                                                           "names it, or a resource's id."},
+                 "body": {"type": "object", "description": "The body, as the change takes it. Left out for a change "
+                                                           "that takes none."},
+             }, "required": ["service", "method", "path"]},
+             run=_named("change", change), risk="write", scope=WRITE_SCOPE),
         Tool(name="query",
              description=f"Run one Azure Resource Graph query on a subscription and return its rows, at most "
                          f"{GRAPH_CAP} a call; page with page_token. The query is one statement that starts with a "

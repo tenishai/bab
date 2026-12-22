@@ -43,6 +43,44 @@
       "name": "read"
     },
     {
+      "description": "Make one change on one of a project's Google Cloud APIs: a POST, PUT or PATCH on a path, with a body, that a change approved for you on that project allows and nothing else (gcp.projects lists what is approved, under approved_for). It is sent as the project's identity for changes and put on record under your name. Nothing is ever deleted.",
+      "inputSchema": {
+        "properties": {
+          "body": {
+            "description": "The body, as the change takes it. Left out for a change that takes none.",
+            "type": "object"
+          },
+          "method": {
+            "enum": [
+              "POST",
+              "PUT",
+              "PATCH"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "The path under the service, as the approved change names it, e.g. managedZones/my-zone/rrsets.",
+            "type": "string"
+          },
+          "project": {
+            "description": "The Google Cloud project: its project id, or the name the room knows it by. Optional when you hold one project; gcp.projects lists them.",
+            "type": "string"
+          },
+          "service": {
+            "description": "The service's short name, as gcp.projects lists it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "method",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "change"
+    },
+    {
       "description": "Cloud Logging entries in a project, newest first, inside a window: the last minutes asked for, or a from/to window up to a day wide and up to 30 days back. Each entry is its timestamp, severity, log, resource and text. At most 100 entries a call; page with page_token.",
       "inputSchema": {
         "properties": {

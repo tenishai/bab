@@ -2742,7 +2742,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         the repositories its scopes name and the permissions the shape needs. Such a
         credential is kept apart from one made for other scopes.
         A shape whose scope is written into the credential itself (`own_session`: AWS) is
-        leased only by a lease that names it and nothing else. The minter is handed the
+        leased only by a lease that names it and nothing else, and so is a shape of a
+        vendor whose changes run as another identity than its reads (the minter's
+        `changes_apart`: Google Cloud), so no read is made with the token a change is. The minter is handed the
         scoped grants in force (`scopes`), the answer names their ids under `scopes`, and
         a credential made for one set of grants is never handed out for another."""
         now = settings.now()
@@ -2836,7 +2838,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     family = shapes.family_of(a.shape)
                     if not in_force.get(a.name) or (via != "tools" and family.tools_alone):
                         return True
-                    if getattr(family, "own_session", False) and not alone:
+                    if (getattr(family, "own_session", False) or getattr(minter, "changes_apart", False)) and not alone:
                         return True
                     if getattr(family, "carrier_alone", False):
                         # The carrier holds the scope as it reads each call, so no other

@@ -165,9 +165,10 @@ def test_fastly_is_rows_in_the_catalogue_on_one_address_with_the_token_in_a_head
         (SERVICES, "read", "Services", "Services and configuration"), (VCL, "read", "Services", "VCL"),
         (TLS, "read", "TLS", "TLS certificates and domains"), (STATS, "read", "Statistics", "Traffic statistics"),
         (ACCOUNT, "read", "Account", "Account"), (PURGE, "mutate", "Cache", "Purge by surrogate key"),
-        (KEY_PURGE, "mutate", "Cache", "Purge surrogate keys from a service")]
+        (KEY_PURGE, "mutate", "Cache", "Purge surrogate keys from a service"),
+        ("fastly_custom_change", "mutate", "Custom", "Custom change")]
     # The purge that was granted whole is kept for the grants that name it and no longer offered.
-    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("fastly")[-2:]] == [(True, False), (False, True)]
+    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("fastly")[-3:]] == [(True, False), (False, True), (False, True)]
     assert cat.action(ALL).covers == READS and not any(a.room_default for a in cat.for_vendor("fastly"))
     assert [a.name for a in cat.for_vendor("fastly") if a.hidden] == [PURGE]
     tools.load(("fastly",), cat)
@@ -201,7 +202,8 @@ def test_a_connection_is_one_token_kept_with_no_host_and_its_card_is_listed_once
         "fastly", "/tools/fastly", "fastly:read", {"vendor": "fastly"})
     assert [{k: v for k, v in t.items() if k != "description"} for t in card["card"]["tools"]] == [
         {"name": "api", "permissions": ["*"], "risk": "low"}, {"name": "read", "permissions": ["*"], "risk": "low"},
-        {"name": "write", "permissions": [PURGE, KEY_PURGE], "risk": "write", "required_scope": "fastly:write"}]
+        {"name": "write", "permissions": [PURGE, KEY_PURGE, "fastly_custom_change"], "risk": "write",
+         "required_scope": "fastly:write"}]
     for credential, says in (({"token": ""}, "Fastly is connected with token: token missing"),
                              ({"token": TOKEN, "host": "api.fastly.com"}, "Fastly is connected with token and nothing else"),
                              ({"token": "two words"}, "token must be the Fastly API token alone")):

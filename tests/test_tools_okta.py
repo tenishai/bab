@@ -198,10 +198,11 @@ def test_okta_is_rows_in_the_catalogue_and_no_module():
     assert (api.hosts, api.keep, api.host) == ((".okta.com", ".oktapreview.com", ".okta-emea.com"), ("token",), "domain")
     assert [(a.name, a.tier, a.group) for a in cat.for_vendor("okta")] == [
         (READ, "read", "Directory"), (LOGS, "read", "Audit"), (WRITE, "mutate", "Access"),
-        (GROUP_ADD, "mutate", "Access"), (APP_ASSIGN, "mutate", "Access")]
+        (GROUP_ADD, "mutate", "Access"), (APP_ASSIGN, "mutate", "Access"), ("okta_custom_change", "mutate", "Custom")]
     # The permission that changed both whole is kept for the grants that name it and no longer
     # offered: each change is asked for as a scope (tests/test_scoped_vendors.py).
-    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("okta")[2:]] == [(True, False), (False, True), (False, True)]
+    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("okta")[2:]] == [
+        (True, False), (False, True), (False, True), (False, True)]
     profile = next(p for p, (read, _) in rest._parsed.items() if read is cat and p.vendor == "okta") \
         if tools.load(("okta",), cat) else None
     found = rest.rules(profile, cat)
@@ -267,7 +268,8 @@ def test_the_card_is_listed_once_a_token_is_kept_and_a_call_before_that_is_refus
         "required_scope": "okta:read", "labels": {"vendor": "okta"}}
     assert [{k: v for k, v in t.items() if k != "description"} for t in card["tools"]] == [
         {"name": "api", "permissions": ["*"], "risk": "low"}, {"name": "read", "permissions": ["*"], "risk": "low"},
-        {"name": "write", "permissions": [WRITE, GROUP_ADD, APP_ASSIGN], "risk": "write", "required_scope": "okta:write"}]
+        {"name": "write", "permissions": [WRITE, GROUP_ADD, APP_ASSIGN, "okta_custom_change"], "risk": "write",
+         "required_scope": "okta:write"}]
     assert r.call("read", {"path": "users"}) == (False, {"items": [], "count": 0})
     # The connection gone, so is the card.
     assert r.c.delete("/integrations/okta", headers=ADMIN).status_code == 200

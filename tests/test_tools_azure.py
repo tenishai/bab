@@ -219,12 +219,12 @@ def wide(monkeypatch):
 
 # ---- the wire and the card -----------------------------------------------------------
 
-def test_the_wire_lists_the_five_tools_and_the_card_is_shown_once_a_lease_can_be_made(monkeypatch):
+def test_the_wire_lists_the_six_tools_and_the_card_is_shown_once_a_lease_can_be_made(monkeypatch):
     r = room(monkeypatch)
     out = r.rpc("initialize", {"protocolVersion": "2025-06-18"}).json()["result"]
     assert out["serverInfo"]["name"] == "bab-azure" and out["capabilities"] == {"tools": {}}
     listed = r.rpc("tools/list").json()["result"]["tools"]
-    assert [t["name"] for t in listed] == ["subscriptions", "read", "query", "metrics", "activity"]
+    assert [t["name"] for t in listed] == ["subscriptions", "read", "change", "query", "metrics", "activity"]
     assert listed == [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in TOOLSET.tools]
     assert r.rpc("tools/list", headers={}).status_code == 401
     # No Azure connection yet: no card, and a call says what is missing.
@@ -238,8 +238,9 @@ def test_the_wire_lists_the_five_tools_and_the_card_is_shown_once_a_lease_can_be
     card = cards[0]["card"]
     assert {k: v for k, v in card.items() if k != "tools"} == {
         "handler": "azure", "description": TOOLSET.description, "required_scope": "azure:read", "labels": {"vendor": "azure"}}
-    assert [(t["name"], t["permissions"], t["risk"]) for t in card["tools"]] == [
-        (name, ["*"], "low") for name in ("subscriptions", "read", "query", "metrics", "activity")]
+    assert [(t["name"], t["permissions"], t["risk"], t.get("required_scope")) for t in card["tools"]] == [
+        (name, ["*"], "write" if name == "change" else "low", "azure:write" if name == "change" else None)
+        for name in ("subscriptions", "read", "change", "query", "metrics", "activity")]
     assert r.entra.minted == 0 and r.arm.sent == []
 
 
@@ -255,7 +256,8 @@ def test_every_azure_read_in_the_catalogue_says_what_it_opens_with_its_own_api_v
     cat = catalogue.load("catalogues/room.yaml")
     assert tools.load(("azure",), cat) == (TOOLSET,)
     found = tools_azure.rules(cat)
-    assert [a.name for a in cat.for_vendor("azure") if a.name not in found and not a.level] == []
+    # A custom change has no rule of its own: what it opens is what a request names (tests/test_rest_changes.py).
+    assert [a.name for a in cat.for_vendor("azure") if a.name not in found and not a.level] == ["azure_custom_change"]
     entries = [entry for rests in found.values() for entry in rests]
     assert all(dict(entry.query)["api-version"] for entry in entries)
     assert all(entry.base == BASE and not entry.post for entry in entries)

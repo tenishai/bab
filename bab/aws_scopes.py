@@ -77,7 +77,7 @@ PAGE_KEYS = ("more", "from", "to")
 # What a custom change's scope is made of, and the plural each may be sent as.
 CUSTOM = ("action", "resource", "condition")
 PLURALS = {"actions": "action", "resources": "resource", "conditions": "condition"}
-CUSTOM_FLAG = "custom change: not one of the room's described changes"
+CUSTOM_FLAG = shapes.CUSTOM_FLAG
 NO_RESOURCE = "no resource named: every resource the action reaches in this account"
 EXAMPLE_ACTION = "route53:ChangeResourceRecordSets"
 
@@ -548,20 +548,8 @@ class AwsFamily:
 
     def settle(self, checked: Any, action: Any) -> None:
         """Make a checked request say what its scope now is, after something was added to
-        it: whether it may be filed, the flag for a wider scope given with no reason, the
-        flags the scope keeps, the line and what it opens."""
-        doc = checked.scope
-        asks = "no reason given for the wider scope"
-        checked.flags = [f for f in checked.flags if f.get("sentence") != asks]
-        checked.suggestions = [s for s in checked.suggestions if not str(s.get("sentence")).startswith("say in widened_because")]
-        if any(f.get("dimension") for f in checked.flags) and not doc.get("widened_because"):
-            checked.flags.append({"dimension": None, "sentence": asks})
-            checked.suggestions.append({"dimension": None, "sentence": "say in widened_because why the wider scope is "
-                                                                       "needed, or make the request narrower"})
-        doc["flags"] = list(checked.flags)
-        checked.said = shapes.said(action.shape, doc)
-        checked.opens = self.opens(action.extra, action.shape, doc)
-        checked.ok = not checked.problems
+        it (`shapes.settle`)."""
+        shapes.settle(checked, action)
 
     def _vet_custom(self, checked: Any, action: Any, cat: Any, account: str, partition: str, problem, flag) -> None:
         where = checked.scope["where"]

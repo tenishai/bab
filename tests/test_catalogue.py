@@ -36,10 +36,12 @@ def test_okta_is_a_service_with_two_standing_reads_and_a_thirty_day_write():
     assert cat.vendor("okta").kind == "service" and cat.vendor("okta").label == "Okta"
     assert {a.name: a.tier for a in cat.for_vendor("okta")} == {
         "okta_directory_read": "read", "okta_logs_read": "read", "okta_access_write": "mutate",
-        "okta_group_member_add": "mutate", "okta_app_assign": "mutate"}
+        "okta_group_member_add": "mutate", "okta_app_assign": "mutate", "okta_custom_change": "mutate"}
     # Each says what it opens to bab's own tools and nothing a minter reads; none is a room default.
     assert not any(a.room_default for a in cat.for_vendor("okta"))
-    assert all(set(a.extra) - {"shape"} == {"rest"} for a in cat.for_vendor("okta")) and cat.vendor("okta").api is not None
+    # The custom change alone lists no rule: its rules are a request's own.
+    assert all(set(a.extra) - {"shape"} == (set() if a.name == "okta_custom_change" else {"rest"})
+               for a in cat.for_vendor("okta")) and cat.vendor("okta").api is not None
 
 
 def test_an_mcp_server_and_amplitude_are_services_whose_levels_are_granted_per_connection():
@@ -260,16 +262,18 @@ def test_a_levels_description_names_every_service_it_covers():
         "EC2, Auto Scaling, Elastic Load Balancing, ECS, EKS, Lambda and ECR: configuration and status.")
 
 
-def test_azure_is_a_cloud_whose_reads_say_what_they_open_and_none_changes_anything():
+def test_azure_is_a_cloud_whose_reads_say_what_they_open_and_a_change_is_only_ever_a_shape():
     """Azure has the shape Google Cloud has: one read for each service, each saying the role
     an admin assigns and what it opens to bab's own tools, with the areas and Full read
-    access over them. There is no write: no Azure permission is above the read tier."""
+    access over them. Nothing above the read tier is granted whole: the two that are there
+    are write shapes, asked for one scope at a time."""
     cat = load("catalogues/room.yaml")
     azure = cat.vendor("azure")
     assert (azure.kind, azure.label, azure.account, azure.api) == ("cloud", "Azure", "subscription", None)
     acts = cat.for_vendor("azure")
-    assert {a.tier for a in acts} == {"read"} and not any(a.room_default for a in acts)
-    reads = [a for a in acts if not a.level]
+    assert [a.name for a in acts if a.tier != "read"] == ["azure_dns_records_change", "azure_custom_change"]
+    assert all(a.shape is not None for a in acts if a.tier != "read") and not any(a.room_default for a in acts)
+    reads = [a for a in acts if not a.level and a.tier == "read"]
     assert [a.name for a in reads] == [f"azure_{n}_read" for n in (
         "compute", "aks", "network", "dns", "storage", "sql", "cosmos", "keyvault", "authorization", "policy",
         "resourcegraph", "monitor", "activity", "cost", "resources", "subscription")]
@@ -346,10 +350,15 @@ def test_the_rooms_first_shape_is_cells_of_named_spreadsheets():
     # Datadog, Amplitude and Wiz have no change that is asked for this way.
     assert not any(cat.shapes_for(v) for v in ("datadog", "amplitude", "wiz"))
     assert [a.name for a in cat.actions if a.shape and a.shape.family == "rest"] == [
-        "okta_group_member_add", "okta_app_assign", "fastly_key_purge", "gworkspace_sheet_write", "gworkspace_doc_write",
-        "gworkspace_file_create"]
+        "gcp_dns_records_change", "gcp_custom_change", "azure_dns_records_change", "azure_custom_change",
+        "okta_group_member_add", "okta_app_assign", "okta_custom_change", "fastly_key_purge", "fastly_custom_change",
+        "gworkspace_sheet_write", "gworkspace_doc_write", "gworkspace_file_create", "gworkspace_custom_change"]
+    # A custom change is one a vendor: the one shape of its vendor that has no rule of its own.
+    assert [a.name for a in cat.actions if a.shape and a.shape.bind.get("custom")] == [
+        "aws_custom_change", "gcp_custom_change", "azure_custom_change", "okta_custom_change", "fastly_custom_change",
+        "gworkspace_custom_change"]
     assert [a.name for a in cat.shapes_for("gworkspace")] == ["gworkspace_sheet_write", "gworkspace_doc_write",
-                                                             "gworkspace_file_create"]
+                                                             "gworkspace_file_create", "gworkspace_custom_change"]
     act = cat.action("gworkspace_sheet_write")
     assert (act.tier, act.hidden, act.extra["scopes"]) == ("mutate", False, ["spreadsheets"])
     # It changes what the level before it changed in a sheet, and reads nothing.
@@ -428,7 +437,9 @@ def test_the_rooms_first_shape_is_cells_of_named_spreadsheets():
     ({"list_": {"path": "users/tokens"}}, "shape dimension board list reads 'users/tokens', which is never opened (tokens)"),
     # How a scope holds the rules.
     ({"bind": {"path": []}}, "has 1 * in its path and bind.rest.path names 0: every * is pinned by a dimension"),
-    ({"bind": {"path": ["card"]}}, "shape bind.rest.path names card, which must not be a pattern"),
+    ({"dimension": {"of": "card", "pattern": {"form": "a1"}, "example": "S!A1"}, "bind": {"path": ["card"]}},
+     "shape bind.rest.path names card, whose values are a a1 form"),
+    ({"bind": {"path": ["board", "card"]}}, "shape bind.rest.path names 2 dimensions and no rule has that many * in its path"),
     ({"bind": {"path": ["room"]}}, "shape bind.rest.path names a dimension for each * of a rule's path, in order"),
     ({"bind": {"text": "board"}}, "shape bind.rest.text names the pattern dimension a rule's {text} must lie within"),
     ({"bind": {"text": None}}, "shape dimension card narrows nothing: bind.rest says what each dimension holds"),

@@ -626,6 +626,12 @@ A shape's `bind` names the family that enforces it. AWS, above, is one
 - `rest`: the REST engine, under "Enforcement". A dimension pins a `*` of a write rule's
   path, holds its `{text}`, or holds a value of its body; a key of the body
   that holds a list is held whole, so every item is a value of the scope.
+  A `*` may be pinned by a dimension whose values are written text: a value
+  with a `*` of its own then stands for any text there. A rule with fewer
+  `*` than the shape pins is pinned by the first of them. The engine serves
+  Okta, Fastly and Google Workspace as data alone, and Google Cloud and
+  Azure through their own tools (`gcp.change`, `azure.change`), which send
+  a change the same way.
 - `carried`: the carrier, for a vendor's own MCP server or one a room
   connects (bab/carried.py). `bind.carried.tools` names the tools a scope
   opens and, for each, what the scope holds its arguments to: one of the
@@ -665,11 +671,186 @@ own is leased the read. The call is sent by itself. No such credential is
 made where the connection keeps no list for the scope to be within, so a
 change is asked for on an agent's own repository set.
 
+### A custom change over REST
+
+A change no shape describes is asked for as the vendor's custom change:
+`gcp_custom_change`, `azure_custom_change`, `okta_custom_change`,
+`fastly_custom_change`, `gworkspace_custom_change`. The permission has no
+rule of its own. The scope is the request's:
+
+```
+POST /requests/check
+{ "agent": "ledger", "integration": "gcp-prod", "shape": "gcp_custom_change",
+  "scope": { "service": "compute", "method": ["POST"],
+             "path": ["zones/us-central1-a/instances/web-1/setLabels"],
+             "body_key": ["labels", "labelFingerprint"] },
+  "reason": "Ledger labels the instances it deploys." }
+
+200 { "ok": true, "flags": [ { "dimension": null,
+        "sentence": "custom change: not one of the room's described changes" } ],
+      "said": "Custom change on compute: POST zones/us-central1-a/instances/web-1/setLabels, body keys labels and labelFingerprint",
+      "opens": [ { "service": "compute", "method": "POST",
+                   "path": "zones/us-central1-a/instances/web-1/setLabels",
+                   "body": { "keys": ["labels", "labelFingerprint"] }, "custom": true,
+                   "base": "https://compute.googleapis.com/compute/v1/projects/my-project-1234" } ], ... }
+```
+
+- `service` is one of the vendor's services the catalogue reads, by the
+  short name it reads it under, and one a request. A service is taken only
+  where the catalogue names one address for it, and on a cloud only where
+  that address holds the project or the subscription, so a change stays on
+  the connection it was approved on. A vendor with one service (Okta,
+  Fastly) needs none named. On Azure the change is sent with that service's
+  own `api-version`.
+- `method` is POST, PUT or PATCH. No change made this way is a DELETE.
+- `path` is what follows the service's address. A `*` is one whole
+  segment (or the name before a `:verb`), is taken, and is flagged: it
+  reaches more than one resource. `**` is not taken.
+- `body_key` names the keys a body may set, a key inside another written
+  with a dot. A call's body is held to them: every key it sets is one that
+  was named, or lies under one. With none named the body is not held, and
+  the request says so to its reviewer.
+
+Every custom request carries the flag `custom change: not one of the
+room's described changes`. `opens` shows each method on each path as it
+will be held, with the address. Where a described change covers what is
+asked, the check suggests it.
+
+**What is refused.** Only what is not a request (no service, no method,
+no path, a path that is not one, a key that is not one) and what the
+vendor's own tool never sends. Nothing new is listed for this: a custom
+change is held to the lists that were already there.
+
+- Every vendor: a path with a segment that is never opened
+  (`shapes.NEVER_OPENED`: `tokens`, `api-tokens`, `keys`, `secret`,
+  `secrets`, `credentials`, `factors`, `sessions`, `lifecycle`, `roles`,
+  `authn`, `oauth2`, `grants`), and a key of a body that is never written
+  (`shapes.NEVER_WRITTEN`: a credential, and what a person signs in with).
+- Google Cloud: a call that reads data (`:access`, `:decrypt`, `:pull`,
+  `:export`) or whose answer is a credential (`:signBlob`, `:signJwt`,
+  `:generateAccessToken`, `:generateIdToken`, `/authString`).
+- Azure: everything in the Azure tool's `NEVER_OPEN` (`secrets`, `keys`,
+  `credentials`, `listKeys`, `listSecrets`, run commands, deployments,
+  Automation variables, log tables and the rest of that list).
+
+They are asked when a request is checked and again on every call, on the
+path as it was called, so a `*` never stands in for a closed segment.
+
+**What these lists do not cover, and what does.** They close credentials
+and stored data. They do not name every path that changes who has access:
+`:setIamPolicy` on Google Cloud and a role assignment on Azure
+(`providers/Microsoft.Authorization/roleAssignments`) are on none of them,
+so a custom request that names one is filed, flagged as custom, for its
+reviewer. Whether it could work is decided by what the identity a change
+runs as is allowed to do, which is the outer wall (below): do not give
+that identity a role that can grant roles.
+
+### Google Cloud: a change runs as an identity of its own
+
+Google has no session policy, so nothing in a token narrows it. bab's own
+tool holds every change: `gcp.change` sends a POST, PUT or PATCH only when
+it fits a scope in force (method, path, and the body where the shape binds
+it), records `tool.wrote` with the grant, and refuses anything else in a
+sentence.
+
+A read lease on a Google Cloud project may be handed to an agent or to a
+gateway, so the identity reads run as must never be able to change
+anything. A change therefore runs as a second identity:
+
+- A connection that takes changes names it: `spec.change_service_account`,
+  a service account bab may ask a token for (bab's identity holds Service
+  Account Token Creator on it, as it does on a connection's
+  `service_account`).
+- A token for it is made only for a lease that names write shapes and
+  nothing else. Such a lease is given to bab's own tools alone, and only
+  by the shape's own name: a lease on everything an agent holds leaves the
+  shape out and names it under `refused`, whoever asks. No read is ever
+  sent with that token, and the token never leaves bab.
+- A connection that names no such account takes no change. A request there
+  is flagged for its reviewer ("this project names no service account for
+  changes (change_service_account) yet, so the change would be refused
+  until it does") and may still be filed; the approval is good from the
+  day the connection names one. bab reads this from the row and asks
+  Google nothing. Whether that account holds the role a change needs is
+  not asked: Google says so when the call is made, in a sentence that
+  names the permission it lacks.
+
+**What the identity for changes must be allowed to do: guidance for
+whoever grants it.** It carries a broad boundary once, and bab narrows
+every call. Nothing is changed in Google Cloud for an approval, a revoke
+or an end.
+
+- Grant it, on the project, the roles for the services the room's agents
+  are meant to change, and no more: for the DNS change `roles/dns.admin`
+  (it needs `dns.changes.create` and `dns.resourceRecordSets.create` and
+  `.update`); for restarting instances a compute role that carries
+  `compute.instances.reset`; and so on by service.
+- Do not grant it Owner, Editor, or any role that can grant roles or act
+  as another identity: Project IAM Admin, Security Admin, Service Account
+  Admin, Service Account User, Service Account Token Creator, Service
+  Account Key Admin. Nothing in bab's lists closes `:setIamPolicy`, so
+  this is what does.
+- Do not grant the identity reads run as (the connection's
+  `service_account`, or bab's own) any role that changes anything. Its
+  token is the one a lease hands out.
+- Nothing may run as the identity for changes, and nothing but bab may
+  ask a token for it.
+- Cloud Audit Logs record the identity for changes on each call, and the
+  agent's own account too where `BAB_GCP_AGENT_ACCOUNT` is set and that
+  account holds Token Creator on the identity for changes.
+
+**DNS record sets** (`gcp_dns_records_change`) is the described change,
+the twin of the Route 53 one: `managed_zone` (the project's managed
+zones, listed), `record_name` (full names with the dot at the end; a `*`
+is taken and flagged) and `record_type`. It opens `POST
+managedZones/<zone>/rrsets` and `PATCH managedZones/<zone>/rrsets/<name>/<type>`,
+and holds the name and the type in the body as well as in the path. It
+deletes nothing.
+
+### Azure: the app registration is the outer wall
+
+An Azure lease is made for bab's own tools and never leaves bab, so a
+change runs as the connection's app registration, the one reads run as.
+`azure.change` holds every call to a scope in force by method and path
+under the subscription (and by the body where a rule says its shape),
+sends it with the `api-version` its entry sets, and records `tool.wrote`.
+What is closed to a read is closed to a change.
+
+**What the app registration must be allowed to do.** Beside Reader, assign
+it the roles for what the room's agents are meant to change, on the
+subscription or on a resource group: for the DNS change, DNS Zone
+Contributor. Do not assign it Owner, User Access Administrator or Role
+Based Access Control Administrator: nothing in bab's lists closes a role
+assignment. Nothing is changed in Azure for an approval. bab does not ask
+Azure whether a role is assigned, so a request there carries no flag about
+it: Azure says so when the call is made, in a sentence that names the
+action it lacks.
+
+**DNS record sets** (`azure_dns_records_change`): `resource_group` (one,
+listed), `zone` (the DNS zones in it, listed), `record_type` and
+`record_name` (the record's own name, `@` for the zone itself; a `*` is
+taken and flagged). It opens `PUT` and `PATCH` on
+`resourceGroups/<group>/providers/Microsoft.Network/dnsZones/<zone>/<type>/<name>`
+and deletes nothing.
+
+### Datadog: no shape yet
+
+Datadog is reached through its own MCP server, so a change there would be
+a `carried` shape: named tools, with named arguments held to a scope. The
+catalogue names no Datadog tool and no argument of one, and the one write
+permission it has (`datadog_monitors_write`) is granted whole. A shape
+written without the server's real tool and argument names would hold
+nothing, so none is added, and `datadog_monitors_write` stays offered as
+it is.
+
 **The shapes the room's catalogue has.**
 
 | Vendor | Shape | Dimensions | Held by |
 |---|---|---|---|
 | AWS | `aws_route53_records_change`, `aws_custom_change` | see "AWS: the scope is the session" | AWS: the session's own policy |
+| Google Cloud | `gcp_dns_records_change` | `managed_zone`, `record_name`, `record_type` | REST engine, through `gcp.change`, as the identity for changes |
+| Azure | `azure_dns_records_change` | `resource_group`, `zone`, `record_type`, `record_name` | REST engine, through `azure.change` |
+| Google Cloud, Azure, Okta, Fastly, Google Workspace | `<vendor>_custom_change` | `service`, `method`, `path`, `body_key` | REST engine: the request's own methods, paths and body keys |
 | Google Workspace | `gworkspace_sheet_write` | `spreadsheet`, `range` | REST engine |
 | Google Workspace | `gworkspace_doc_write` | `document` | REST engine |
 | Google Workspace | `gworkspace_file_create` | `folder` | REST engine: the new file's one parent |
@@ -684,7 +865,9 @@ The permission each took the place of (`gworkspace_files_write`,
 `okta_access_write`, `fastly_purge_write`, `github_pulls_review`,
 `github_pulls_write`, `atlassian_jira_issues_write`, `mcp_tools_write`) is
 hidden: kept for the grants that name it, opening what it always opened,
-and no longer offered. Datadog, Amplitude and Wiz have no shape.
+and no longer offered. No permission is hidden for Google Cloud or Azure:
+neither had one that changed anything. Datadog, Amplitude and Wiz have no
+shape.
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
