@@ -2433,21 +2433,36 @@ class AmplitudeMinter(KeptCredential):
 
 
 class AtlassianMinter(KeptCredential):
-    """Atlassian's MCP server takes an account's email and API token. The room keeps one
-    account, that pair, with bab; the carrier takes a lease on it for the agent whose call
-    it carries and sends the pair as the server's sign-in. No other caller is leased it. Nothing is made at Atlassian, so there is
-    nothing to end. Atlassian attributes every call to the account, so the agent is told
-    apart by the gateway alone."""
+    """Atlassian's MCP server takes one of two sign-ins, and the room keeps one of them with
+    bab: a service account's API key, which is `token` alone, or a user account's email and
+    API token, the pair. The carrier takes a lease on it for the agent whose call it carries
+    and sends it as the server's sign-in (`carried_sign_in`: the key as a Bearer, the pair as
+    Basic). No other caller is leased it. Nothing is made at Atlassian, so there is nothing
+    to end. Atlassian attributes every call to the account, so the agent is told apart by
+    the gateway alone."""
 
     name = "atlassian"
     label = "Atlassian"
     fields = ("email", "token")
-    # The pair is the whole account, so only the carrier takes a lease on it (`lease_for`).
+    # What a service account's key is kept as: the key, and no email beside it.
+    key_fields = ("token",)
+    # The credential is the whole account, so only the carrier takes a lease on it (`lease_for`).
     carried_only = True
 
+    def keep(self, integration_id: str, credential: dict) -> None:
+        given = credential if isinstance(credential, dict) else {}
+        if set(given) == set(self.key_fields):
+            self._keep(integration_id, given, self.key_fields, self.label)
+            return
+        try:
+            self._keep(integration_id, credential, self.fields, self.label)
+        except BadCredential as exc:
+            raise BadCredential(f"{exc}, or with a service account's token alone") from exc
+
     def mint(self, agent, integration_id, spec, permissions, seconds):
-        kept = self._credential(integration_id).values
-        return Minted(credential={"email": kept["email"], "token": kept["token"]},
+        kept = self._credential(integration_id, self.key_fields).values
+        credential = {f: kept[f] for f in self.fields if kept.get(f)}
+        return Minted(credential=credential,
                       expires_at=self.now() + max(1, int(seconds)), handle={}, note=ATLASSIAN_NOTE)
 
     def end(self, handle):

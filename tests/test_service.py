@@ -2164,6 +2164,8 @@ def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_
             ("atlassian", {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"],
                            "spec": {"url": "https://elsewhere.example/mcp"},
                            "credential": {"email": "bot@example.com", "token": "atl-s3cret"}}, "atlassian_jira_issues_read"),
+            ("atlassian-key", {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"],
+                               "credential": {"token": "atl-key-1"}}, "atlassian_jira_issues_read"),
             ("datadog", {"vendor": "datadog", "spec": {"service_account_id": "sa-123"}, "ceiling": ["datadog_monitors_read"]},
              "datadog_monitors_read"),
             ("github", {"vendor": "github", "ceiling": ["github_repos_read"], "spec": {"address": "https://elsewhere.example"}},
@@ -2183,6 +2185,8 @@ def test_a_vendors_own_mcp_server_is_carried_at_its_address_with_the_sign_in_it_
     for path, url, sign_in in (
             ("amplitude", "https://mcp.eu.amplitude.com/mcp", {"authorization": "Bearer amp-1"}),
             ("atlassian", "https://mcp.atlassian.com/v2/mcp", {"authorization": f"Basic {basic}"}),
+            # A service account's key has no email beside it and goes as a Bearer.
+            ("atlassian-key", "https://mcp.atlassian.com/v2/mcp", {"authorization": "Bearer atl-key-1"}),
             ("datadog", "https://mcp.datadoghq.eu/v1/mcp", {"dd_api_key": "api-xyz", "dd_application_key": "secret-kid-1"}),
             ("github", "https://api.githubcopilot.com/mcp", {"authorization": "Bearer ghs-1", "x-mcp-readonly": "true"}),
             ("github?lane=write", "https://api.githubcopilot.com/mcp", {"authorization": "Bearer ghs-1", "x-mcp-readonly": "true"}),
@@ -2526,14 +2530,16 @@ def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_sho
 
 
 def test_an_atlassian_account_is_kept_and_never_shown_again():
-    """Atlassian is connected with an account's email and API token, both and nothing else.
-    The carrier alone signs a call in with the pair; a listing says one is kept and nothing
-    a person or an agent can read carries either value."""
+    """Atlassian is connected with a user account's email and API token, both and nothing
+    else, or with a service account's key alone. The carrier alone signs a call in with what
+    is kept; a listing says one is kept and nothing a person or an agent can read carries a
+    value."""
     c, _, keys, _, ledger = connections_room()
     put = {"vendor": "atlassian", "ceiling": ["atlassian_jira_issues_read"]}
     account = {"email": "bot@example.com", "token": "atl-s3cret"}
     r = c.put("/integrations/atlassian", json={**put, "credential": {"email": "bot@example.com"}}, headers=ADMIN)
-    assert r.status_code == 422 and r.json()["detail"] == "Atlassian is connected with email and token: token missing"
+    assert r.status_code == 422 and r.json()["detail"] == (
+        "Atlassian is connected with email and token: token missing, or with a service account's token alone")
     assert c.put("/integrations/atlassian", json={**put, "credential": account}, headers=OWNER).status_code == 403
     assert c.put("/integrations/atlassian", json=put, headers=ADMIN).status_code == 200
     assert [i["credential_kept"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]] == [False]
@@ -2548,6 +2554,13 @@ def test_an_atlassian_account_is_kept_and_never_shown_again():
         assert asked.status_code == 409 and "atl-s3cret" not in asked.text and "bot@example.com" not in asked.text, asked.text
     written = everything_written_down(c, ledger)
     assert "atl-s3cret" not in written and "bot@example.com" not in written
+    # A service account's key is the other shape: the key alone. Saving it replaces the pair.
+    r = c.put("/integrations/atlassian", json={**put, "credential": {"token": "atl-key-1"}}, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["credential_kept"] is True and "atl-key-1" not in r.text, r.text
+    assert keys.stored["atlassian"]["values"] == {"token": "atl-key-1"}
+    asked = c.post("/leases/for-agent", json={"agent": "ledger", "integration": "atlassian"}, headers=GATEWAY)
+    assert asked.status_code == 409 and "atl-key-1" not in asked.text, asked.text
+    assert "atl-key-1" not in everything_written_down(c, ledger)
     assert c.delete("/integrations/atlassian", headers=ADMIN).status_code == 200 and keys.stored == {}
 
 

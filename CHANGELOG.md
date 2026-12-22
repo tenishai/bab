@@ -6,6 +6,14 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Atlassian by a service account's key.** An Atlassian connection is kept as a user
+  account's email and API token, as before, or as a service account's API key alone
+  (`credential: {"token": ...}`). A carried call signs in with the key as a Bearer and with
+  the pair as Basic. Saving either shape replaces the other. As with the pair, only the
+  carrier is leased the key.
+
 ## [0.4.49] - 2026-12-22
 
 ### Changed
