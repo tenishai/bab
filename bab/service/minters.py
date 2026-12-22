@@ -2288,6 +2288,46 @@ AMPLITUDE_NOTE = ("a read-only token for the room's one Amplitude service accoun
 ATLASSIAN_MCP_URL = "https://mcp.atlassian.com/v2/mcp"  # Atlassian's own MCP server
 ATLASSIAN_NOTE = ("the room's one Atlassian account: Atlassian sees that account, not the agent, "
                   "and the gateway is what holds the agent to its grant")
+# ---- Wiz: its own hosted MCP server, signed in to as the room's one "Wiz MCP" integration ----
+# Where the server is, and the two ways it can be asked for its tools (`?toolset=`): the
+# first is what a connection gets when it names none. `devops` reads only.
+WIZ_MCP_URL = "https://mcp.app.wiz.io/"
+WIZ_TOOLSETS = ("devops", "core")
+# The three headers every call to it is signed in with, by the field each one carries.
+# This is the one place they are spelled.
+WIZ_SIGN_IN_HEADERS = {"client_id": "Wiz-Client-Id", "client_secret": "Wiz-Client-Secret",
+                       "data_center": "Wiz-DataCenter"}
+# Where a client id and secret are tried before they are kept: Wiz's own token address.
+WIZ_TOKEN_URL = "https://auth.app.wiz.io/oauth/token"
+WIZ_AUDIENCE = "wiz-api"
+# A tenant's data center, as Wiz shows it under Tenant Info: us17, eu1.
+_WIZ_DATA_CENTER = re.compile(r"[a-z]{2,8}[0-9]{1,3}")
+WIZ_FIELD_MAX = 2048
+WIZ_NOTE = ("the room's one Wiz integration: Wiz sees that integration, not the agent, "
+            "and the carrier is what holds the agent to its grant")
+WIZ_MCP_REFUSED = (
+    "Wiz took the client ID and secret, and its MCP server did not open for them. In Wiz: Settings, Tenant, "
+    "AI Features, turn on Remote MCP Server; check the data center under Tenant Info; and make sure the "
+    "integration is the Wiz MCP type."
+)
+# Never opened to any agent, whatever it was granted and whatever a connection's rules say:
+# secret findings, the people and accounts of the tenant and their roles, the system
+# activity log, contacts, sensitive-data findings, a resource's raw record, and the one
+# tool that writes.
+WIZ_NEVER_OPENED = (
+    "list_secret_findings", "get_secret_finding", "list_secret_findings_grouped", "list_secrets_detection_rules",
+    "list_users", "get_wiz_service_account", "list_wiz_portal_roles", "get_wiz_portal_role",
+    "list_identities", "get_identity", "list_principals", "get_principal",
+    "list_system_activity_logs", "get_tenant_contacts", "get_account_team_contacts",
+    "list_data_findings", "get_data_finding", "get_data_scan_results",
+    "create_penetration_test_finding", "get_graph_entity_raw_data",
+)
+# A tool whose name carries one of these is closed the same way, so one Wiz adds beside
+# those above starts closed.
+WIZ_NEVER_OPENED_WORDS = (
+    "secret", "service_account", "portal_role", "system_activity", "contact", "data_finding", "data_scan",
+    "penetration_test", "raw_data",
+)
 
 
 class KeptCredential:
@@ -2809,6 +2849,151 @@ class AtlassianMinter(KeptCredential):
         return
 
 
+class WizMinter(KeptCredential):
+    """Wiz's hosted MCP server is signed in to with three headers on every call: the client
+    id and secret of a "Wiz MCP" integration an admin makes in Wiz, and the tenant's data
+    center. The room keeps the pair with bab; the data center and the toolset are the
+    connection's settings (`spec.data_center`, `spec.toolset`). The carrier takes a lease on
+    the pair for the agent whose call it carries and sends the three headers
+    (`carried_sign_in`); no other caller is leased it. Nothing is made at Wiz, so there is
+    nothing to end. Wiz attributes every call to the integration, so the agent is told apart
+    by the carrier alone, and the tools in `WIZ_NEVER_OPENED` are open to nobody
+    (`never_open`)."""
+
+    name = "wiz"
+    label = "Wiz"
+    fields = ("client_id", "client_secret")
+    # The credential is the whole integration, so only the carrier takes a lease on it (`lease_for`).
+    carried_only = True
+
+    def __init__(self, connections: Connections | None = None, http=None, now=time.time, opened=None):
+        super().__init__(connections, now)
+        self.http = http or self._http
+        # Whether the MCP server opens for the three headers, asked once at a probe. A minter
+        # handed its own transport (a test, a dry run) asks nothing over the network unless
+        # it is handed this too.
+        self.opened = opened or (self._opened if http is None else (lambda _headers, _toolset: None))
+
+    @staticmethod
+    def _http(method: str, url: str, headers: dict, form: dict | None) -> tuple[int, dict]:
+        try:
+            resp = httpx.request(method, url, headers=headers, data=form, timeout=10.0)
+        except httpx.HTTPError as exc:
+            raise MintError(f"Wiz did not answer: {exc.__class__.__name__}") from exc
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {}
+        return resp.status_code, data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def data_center(spec: dict | None) -> str:
+        """The tenant's data center, or `BadCredential` in a sentence that repeats nothing a
+        person typed: a secret pasted into the wrong field is then in no answer."""
+        said = str((spec or {}).get("data_center") or "").strip().lower()
+        if not _WIZ_DATA_CENTER.fullmatch(said):
+            raise BadCredential("a Wiz data center is the short name under Tenant Info, such as us17 or eu1")
+        return said
+
+    @staticmethod
+    def toolset(spec: dict | None) -> str:
+        said = str((spec or {}).get("toolset") or WIZ_TOOLSETS[0]).strip().lower()
+        if said not in WIZ_TOOLSETS:
+            raise BadCredential(f"a Wiz toolset is {' or '.join(WIZ_TOOLSETS)}, not {said[:16]!r}")
+        return said
+
+    @staticmethod
+    def never_open(tool: str) -> bool:
+        """Is `tool` one no agent may call here? Read as the carrier reads a tool's name:
+        whatever its case and the space around it."""
+        name = tool.strip().casefold()
+        return name in WIZ_NEVER_OPENED or any(word in name for word in WIZ_NEVER_OPENED_WORDS)
+
+    def check_spec(self, spec: dict | None) -> None:
+        self.data_center(spec)
+        self.toolset(spec)
+
+    def remade(self, old: dict | None, new: dict | None) -> bool:
+        """Did a save change the data center? Then what is in hand names the old one."""
+        return str((old or {}).get("data_center") or "") != str((new or {}).get("data_center") or "")
+
+    def settled(self, integration_id: str, spec: dict | None) -> None:
+        """Such a save is on the books. The pair stays kept: it is the tenant's, wherever it lives."""
+        return
+
+    def keep(self, integration_id: str, credential: dict) -> None:
+        given = credential if isinstance(credential, dict) else {}
+        for field_name in self.fields:
+            value = given.get(field_name)
+            # Each is sent in a header, so nothing in it may end one.
+            if isinstance(value, str) and value.strip() and (
+                    len(value.strip()) > WIZ_FIELD_MAX or not _KEPT_TOKEN.fullmatch(value.strip())):
+                raise BadCredential(f"{field_name} must be the Wiz integration's own alone: one run of characters "
+                                    f"with no space in it, at most {WIZ_FIELD_MAX} long")
+        super().keep(integration_id, credential)
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        try:
+            data_center = self.data_center(spec)
+        except BadCredential as exc:
+            raise NotConfigured(f"{integration_id} cannot be used: {exc}; an admin can save the connection again") from None
+        kept = self._credential(integration_id).values
+        return Minted(credential={"client_id": kept["client_id"], "client_secret": kept["client_secret"],
+                                  "data_center": data_center},
+                      expires_at=self.now() + max(1, int(seconds)), handle={}, note=WIZ_NOTE)
+
+    def end(self, handle):
+        return
+
+    @staticmethod
+    def _error(status: int, data: dict, secret: str) -> str:
+        """Wiz's own words (`error`, `error_description`), never the secret."""
+        parts = [str(data.get(k)) for k in ("error", "error_description") if data.get(k)]
+        said = f"HTTP {status}" + (f" {': '.join(parts)}" if parts else "")
+        return said.replace(secret, "[the secret]") if secret else said
+
+    def probe(self, client_id: str, client_secret: str, data_center: str, toolset: str | None = None) -> dict:
+        """Does Wiz take this client id and secret? One client credentials exchange at Wiz's
+        token address with what the room was handed, before anything is kept; the token it
+        answers with is read for being there and dropped. Then the MCP server is asked to
+        open for the three headers: a refusal there is a setting an admin can turn on in
+        Wiz without connecting again, so the connect goes on and the room is told in a
+        sentence."""
+        client_id, client_secret = client_id.strip(), client_secret.strip()
+        if not client_id or not client_secret:
+            raise BadCredential("Wiz is connected with client_id and client_secret")
+        where, tools = self.data_center({"data_center": data_center}), self.toolset({"toolset": toolset})
+        status, data = self.http("POST", WIZ_TOKEN_URL,
+                                 {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                                 {"grant_type": "client_credentials", "audience": WIZ_AUDIENCE,
+                                  "client_id": client_id, "client_secret": client_secret})
+        if status != 200 or not data.get("access_token"):
+            raise MintError(f"Wiz refused the client ID and secret: {self._error(status, data, client_secret)}")
+        out: dict = {"ok": True, "subject": client_id, "data_center": where, "toolset": tools}
+        sign_in = dict(zip(WIZ_SIGN_IN_HEADERS.values(), (client_id, client_secret, where), strict=True))
+        answered = self.opened(sign_in, tools)
+        if answered is not None:
+            out["mcp"] = answered == 200
+            if answered != 200:
+                out["warnings"] = [WIZ_MCP_REFUSED]
+        return out
+
+    @staticmethod
+    def _opened(sign_in: dict, toolset: str) -> int | None:
+        """The status Wiz's MCP server answers an `initialize` with when it is signed in to
+        with these headers. None when it did not answer at all: not being able to ask is
+        not a fact about the tenant."""
+        try:
+            opened = httpx.post(f"{WIZ_MCP_URL}?toolset={toolset}", timeout=10.0,
+                                headers={**sign_in, "Accept": "application/json, text/event-stream"},
+                                json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                      "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                 "clientInfo": {"name": "bab", "version": "0"}}})
+        except httpx.HTTPError:
+            return None
+        return opened.status_code
+
+
 KEPT_TOKEN_MAX = 4096
 # A token is one run of visible characters: it is sent in a header, so nothing in it may end one.
 _KEPT_TOKEN = re.compile(r"[\x21-\x7e]+")
@@ -2924,7 +3109,7 @@ def default_minters(cat: Catalogue | None = None) -> dict[str, Minter]:
     lease is a token for that account. Datadog keeps one key
     per agent when the secret store is named (`BAB_SERO_*`, see bab/service/keys.py), read
     back from `BAB_DATADOG_KEYS_DIR` /etc/bab/datadog-keys after a restart. An MCP server,
-    Amplitude and Atlassian are connected with a credential the room hands over: kept in the
+    Amplitude, Atlassian and Wiz are connected with a credential the room hands over: kept in the
     same store at a path of its own, read back from `BAB_CONNECTIONS_DIR` /etc/bab/connections; without a
     store such a connection is refused. An MCP server whose app issues its own tokens is
     signed in to with bab's own identity: the metadata server's, or the token mounted at
@@ -2943,5 +3128,6 @@ def default_minters(cat: Catalogue | None = None) -> dict[str, Minter]:
              "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
              "mcp": McpMinter(connections),
              "amplitude": AmplitudeMinter(connections),
-             "atlassian": AtlassianMinter(connections)}
+             "atlassian": AtlassianMinter(connections),
+             "wiz": WizMinter(connections)}
     return {**kept_token_minters(cat, connections), **coded}

@@ -3,7 +3,7 @@
 # Two kinds of vendor. A CLOUD (aws, gcp, azure) is connected one account, project or
 # subscription at a time; a permission is read access to one service there, and the
 # minter narrows the leased session to it. A SERVICE (datadog, atlassian, github, okta,
-# amplitude, gworkspace, fastly) is one connection; a permission is one read capability the vendor's own API or
+# amplitude, gworkspace, fastly, wiz) is one connection; a permission is one read capability the vendor's own API or
 # MCP server exposes, and the gateway in front of it is what honours the grant. `mcp` is a
 # service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
@@ -108,6 +108,9 @@ vendors:
       error_text: msg
       smaller: "ask for fewer with per_page, a shorter time with from and to, or name the keys you need in keep"
   amplitude: {kind: service, label: Amplitude}
+  # Wiz's own hosted MCP server, which bab carries: a connection is the client id and secret
+  # of a "Wiz MCP" integration, which bab keeps, and the tenant's data center.
+  wiz:       {kind: service, label: Wiz}
   mcp:       {kind: service, label: MCP server}
   # Another agent in the room, one integration per agent (id = the agent's name). Talking
   # is a grant the switchboard reads, never a lease: nothing is minted for this vendor.
@@ -1654,6 +1657,33 @@ actions:
   # its grant. ----
   - {name: amplitude_read, tier: read, vendor: amplitude, group: Analytics, label: "Read and query analytics",
      description: "Query charts, dashboards, events, cohorts and experiments"}
+
+  # ---- wiz: one level over seven reads, each a part of what Wiz's hosted MCP server offers.
+  # The room holds one "Wiz MCP" integration (a client id and secret) and bab signs every
+  # carried call in with it, so Wiz sees the integration, not the agent. Which of the
+  # server's tools each read opens is the connection's `tool_rules`, which the room sends;
+  # the carrier holds a call to them. Whatever is granted, nobody is opened the tools about
+  # secret findings, sensitive-data findings, users, service accounts and portal roles, the
+  # system activity log and tenant contacts, nor the one tool that writes
+  # (bab/service/minters.py `WIZ_NEVER_OPENED`). ----
+  - {name: wiz_all_read, tier: read, vendor: wiz, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to Wiz: issues and threats, vulnerabilities, cloud configuration and compliance, inventory and the security graph, code and pipelines, Kubernetes and runtime events, and cost. Secret findings, sensitive-data findings, users, service accounts and roles, the system activity log and tenant contacts are never read, and nothing is written.",
+     covers: [wiz_issues_read, wiz_vulnerabilities_read, wiz_configuration_read, wiz_inventory_read,
+              wiz_code_read, wiz_runtime_read, wiz_cost_read]}
+  - {name: wiz_issues_read, tier: read, vendor: wiz, group: Issues, label: "Issues and threats",
+     description: "Read issues, threats, detections, threat detection rules and posture issues"}
+  - {name: wiz_vulnerabilities_read, tier: read, vendor: wiz, group: Vulnerabilities, label: "Vulnerabilities",
+     description: "Read vulnerability findings, the vulnerability catalog, end-of-life technologies and software bills of materials"}
+  - {name: wiz_configuration_read, tier: read, vendor: wiz, group: Configuration, label: "Cloud configuration and compliance",
+     description: "Read cloud and host configuration findings and rules, compliance frameworks and controls"}
+  - {name: wiz_inventory_read, tier: read, vendor: wiz, group: Inventory, label: "Inventory and the security graph",
+     description: "Read cloud resources, projects, subscriptions, cloud accounts, technologies and network exposure, and query the security graph"}
+  - {name: wiz_code_read, tier: read, vendor: wiz, group: Code, label: "Code and pipelines",
+     description: "Read code repositories, pipelines and their scans, and infrastructure-as-code, code and library findings"}
+  - {name: wiz_runtime_read, tier: read, vendor: wiz, group: Runtime, label: "Kubernetes and runtime events",
+     description: "Read Kubernetes clusters and deployments, container images and cloud events"}
+  - {name: wiz_cost_read, tier: read, vendor: wiz, group: Cost, label: "Cost",
+     description: "Read cost analysis, cost by resource and by cluster, and cost optimization opportunities"}
 
   # ---- gworkspace: Drive, Docs, Sheets and Slides, two levels. A lease is a token for the
   # agent's own Google address, so what it opens is what people share with that address.
