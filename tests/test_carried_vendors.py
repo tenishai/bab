@@ -126,11 +126,14 @@ def test_a_repository_set_takes_githubs_two_changes_and_lists_its_own_repositori
     found = gh.c.post("/integrations/github-ledger/scope-values", headers=OWNER,
                       json={"agent": "ledger", "shape": REVIEW, "dimension": "repo", "search": "WEB"}).json()
     assert found["values"] == [{"value": WEB, "label": ""}] and gh.tokens() == [] and gh.seen == []
-    # The connection itself keeps no set: there is nothing to pick from, and the sentence says so.
+    # The connection itself keeps no set: there is nothing to pick from, and no change is asked for on it.
     bare = gh.c.post("/integrations/github/scope-values", json={"agent": "ledger", "shape": REVIEW, "dimension": "repo"}, headers=OWNER)
     assert (bare.status_code, bare.json()["detail"]) == (409, (
         "the repos could not be read: github keeps no list of them (repositories): an admin or the agent's owner sets it on "
         "the connection first"))
+    unset = "github keeps no set of repositories for a change to be within: it is asked for on an agent's own set"
+    assert [s["why_not"] for s in gh.c.get("/integrations/github/shapes", headers=OWNER).json()["shapes"]] == [unset, unset]
+    assert gh.check("github", REVIEW, {})["problems"] == [{"dimension": None, "sentence": unset}]
     # What a narrow request opens is each tool with its owner and repo held, said in one line each.
     out = gh.check("github-ledger", REVIEW, {"repo": [INFRA]})
     assert (out["ok"], out["flags"], out["said"]) == (True, [], f"Comment on and review pull requests in {INFRA}")

@@ -1377,12 +1377,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         checked = shapes.check(cat, names, scope, reason=reason, days=days, widened_because=widened_because,
                                vendor=integ.vendor, ceiling=list(integ.ceiling or []), connection=integ.id,
                                lister=lister, offers=offers if offer else None, now=now)
-        if shape is not None and every_repository(integ.spec):
-            # A lease there is for Read alone, so a change approved there would open nothing.
+        why = no_set(shape, integ.id, integ.spec, mint_spec_of(s, integ)) if shape is not None else None
+        if why:
+            # A credential for the change would be made for nothing, so one approved here would open nothing.
             checked.ok = False
-            checked.problems.append({"dimension": None, "sentence": (
-                f"{integ.id} is {EVERY}, which is for Read alone: a change is asked for on a picked set of repositories")})
+            checked.problems.append({"dimension": None, "sentence": why})
         return checked
+
+    def no_set(shape, integration: str, spec: dict | None, mint_spec: dict) -> str | None:
+        """Why a change whose credential is made for its scope cannot be asked for on a
+        connection that keeps no list for the scope to be within, or None: every
+        repository is for Read alone, and so is a row that names no repositories."""
+        if every_repository(spec):
+            return f"{integration} is {EVERY}, which is for Read alone: a change is asked for on a picked set of repositories"
+        key = getattr(shapes.family_of(shape), "unset", lambda *_: None)(shape, mint_spec)
+        return f"{integration} keeps no set of {key} for a change to be within: it is asked for on an agent's own set" if key else None
 
     def settle_shape(s, agent: str, shape: str, integration: str, now: datetime, have=None) -> Tuple | None:
         """The one tuple `agent`'s scoped grants of `shape` on `integration` share, made to
@@ -2285,15 +2294,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         cannot). A vendor with no shape answers an empty list and says so in `why_not`."""
         with ledger.session() as s:
             integ = integration_or_404(s, integration)
-            vendor, kind, held, every = integ.vendor, integ.kind, list(integ.ceiling or []), every_repository(integ.spec)
+            vendor, kind, held = integ.vendor, integ.kind, list(integ.ceiling or [])
+            spec, mint_spec = dict(integ.spec or {}), mint_spec_of(s, integ)
         label = cat.vendor(vendor).label or vendor
         found = cat.shapes_for(vendor)
 
         def why_not(action) -> str | None:
             if kind == "org":
                 return f"{integration} is an organization: a change is asked for on one of the accounts under it"
-            if every:
-                return f"{integration} is {EVERY}, which is for Read alone: a change is asked for on a picked set of repositories"
+            unset = no_set(action.shape, integration, spec, mint_spec)
+            if unset:
+                return unset
             if action.name not in held:
                 return (f"{integration} grants nothing to agents as it is saved: an admin saves the connection with "
                         "what agents may hold there")

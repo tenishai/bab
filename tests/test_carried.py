@@ -317,8 +317,12 @@ def test_a_credential_made_for_scopes_is_for_what_they_name_and_never_for_nothin
     # Every scope in force, each value once, and only what the connection itself still has.
     out, made = narrowed({"board": ["ops/roadmap"]}, {"board": ["ops/plans", "ops/roadmap", "ops/archive", "ops/gone"]})
     assert out["boards"] == ["ops/archive", "ops/plans", "ops/roadmap"] and made == ("boards=ops/archive,ops/plans,ops/roadmap",)
-    # A scope that leaves the dimension out leaves the connection's own setting: it was approved as the whole of it.
+    # A scope that leaves the dimension out leaves the connection's own list: it was approved as the whole of it.
     assert narrowed({"board": ["ops/roadmap"]}, {}) == (spec, ())
+    # With no list of the connection's, a scope left open would be everything: no credential is made for it.
+    with pytest.raises(carried.NothingLeft):
+        narrowed({}, own={"name": "acme"})
+    assert FAMILY.unset(shape, spec) is None and FAMILY.unset(shape, {"name": "acme"}) == FAMILY.unset(shape, {"boards": []}) == "boards"
     # Nothing left is no credential: an empty list would be read as everything.
     with pytest.raises(carried.NothingLeft):
         narrowed({"board": ["ops/gone"]})

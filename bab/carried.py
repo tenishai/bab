@@ -302,14 +302,21 @@ class CarriedFamily:
         """What a reviewer is told of every request of the shape, whatever its scope."""
         return [UNHELD] if shape.bind["named_by"] else []
 
+    def unset(self, shape: Shape, spec: dict) -> str | None:
+        """The setting a credential for the shape is made from that the connection keeps
+        no list under, or None: a change is asked for where there is a list to hold it to."""
+        return next((key for key in shape.bind.get("credential", {})
+                     if not (isinstance(spec.get(key), list) and spec.get(key))), None)
+
     def narrowed(self, spec: dict, pairs: list[tuple[Shape, list[dict]]]) -> tuple[dict, tuple[str, ...]]:
         """The settings a credential is made from, with each one a shape's `credential`
         names taken from the scopes in force: `pairs` is each shape leased with its
         scopes. The values are the ones every scope names, and only those the connection
         itself has when it keeps a list; a scope that leaves the dimension out leaves the
-        connection's own setting. Also what was put in, as text, for telling one such
-        credential from another. `NothingLeft` when a setting would be left with nothing:
-        a vendor reads an empty list as everything."""
+        connection's own list. Also what was put in, as text, for telling one such
+        credential from another. `NothingLeft` when a setting would be left with nothing,
+        or a scope left open has no list of the connection's to be: a vendor reads an
+        empty list as everything, and no credential made for a scope is for everything."""
         out, made = dict(spec), []
         for key in sorted({k for shape, _ in pairs for k in shape.bind.get("credential", {})}):
             values: dict[str, str] = {}
@@ -324,9 +331,11 @@ class CarriedFamily:
                         whole = True
                     for value in named or []:
                         values.setdefault(str(value).casefold(), str(value))
-            if whole:
-                continue
             own = spec.get(key)
+            if whole:
+                if not (isinstance(own, list) and own):
+                    raise NothingLeft(key)
+                continue
             if isinstance(own, list) and own:
                 kept = {str(v).strip().casefold() for v in own}
                 values = {k: v for k, v in values.items() if k in kept}
