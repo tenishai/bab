@@ -6,6 +6,23 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.55] - 2026-12-22
+
+Changes are asked for by their scope on every vendor that takes them. No setting has to
+change to upgrade. What to know before it:
+
+- Six whole write permissions are no longer offered (`okta_access_write`,
+  `fastly_purge_write`, `github_pulls_review`, `github_pulls_write`,
+  `atlassian_jira_issues_write`, `mcp_tools_write`). A grant that names one works as
+  before and runs to its own end; a new one is asked for as a change.
+- A room in front of this release should be one that gives an approved change the reach
+  to its tools. An older room keeps working, and a change approved there on GitHub, Jira
+  or a connected MCP server opens nothing until the room is upgraded.
+- A change on AWS needs the connected role to carry one managed policy for changes
+  (`BAB_AWS_CHANGE_POLICY`, default `bab-changes`), and a change on Google Cloud needs
+  the connection to name a service account for changes. Without them a request is still
+  filed, with a flag for its reviewer.
+
 ### Added
 
 - **A waiting request can be taken back.** `POST /requests/{id}/withdraw`, with an
