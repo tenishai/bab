@@ -313,7 +313,9 @@ def policy_arns(permissions: list[Action], partition: str = "aws") -> list[dict]
 def session_policy(permissions: list[Action]) -> dict | None:
     """The inline IAM session policy that narrows the role to the granted permissions.
     Each permission's `extra.iam` lists its IAM actions; a permission without one
-    adds nothing, and if none has one the role's own policy is the only wall. Every
+    adds nothing, and if none has one there is no policy (None): `AwsMinter.mint` then
+    makes no session. A write shape AWS enforces lists its actions in its bind and not
+    under `extra.iam`, so it adds nothing here either: it is a session of its own. Every
     policy carries the data-plane Deny (`data_deny`): a lease is for configuration and listings.
 
     With a level held (`permissions` is then the lease's expanded list) the Allow is AWS's

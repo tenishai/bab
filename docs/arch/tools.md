@@ -2,7 +2,7 @@
 card: arch-card:bab-tools
 updated: 2026-12-22
 anchor: bab/service/tools.py sha=d5bb316a11ae197b830651da4472de98a77a8320
-anchor: bab/service/tools_aws.py sha=b624cf0452e9fa4c4b0d4e4d277b54ea30f347ad
+anchor: bab/service/tools_aws.py sha=cf6946e76a41b1bdbf707ee9047c5f6c3d401a1b
 anchor: bab/service/rest.py sha=4739139d8faf318988ce6867215596447ef94db9
 anchor: bab/service/tools_gcp.py sha=206e4240afd9e5d6051a3fb05e45cd8c974a9e65
 anchor: bab/service/tools_azure.py sha=5ffea799996488eb7a9a284bb2a282a49bd0df15

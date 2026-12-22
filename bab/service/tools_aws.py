@@ -822,14 +822,16 @@ TOOLSET = Toolset(
     tools=(
         Tool(name="whoami",
              description="What you hold on AWS. With an account: its id, the role and session your calls show up as, "
-                         "and the permissions the room has granted you there. With none: every account you hold, "
-                         "with its id, name and permissions. No AWS call is made.",
+                         "the permissions the room has granted you there and the changes approved for you. With "
+                         "none: every account you hold, with its id, name, permissions and approved changes. No AWS "
+                         "call is made.",
              input_schema={"type": "object", "properties": {"account": _ACCOUNT}},
              run=_named("whoami", whoami)),
         Tool(name="call",
              description="Run one AWS API action on an account and return its answer as JSON. Any service, any action "
                          "your permissions on that account cover: Describe*, List*, Get* and the like for a read "
-                         "permission, and a change only when you hold a permission for it. Data is never read "
+                         "permission, and a change only when one was approved for you there (aws.whoami lists "
+                         "them): it runs on a short session of its own, held to what was approved. Data is never read "
                          "(object contents, secret values, table rows). Page with the token the action returns "
                          "(NextToken, Marker).",
              input_schema={"type": "object", "properties": {
