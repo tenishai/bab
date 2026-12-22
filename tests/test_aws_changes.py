@@ -185,8 +185,7 @@ def test_an_aws_shape_is_read_with_what_binds_it_and_no_read_session_carries_its
                         "normalize": "", "absent": []}]}
     assert change.shape.dimension("zone").listing == {
         "service": "route53", "action": "ListHostedZones", "iam": "route53:ListHostedZones", "params": {},
-        "items": "HostedZones", "value": "Id", "label": "Name", "strip": "/hostedzone/", "label_strip": ".", "marks": {},
-        "page": {}}
+        "items": "HostedZones", "value": "Id", "label": "Name", "strip": "/hostedzone/", "label_strip": ".", "page": {}}
     # Held beside a read, the change adds nothing to the read session's policy: it has a session of its own.
     read = cat.action("aws_dns_read")
     assert policy_text(session_policy([read, change])) == policy_text(session_policy([read]))

@@ -25,10 +25,9 @@ Two kinds of shape are read here, both under `bind.aws`:
 A `listed` dimension's `list` is one read of the account: `service` and `action` as the
 SDK spells them, `iam` (the IAM action that read is, `service:action` when left out),
 `items`, `value` and `label` (dotted keys of the answer), `strip` and `label_strip`
-(what a value starts with, and what a label ends with, that is not part of it),
-`marks` (a word put beside a label when a key of the item is true) and `page`
-(`{more, from, to}`: the answer's key that says there is more, the key of its token,
-and the parameter the token goes back in).
+(what a value starts with, and what a label ends with, that is not part of it) and
+`page` (`{more, from, to}`: the answer's key that says there is more, the key of its
+token, and the parameter the token goes back in).
 
 What no shape and no custom change may name is `refused`: the minter's lists of data
 reads and of actions that hand back a credential, and every action of the services in
@@ -73,7 +72,7 @@ NORMALIZE = ("", "dns", "lower")
 BIND_KEYS = ("actions", "resource", "conditions", "custom")
 RESOURCE_KEYS = ("dimension", "arn", "param", "strip")
 CONDITION_KEYS = ("dimension", "key", "set", "normalize", "absent")
-LIST_KEYS = ("service", "action", "iam", "params", "items", "value", "label", "strip", "label_strip", "marks", "page")
+LIST_KEYS = ("service", "action", "iam", "params", "items", "value", "label", "strip", "label_strip", "page")
 PAGE_KEYS = ("more", "from", "to")
 # What a custom change's scope is made of, and the plural each may be sent as.
 CUSTOM = ("action", "resource", "condition")
@@ -186,6 +185,13 @@ def dns(name: str) -> str:
 
 def _normal(value: str, how: str) -> str:
     return dns(value) if how == "dns" else value.lower() if how == "lower" else value
+
+
+def _tidy(value: str, how: str) -> str:
+    """A value as a scope keeps it: in lower case, and for a DNS name with no dot at the
+    end. What a pattern would refuse is left for it to refuse as it was written."""
+    value = value.lower() if how in ("dns", "lower") else value
+    return value[:-1] if how == "dns" and value.endswith(".") and len(value) > 1 else value
 
 
 def condition_text(operator: Any, key: Any, values: Any) -> str:
@@ -342,12 +348,9 @@ class AwsFamily:
         if not isinstance(items, str) or (items and not shapes._KEY.match(items)) or not isinstance(value, str) \
                 or not shapes._KEY.match(value) or not isinstance(label, str) or (label and not shapes._KEY.match(label)):
             raise shapes.ShapeError(f"{at} must say value, and may say items and label: dotted keys of AWS's answer")
-        params, marks, page = raw.get("params") or {}, raw.get("marks") or {}, raw.get("page") or {}
+        params, page = raw.get("params") or {}, raw.get("page") or {}
         if not isinstance(params, dict) or not all(isinstance(k, str) and shapes._scalar(v) is not None for k, v in params.items()):
             raise shapes.ShapeError(f"{at} params must be a mapping of the read's parameters, each one value")
-        if not isinstance(marks, dict) or not all(isinstance(k, str) and shapes._one_line(k, 24) and isinstance(v, str)
-                                                  and shapes._KEY.match(v) for k, v in marks.items()):
-            raise shapes.ShapeError(f"{at} marks must be a mapping of a word to the dotted key that says it is so")
         if not isinstance(page, dict) or set(map(str, page)) - set(PAGE_KEYS) or (page and not all(
                 isinstance(page.get(k), str) and shapes._KEY.match(page[k]) for k in ("from", "to"))) \
                 or not isinstance(page.get("more") or "", str):
@@ -357,7 +360,7 @@ class AwsFamily:
         if not isinstance(strip, str) or not isinstance(label_strip, str):
             raise shapes.ShapeError(f"{at} strip and label_strip are text")
         return {"service": service, "action": action, "iam": iam, "params": dict(params), "items": items, "value": value,
-                "label": label, "strip": strip, "label_strip": label_strip, "marks": dict(marks),
+                "label": label, "strip": strip, "label_strip": label_strip,
                 "page": {k: str(page.get(k) or "") for k in PAGE_KEYS} if page else {}}
 
     def reaches(self, extra: dict, shape: Any) -> list[str]:
@@ -396,7 +399,7 @@ class AwsFamily:
             if resource and name == resource["dimension"] and resource["strip"]:
                 values = [v.strip().removeprefix(resource["strip"]) for v in values]
             if name in how:
-                values = [_normal(v.strip(), how[name]) for v in values]
+                values = [_tidy(v.strip(), how[name]) for v in values]
             out[name] = values
         return out
 
@@ -532,14 +535,15 @@ class AwsFamily:
         mine = self.statement(shape, doc, account, partition)
         others = [s for s in (self.statement(shape, d, account, partition) for d in held or []) if s is not None]
         if mine is not None:
+            alone = len(text({"Version": "2012-10-17", "Statement": [mine]}))
             size = len(text({"Version": "2012-10-17", "Statement": [*others, mine]}))
-            if size > POLICY_MAX:
-                label = action.label or action.name
-                problem(None, (f"this agent already holds {len(others)} of {label} on {connection}, and with this one "
-                               f"the session for them would need a policy of {size:,} characters where AWS takes "
-                               f"{POLICY_MAX:,}: ask for fewer values, or revoke one first") if others else (
-                    f"this request alone would need a session policy of {size:,} characters where AWS takes "
-                    f"{POLICY_MAX:,}: name fewer values"))
+            if alone > POLICY_MAX:
+                problem(None, f"this request alone would need a session policy of {alone:,} characters where AWS takes "
+                              f"{POLICY_MAX:,}: name fewer values")
+            elif size > POLICY_MAX:
+                problem(None, f"this agent already holds {len(others)} of {action.label or action.name} on {connection}, "
+                              f"and with this one the session for them would need a policy of {size:,} characters "
+                              f"where AWS takes {POLICY_MAX:,}: ask for fewer values, or revoke one first")
         self.settle(checked, action)
 
     def settle(self, checked: Any, action: Any) -> None:

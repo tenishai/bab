@@ -91,6 +91,9 @@ SCOPE_OFFER_MAX = 10
 # What reads the real values of a write shape's dimension, by the shape's family: the
 # module, imported when one is first read, whose `scope_values` does it.
 SCOPE_READERS = {"rest": "bab.service.rest"}
+# AWS: a session held to the list's one action reads the values, and a check is told what
+# only the service knows about the account (bab/service/aws_changes.py).
+SCOPE_READERS["aws"] = "bab.service.aws_changes"
 NOT_GRANTED = "not granted"
 
 
@@ -146,6 +149,11 @@ class Settings:
     # How many days a `tool.called` row is kept (`BAB_TOOL_CALL_DAYS`). Older ones are deleted
     # as new ones are written; no other kind of event is ever deleted.
     tool_call_days: int = 30
+    # The name of the managed policy an AWS account's role carries when it can make changes
+    # (`BAB_AWS_CHANGE_POLICY`): attached once by whoever manages the account, and narrowed by
+    # every session to an approved scope. A request on an account whose role is known not to
+    # carry it is flagged for its reviewer. "" asks no account.
+    aws_change_policy: str = "bab-changes"
 
     def team(self, name: str) -> str:
         return name if ":" in name else f"team:{name}"
@@ -714,7 +722,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     # instead of minted again, so a runtime may ask on every call (and a revoke bites on
     # the next one, since the grant is checked before this cache is consulted) without a
     # new vendor session each time. Memory only; a restart simply mints afresh.
-    live: dict[tuple[str, str, tuple[str, ...]], tuple[int, dict, float, str]] = {}
+    live: dict[tuple, tuple[int, dict, float, str]] = {}
     LIVE_MARGIN_S = 120
     checking: set[int] = set()  # leases cached but not yet past their second check: never a cache hit
     # How often a lease also checks every kept key against the ledger (`settle_kept`).
@@ -975,7 +983,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         accounts, a connection for models alone) stays empty. Returns what each row gained."""
         gained: dict[str, list[str]] = {}
         for row in s.scalars(select(Integration)):
-            carried = {cat.action(n).tier for n in row.ceiling if cat.action(n) is not None}
+            # A shape says nothing of the tiers a connection was saved with: it rides with any
+            # ceiling, so it is not what brings the rest of its tier in.
+            carried = {cat.action(n).tier for n in row.ceiling
+                       if cat.action(n) is not None and cat.action(n).shape is None}
             # A write shape is an extra layer on whatever is held, and its reviewer is the
             # control: every connection that grants anything takes its vendor's shapes.
             new = [a.name for a in cat.for_vendor(row.vendor)
@@ -1256,6 +1267,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     "read what a change would be for nor carry one out; an admin finishes the connection")
         return None
 
+    def list_credential(vendor: str, family: str, agent: str, integration: str, mint_spec: dict, listing: dict) -> dict:
+        """The credential a `listed` dimension's real values are read with. A family whose
+        reader makes its own (`scope_credential`: AWS, a session held to the list's one
+        action with no agent behind it) is asked for it; any other is given what the
+        connection's minter makes for the agent with the permission the list is read
+        through. What cannot be made is a `shapes.ListError` with the sentence."""
+        own = getattr(importlib.import_module(SCOPE_READERS[family]), "scope_credential", None)
+        if own is not None:
+            return own(minters[vendor], integration, mint_spec, listing)
+        try:
+            return minters[vendor].mint(agent, integration, mint_spec, minted_from([listing["through"]]),
+                                        SCOPE_LIST_SECONDS).credential
+        except MintError as exc:
+            raise shapes.ListError(str(exc)) from None
+
     def scope_readers(agent: str, integration: str, vendor: str, mint_spec: dict, family: str,
                       known: dict | None = None):
         """`(lister, offers)` for `shapes.check`: how the real values of a `listed`
@@ -1269,18 +1295,15 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         had = {(d, v): str(label) for d, labels in ((known or {}).get("labels") or {}).items() for v, label in labels.items()}
         was = {(d, v) for d, values in ((known or {}).get("where") or {}).items() for v in values}
 
-        def credential(through: str) -> dict:
-            if through not in made:
-                try:
-                    made[through] = minters[vendor].mint(agent, integration, mint_spec, minted_from([through]),
-                                                         SCOPE_LIST_SECONDS).credential
-                except MintError as exc:
-                    raise shapes.ListError(str(exc)) from None
-            return made[through]
+        def credential(d) -> dict:
+            key = str(d.listing.get("through") or d.name)
+            if key not in made:
+                made[key] = list_credential(vendor, family, agent, integration, mint_spec, d.listing)
+            return made[key]
 
         def read(d, **asked):
             module = importlib.import_module(SCOPE_READERS[family])
-            return module.scope_values(cat, vendor, integration, agent, credential(d.listing["through"]), d.listing, **asked)
+            return module.scope_values(cat, vendor, integration, agent, credential(d), d.listing, **asked)
 
         def within(d, where: dict) -> str:
             return str((where.get(d.under) or [""])[0]) if d.under else ""
@@ -1305,9 +1328,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         shape = getattr(cat.action(name), "shape", None)
         if shape is not None and shape.family in SCOPE_READERS and cannot_lease(integ.vendor, integ.id) is None:
             lister, offers = scope_readers(agent, integ.id, integ.vendor, mint_spec_of(s, integ), shape.family, known)
-        return shapes.check(cat, names, scope, reason=reason, days=days, widened_because=widened_because,
-                            vendor=integ.vendor, ceiling=list(integ.ceiling or []), connection=integ.id,
-                            lister=lister, offers=offers if offer else None, now=now)
+        # A family may write a scope the one way it is compared before it is checked
+        # (`written`), and its reader may add what only the service knows once it is (`vet`).
+        written = getattr(shapes.FAMILIES.get(shape.family), "written", None) if shape is not None else None
+        if written is not None:
+            scope = written(shape, scope)
+        checked = shapes.check(cat, names, scope, reason=reason, days=days, widened_because=widened_because,
+                               vendor=integ.vendor, ceiling=list(integ.ceiling or []), connection=integ.id,
+                               lister=lister, offers=offers if offer else None, now=now)
+        vet = getattr(importlib.import_module(SCOPE_READERS[shape.family]), "vet", None) \
+            if shape is not None and shape.family in SCOPE_READERS and integ.vendor == cat.action(name).vendor else None
+        if vet is not None:
+            held = [row["scope"] for row in ledger.live_scopes(s, agent, integ.id, rfc3339(now)).get(name, [])]
+            vet(checked, cat.action(name), cat=cat, connection=integ.id, spec=mint_spec_of(s, integ), held=held,
+                minter=minters.get(integ.vendor), settings=settings)
+        return checked
 
     def settle_shape(s, agent: str, shape: str, integration: str, now: datetime, have=None) -> Tuple | None:
         """The one tuple `agent`'s scoped grants of `shape` on `integration` share, made to
@@ -2184,7 +2219,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         out = []
         for action in found:
             why = why_not(action)
-            out.append({**shapes.described(action), "offered": why is None, "why_not": why})
+            # What a family says of a shape besides: a custom change is marked, and comes last.
+            marks = getattr(shapes.family_of(action.shape), "marks", lambda _action: {})(action)
+            out.append({**shapes.described(action), **marks, "offered": why is None, "why_not": why})
+        out.sort(key=lambda row: bool(row.get("custom")))
         return {"integration": integration, "vendor": vendor, "shapes": out,
                 "why_not": None if found else f"{label} has no change that can be asked for this way yet"}
 
@@ -2219,13 +2257,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             if why:
                 raise HTTPException(409, why)
             vendor, mint_spec = integ.vendor, mint_spec_of(s, integ)
-        made: dict = {}
         try:
-            try:
-                made = minters[vendor].mint(body.agent, integration, mint_spec, minted_from([d.listing["through"]]),
-                                            SCOPE_LIST_SECONDS).credential
-            except MintError as exc:
-                raise shapes.ListError(str(exc)) from None
+            made = list_credential(vendor, action.shape.family, body.agent, integration, mint_spec, d.listing)
             values, truncated = importlib.import_module(SCOPE_READERS[action.shape.family]).scope_values(
                 cat, vendor, integration, body.agent, made, d.listing, search=search, within=(body.within or "").strip())
         except shapes.ListError as exc:
@@ -2542,7 +2575,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         permission, and no more of the level than that.
         A write shape is leased only while a scoped grant of it is in force, and, where
         its scope is held by bab's own tools alone (`shapes.Family.tools_alone`), only to
-        them: any other caller's lease leaves it out and names it under `refused`."""
+        them: any other caller's lease leaves it out and names it under `refused`.
+        A shape whose scope is written into the credential itself (`own_session`: AWS) is
+        leased only by a lease that names it and nothing else. The minter is handed the
+        scoped grants in force (`scopes`), the answer names their ids under `scopes`, and
+        a credential made for one set of grants is never handed out for another."""
         now = settings.now()
         context = {"current_time": rfc3339(now)}
         if after is not None:
@@ -2617,16 +2654,26 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # so the lease's ledger row and answer name only what the credential can do.
                 refused += [a.name for a in granted if a.tier != "read"]
                 granted = [a for a in granted if a.tier == "read"]
+            in_force: dict[str, list[dict]] = {}
             if any(a.shape is not None for a in granted):
                 # A write shape is granted for a scope. The store's tuple says a grant is in
                 # force; the ledger's rows say which, so one with no scope in force is not
                 # leased. And where the scope is held by bab's own tools and by nothing in
                 # the credential, the credential is leased to those tools alone.
                 in_force = ledger.live_scopes(s, agent, iid, context["current_time"])
+                # A shape whose scope is the credential's own policy (AWS) is a session of
+                # its own: it is leased only when the lease names it and nothing else, so
+                # no read rides with a change and no change rides with a read.
+                alone = bool(body.permissions) and len(wanted) == 1
                 held_back = [a for a in granted if a.shape is not None and (
-                    not in_force.get(a.name) or (via != "tools" and shapes.family_of(a.shape).tools_alone))]
+                    not in_force.get(a.name) or (via != "tools" and shapes.family_of(a.shape).tools_alone)
+                    or (getattr(shapes.family_of(a.shape), "own_session", False) and not alone))]
                 refused += [a.name for a in held_back]
                 granted = [a for a in granted if a not in held_back]
+            # The scoped grants a session of its own is made from, as the ledger has them now.
+            scoped = {a.name: in_force[a.name] for a in granted
+                      if a.shape is not None and getattr(shapes.family_of(a.shape), "own_session", False)}
+            scoped_ids = {name: [row["grant"] for row in rows] for name, rows in scoped.items()}
             pending = None
             if gated:
                 pending = Request(agent=agent, integration=iid, permissions=[a.name for a in gated],
@@ -2646,13 +2693,18 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(202 if gated else 403, detail)
             seconds = min(cat.tier(a.tier).lease_seconds for a in granted)
             key = (agent, iid, tuple(sorted(a.name for a in granted)))
+            if scoped:
+                # Such a credential is good for the grants it was made from and no others:
+                # one made before a grant was approved, revoked or ran out is not handed out again.
+                key = (*key, tuple(sorted(grant for ids in scoped_ids.values() for grant in ids)))
             resolved = {"resolved_from": body.integration} if iid != body.integration else {}
+            said_scopes = {"scopes": scoped_ids} if scoped else {}
             held = live.get(key)
             if held and held[0] not in checking and held[2] - now.timestamp() > LIVE_MARGIN_S:
                 lease_id, credential, expires_ts, note = held
                 if pending is not None:
                     s.commit()
-                return {"lease_id": lease_id, "integration": iid, "vendor": integ.vendor, **resolved,
+                return {"lease_id": lease_id, "integration": iid, "vendor": integ.vendor, **resolved, **said_scopes,
                         "granted": list(key[2]), "refused": refused,
                         "waiting_for_approval": [a.name for a in gated], "request_id": pending.id if pending else None,
                         "credential": credential, "expires_at": rfc3339(datetime.fromtimestamp(expires_ts, tz=UTC)),
@@ -2662,7 +2714,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             mint = minter.mint if body.permissions else getattr(minter, "mint_standing", minter.mint)
             try:
                 # The minter is handed each level with what it covers; `granted` keeps the names.
-                minted = mint(agent, iid, mint_spec, minted_from(a.name for a in granted), seconds)
+                minted = mint(agent, iid, mint_spec, minted_from(a.name for a in granted), seconds,
+                              **({"scopes": scoped} if scoped else {}))
             except MintError as exc:
                 ledger.event(s, now, "lease.failed", agent, agent=agent, integration=iid,
                              permissions=[a.name for a in granted], reason=str(exc), error=str(exc), via=via)
@@ -2702,7 +2755,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             log.info("lease %s -> %s on %s (%d permissions, %ds%s%s)", lease.id, agent, iid,
                      len(granted), seconds, f", via {via}" if via else "",
                      f", asked for {body.integration}" if resolved else "")
-            return {"lease_id": lease.id, "integration": iid, "vendor": integ.vendor, **resolved,
+            return {"lease_id": lease.id, "integration": iid, "vendor": integ.vendor, **resolved, **said_scopes,
                     "granted": [a.name for a in granted], "refused": refused,
                     "waiting_for_approval": [a.name for a in gated], "request_id": pending.id if pending else None,
                     "credential": minted.credential, "expires_at": rfc3339(expires), "note": minted.note, "reused": False}
