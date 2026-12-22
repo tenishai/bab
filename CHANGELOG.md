@@ -6,6 +6,44 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Google Workspace is a toolset made from the catalogue, with no code of its own.** Name
+  `gworkspace` in `BAB_TOOLS` and bab serves Drive, Docs and Sheets at `/tools/gworkspace`
+  with the three tools every such toolset has: `api`, `read` and `write`. A lease is what
+  it was, a token for the agent's own Google address with the scopes of the permissions
+  it holds, and it is still given to any caller that asks for the agent. The two
+  permissions keep their names and tiers.
+  - `gworkspace_files_read` finds files with Drive's own query, reads a file's name, kind
+    and link, and reads a file as text: a Doc as Markdown, the first sheet of a Sheet as
+    CSV, a Slides file or a plain file as text. It reads a spreadsheet's sheet names and
+    the cells of a range.
+  - `gworkspace_files_write` reads the same and makes four changes: write cells, add
+    rows, add text at the end of a Doc or replace text in it, and make a new Doc, Sheet
+    or Slides file in a shared drive folder. Each change is a `tool.wrote` event with its
+    method, the rule's path and Google's status, never its body.
+  - Only `www.googleapis.com`, `docs.googleapis.com`, `sheets.googleapis.com` and
+    `slides.googleapis.com` can be called. Nothing deletes a file, shares one, copies one
+    or changes who can open it, and who a file is shared with is left out of every answer.
+  - The card is listed once there is a Google Workspace connection and
+    `BAB_GCP_AGENT_ACCOUNT` is set.
+- **A vendor that is data can be one whose token is made for each lease.**
+  `vendors.<name>.rest` takes `lease: {who: <field>}` in place of `connect`: the vendor's
+  own minter makes the token, nothing is kept, and `hosts` are then whole host names.
+  `who` is the field of a lease that names who the vendor sees a call as, which a refusal
+  from the vendor now says. `smaller` says how an answer that is too long is made smaller.
+- **Free text in a path, answers that are text, and more for a change**, for any vendor
+  that is data:
+  - A path may hold `{text}`: one segment the agent fills with free text, passed as
+    `text` beside the path and sent encoded, so it is one segment whatever it says. It is
+    never in a log line or an event.
+  - An entry's `text` names a path whose answer is text and the query that asks for it.
+    The answer is `{text, format, characters}`; a text too long for one answer is cut and
+    `start` reads on from where it was cut.
+  - A write rule may say the `query` its change is sent with and an `example`, which
+    `api` shows. A body value may be one of several plain kinds, such as
+    `type: [string, number, boolean, "null"]`.
+
 ### Changed
 
 - **An AWS session's Deny on data is read from AWS's own ReadOnlyAccess policy.** The
@@ -24,6 +62,8 @@ All notable changes to bab are documented here. The format follows
   before AWS, with the sentences it already uses. Inline lengths as sent: Full read
   access 1,768 characters, one area 967 to 1,177, all seven areas 1,804, all seven and
   both writes 1,915; STS takes 2,048.
+- A read of a service that only a permission's changes name is answered as a service no
+  permission opens, where it named the permission that holds the changes.
 
 ## [0.4.46] - 2026-12-22
 

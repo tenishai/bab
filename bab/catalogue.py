@@ -64,7 +64,8 @@ VENDOR_KINDS = ("cloud", "service")
 # ---- a vendor's API, said as data (`vendors.<name>.rest`) --------------------------
 # How a token is sent: `Authorization: <scheme> <token>`. A closed set.
 AUTH_SCHEMES = ("Bearer", "SSWS")
-API_KEYS = ("scope", "write_scope", "about", "hosts", "connect", "auth", "agent_in_user_agent", "page", "error_text")
+API_KEYS = ("scope", "write_scope", "about", "hosts", "connect", "lease", "auth", "agent_in_user_agent", "page",
+            "error_text", "smaller")
 # A host that is never a vendor's, whatever a catalogue or a connection says: this machine,
 # a name inside a cluster or a private network. A suffix may not end with one of these, and
 # neither may a host.
@@ -75,9 +76,13 @@ _SCOPE = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,31}$")
 # written in numbers.
 _HOST_SUFFIX = re.compile(r"^(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\.[a-z]{2,24}$")
 _HOST_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+# A host named whole, for a vendor whose API is at the same addresses for every room: two
+# names or more, the last of them letters.
+_HOST_NAME = re.compile(r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 _FIELD = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _CURSOR_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 ABOUT_MAX = 600
+SMALLER_MAX = 200
 
 
 @dataclass(frozen=True)
@@ -89,13 +94,22 @@ class Api:
 
     `scope` is what a gateway asks of an agent for the toolset and `write_scope` for its one
     tool that changes things ("" when none is said); `about` is the toolset in a sentence.
-    `hosts` are the suffixes a connection's host must end with, each with its leading dot.
-    `keep` names the fields of the credential a room hands over, and `host` the key of the
-    connection's settings that holds its host. `auth` is how the token is sent.
+    `auth` is how the token is sent.
     `agent_in_user_agent` puts the calling agent's name in each call's User-Agent.
     A next page is named by the `Link` header's `rel="next"`, from which only the query
     parameters in `page_link` are lifted, or by the body key `page_token`. `error_text` is
-    where the vendor's own sentence is in the body of an error, as a path of keys."""
+    where the vendor's own sentence is in the body of an error, as a path of keys, and
+    `smaller` how an answer that is too long is made smaller, in the vendor's own words
+    ("": the words every such toolset has).
+
+    Where the token comes from is one of two things. `connect`: a room hands one token over
+    and bab keeps it. `keep` names the fields of that credential, `host` the key of the
+    connection's settings that holds its host, and `hosts` are the suffixes that host must
+    end with, each with its leading dot. `lease`: a minter of the vendor's own makes a
+    token for each lease and nothing is kept (`keep` is empty, `host` is ""). `who` is the
+    field of such a lease's credential that names who the vendor sees a call as, and
+    `hosts` are the vendor's hosts named whole: every base is on one of them, and nothing
+    of an address comes from a connection."""
 
     scope: str
     write_scope: str
@@ -108,13 +122,23 @@ class Api:
     page_link: tuple[str, ...] = ()
     page_token: str = ""
     error_text: tuple[str, ...] = ()
+    who: str = ""
+    smaller: str = ""
+
+    @property
+    def leased(self) -> bool:
+        """The vendor's own minter makes a token for each lease, and bab keeps none."""
+        return not self.keep
 
     def host_of(self, value) -> str | None:
         """`value` when it is a host of this vendor's and nothing more: exactly one name
         before one of the suffixes, in lower case. Anything else is None: a scheme, a port,
-        a user, a path, an address written in numbers, a name with a dot in it."""
+        a user, a path, an address written in numbers, a name with a dot in it. For a
+        vendor whose hosts are named whole, it is one of them as it is written."""
         if not isinstance(value, str) or value.endswith(CLOSED_HOSTS) or value.rsplit(".", 1)[-1].isdigit():
             return None
+        if self.leased:
+            return value if value in self.hosts else None
         for suffix in self.hosts:
             if value.endswith(suffix) and _HOST_LABEL.fullmatch(value[:-len(suffix)]):
                 return value
@@ -137,19 +161,34 @@ def _api(vname: str, raw: dict) -> Api:
     about = raw.get("about")
     if not isinstance(about, str) or not about.strip() or len(about) > ABOUT_MAX:
         raise bad(f"about must say what the toolset is, in at most {ABOUT_MAX} characters")
-    hosts = raw.get("hosts")
-    if not isinstance(hosts, list) or not hosts or not all(
-            isinstance(h, str) and _HOST_SUFFIX.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
-        raise bad("hosts must each be a suffix with its leading dot and at least two names, e.g. .example.com, "
-                  "and none inside a cluster or a private network")
-    connect = raw.get("connect")
-    if not isinstance(connect, dict) or set(map(str, connect)) != {"keep", "host"}:
-        raise bad("connect must be {keep, host}: the credential fields a room hands over, and the key of a "
-                  "connection's settings that holds its host")
-    if connect["keep"] != ["token"]:
-        raise bad("connect.keep must be [token]: one token is what is kept for such a vendor")
-    if not isinstance(connect["host"], str) or not _FIELD.match(connect["host"]):
-        raise bad("connect.host must name a key of a connection's settings, e.g. domain")
+    hosts, connect, lease = raw.get("hosts"), raw.get("connect"), raw.get("lease")
+    if connect is not None and lease is not None:
+        raise bad("says both connect and lease: a token is kept for a connection, or made for each lease, not both")
+    if lease is not None:
+        # The vendor's own minter makes the token. Its hosts are the same for every room,
+        # so they are named whole and nothing of an address is a connection's to say.
+        if not isinstance(lease, dict) or set(map(str, lease)) != {"who"} or not isinstance(lease["who"], str) \
+                or not _FIELD.match(lease["who"]):
+            raise bad("lease must be {who}: the field of a lease's credential that names who the vendor sees a "
+                      "call as, e.g. account")
+        if not isinstance(hosts, list) or not hosts or not all(
+                isinstance(h, str) and _HOST_NAME.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
+            raise bad("hosts must each be a whole host name in lower case, e.g. api.example.com, and none inside a "
+                      "cluster or a private network")
+        keep, host, who = (), "", lease["who"]
+    else:
+        if not isinstance(hosts, list) or not hosts or not all(
+                isinstance(h, str) and _HOST_SUFFIX.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
+            raise bad("hosts must each be a suffix with its leading dot and at least two names, e.g. .example.com, "
+                      "and none inside a cluster or a private network")
+        if not isinstance(connect, dict) or set(map(str, connect)) != {"keep", "host"}:
+            raise bad("connect must be {keep, host}: the credential fields a room hands over, and the key of a "
+                      "connection's settings that holds its host")
+        if connect["keep"] != ["token"]:
+            raise bad("connect.keep must be [token]: one token is what is kept for such a vendor")
+        if not isinstance(connect["host"], str) or not _FIELD.match(connect["host"]):
+            raise bad("connect.host must name a key of a connection's settings, e.g. domain")
+        keep, host, who = ("token",), connect["host"], ""
     auth = raw.get("auth")
     if auth not in AUTH_SCHEMES:
         raise bad(f"auth must be one of {', '.join(AUTH_SCHEMES)}")
@@ -167,9 +206,14 @@ def _api(vname: str, raw: dict) -> Api:
     error_text = raw.get("error_text") or ""
     if not isinstance(error_text, str) or (error_text and not all(_CURSOR_NAME.match(k) for k in error_text.split("."))):
         raise bad("error_text must be the key of the vendor's own sentence in an error, e.g. error.message")
-    return Api(scope=scope, write_scope=write_scope, about=about.strip(), hosts=tuple(hosts), keep=("token",),
-               host=connect["host"], auth=auth, agent_in_user_agent=named, page_link=tuple(link or ()),
-               page_token=token or "", error_text=tuple(error_text.split(".")) if error_text else ())
+    smaller = raw.get("smaller") or ""
+    if not isinstance(smaller, str) or len(smaller) > SMALLER_MAX or "\n" in smaller:
+        raise bad(f"smaller must say how an answer that is too long is made smaller, in at most {SMALLER_MAX} "
+                  "characters on one line")
+    return Api(scope=scope, write_scope=write_scope, about=about.strip(), hosts=tuple(hosts), keep=keep,
+               host=host, auth=auth, agent_in_user_agent=named, page_link=tuple(link or ()),
+               page_token=token or "", error_text=tuple(error_text.split(".")) if error_text else (),
+               who=who, smaller=smaller.strip())
 
 
 @dataclass(frozen=True)

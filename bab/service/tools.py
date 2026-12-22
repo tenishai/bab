@@ -143,9 +143,10 @@ class Toolset:
     scope: str
     description: str
     tools: tuple[Tool, ...]
-    # The toolset calls its vendor with a credential a room hands over, so it can work only
-    # once bab keeps one for a connection of the vendor: until then its card is not listed
-    # and a call to it is refused in a sentence (`mount`).
+    # The toolset can work only once bab can lease for a connection of the vendor: one
+    # whose credential a room hands over and bab keeps, or one whose minter makes a token
+    # for each lease. Until then its card is not listed and a call to it is refused in a
+    # sentence (`mount`).
     needs_connection: bool = False
 
     def tool(self, name: str) -> Tool | None:
@@ -269,9 +270,10 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     `forget_live` are the service's own, so a tool's lease is the lease any other caller
     gets, with its ledger row marked `via: tools`. `called` is the service's too
     (`record_calls`): it puts a call on record as one `tool.called` event and never raises;
-    None records nothing. `connected(vendor)` says whether bab keeps a credential for a
-    connection of that vendor, which a toolset that `needs_connection` is held to (None:
-    no such toolset can work). Returns what drops the leases held here for the
+    None records nothing. `connected(vendor)` says whether bab can lease for a connection
+    of that vendor (a credential is kept for one, or its minter can make a token for one),
+    which a toolset that `needs_connection` is held to (None: no such toolset can work).
+    Returns what drops the leases held here for the
     (agent, integration) pairs it is given, for a save that changes what a lease is made from."""
     on = {t.name: t for t in toolsets}
     if on and proxied_agent is None:
@@ -380,7 +382,12 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                     held=lambda vendor: held(agent, vendor))
         try:
             if not can_work(toolset):
-                label = cat.vendor(toolset.vendor).label or toolset.vendor
+                vendor = cat.vendor(toolset.vendor)
+                label = vendor.label or toolset.vendor
+                if vendor.api is not None and vendor.api.leased:
+                    raise Refused(f"{label} cannot be leased here yet: it needs a {label} connection and what its "
+                                  f"leases are made with, so {toolset.name}.{tool.name} cannot run; an admin connects "
+                                  "it under Admin > Integrations")
                 raise Refused(f"{label} is not connected here with a token the permission service keeps, so "
                               f"{toolset.name}.{tool.name} cannot run; an admin connects it under Admin > Integrations")
             value = tool.run(call)
@@ -444,9 +451,10 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     @app.get("/tools/cards")
     def tool_cards(_: Annotated[Caller, Depends(console)]):
         """The toolsets that are on, as the room reads them: where each is served and its card.
-        A toolset that needs a connection is listed only once bab keeps a credential for one:
-        a room sends a vendor's calls here as soon as it reads a card of the vendor's name,
-        so a card is a promise that the tools can work."""
+        A toolset that needs a connection is listed only once bab can lease for one (a
+        credential is kept for it, or its minter can make a token for it): a room sends a
+        vendor's calls here as soon as it reads a card of the vendor's name, so a card is
+        a promise that the tools can work."""
         served = on if proxied_agent is not None else {}
         cards = []
         for t in served.values():

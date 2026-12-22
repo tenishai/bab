@@ -1858,6 +1858,12 @@ class WorkspaceMinter:
             raise NotConfigured(GWORKSPACE_NO_ADDRESS)
         return {"subject": self.gcp.agent_account, "kind": "google_account_per_agent"}
 
+    def can_lease(self) -> bool:
+        """Is there an address to make a lease for? The pattern is set. Google is not
+        asked: this is read each time bab's own tools are listed, and a lease that Google
+        then refuses says so in its own sentence."""
+        return bool(self.gcp.agent_account)
+
     def probe(self) -> dict:
         """Is there anything to mint with? The pattern is set and the metadata server hands
         bab a token. No agent is behind a probe, so no agent's token is asked for."""
@@ -2468,6 +2474,9 @@ class KeptTokenMinter(KeptCredential):
     def __init__(self, vendor: Vendor, connections: Connections | None = None, now=time.time):
         if vendor.api is None:
             raise ValueError(f"{vendor.name} says nothing of its API in the catalogue (vendors.{vendor.name}.rest)")
+        if vendor.api.leased:
+            raise ValueError(f"{vendor.name} is leased by a minter of its own (vendors.{vendor.name}.rest.lease): "
+                             "no token is kept for it")
         super().__init__(connections, now)
         self.name, self.label, self.api = vendor.name, vendor.label or vendor.name, vendor.api
 
@@ -2525,9 +2534,11 @@ class KeptTokenMinter(KeptCredential):
 
 
 def kept_token_minters(cat: Catalogue | None, connections: Connections | None = None, now=time.time) -> dict[str, Minter]:
-    """A minter for each vendor whose API the catalogue describes, by the vendor's name."""
+    """A minter for each vendor whose API the catalogue describes and whose connection is
+    one token a room hands over (`connect`), by the vendor's name. A vendor the catalogue
+    says is leased by its own minter (`lease`) gets none here."""
     return {v.name: KeptTokenMinter(v, connections, now) for v in (cat.vendors if cat is not None else ())
-            if v.api is not None}
+            if v.api is not None and not v.api.leased}
 
 
 def default_minters(cat: Catalogue | None = None) -> dict[str, Minter]:

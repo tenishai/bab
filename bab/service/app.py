@@ -1202,14 +1202,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     tools_forget: list[Callable[[set], None]] = []
 
     def connected(vendor: str) -> bool:
-        """Does bab hold a connection of `vendor` with a credential kept for it? What a
-        toolset built from the catalogue needs before its card is shown or a tool of it runs."""
-        has = getattr(minters.get(vendor), "has_credential", None)
-        if has is None:
+        """Can bab lease for a connection of `vendor`? What a toolset built from the
+        catalogue needs before its card is shown or a tool of it runs. For a vendor
+        connected with a credential a room hands over: one is kept for a connection of it.
+        For a vendor whose minter makes a token for each lease and keeps nothing: there is
+        a connection of it, and the minter says it has what a lease is made with
+        (`can_lease`)."""
+        minter = minters.get(vendor)
+        has, can = getattr(minter, "has_credential", None), getattr(minter, "can_lease", None)
+        if has is None and can is None:
             return False
         with ledger.session() as s:
             ids = list(s.scalars(select(Integration.id).where(Integration.vendor == vendor)))
-        return any(has(iid) for iid in ids)
+        if has is not None:
+            return any(has(iid) for iid in ids)
+        return bool(ids) and bool(can())
 
     def prune_calls(now: datetime) -> None:
         """Delete the `tool.called` rows older than `Settings.tool_call_days`, at most every

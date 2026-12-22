@@ -23,8 +23,11 @@ A vendor can also be data alone. When the catalogue describes the vendor's API
 the toolset is three tools written here once: `api` (what may I call), `read` and `write`.
 Such a vendor's entries say more: the query parameters an agent may send (`params`, with
 `defaults` and `max`), keys dropped from an answer (`omit`), a path read only inside a
-window of time (`window`), and the changes a permission above the read tier may make
-(`write`: a method, a path and the one shape its body may have).
+window of time (`window`), a path whose answer is text and not JSON (`text`), and the
+changes a permission above the read tier may make (`write`: a method, a path and the one
+shape its body may have). A path of such a vendor may hold `{text}`: one segment an agent
+fills with free text, which it passes beside the path and which is sent encoded, so it is
+one segment whatever it says.
 
 Settled here, each as a sentence:
 
@@ -34,7 +37,8 @@ Settled here, each as a sentence:
   back a credential, an answer in any form but JSON, a query key the profile names;
 - for a vendor that is data: a query parameter its entry does not list, a window wider
   than its entry allows, a change no rule of a held permission allows, a body that is not
-  the shape the rule says;
+  the shape the rule says, an answer as text where its entry does not say the path
+  answers as text;
 - the same question again on the lease, since the lease is what the token is for.
 """
 
@@ -87,6 +91,14 @@ BODY_MAX = 256 * 1024
 CURSOR_MAX = 512
 KEEP_MAX = 40
 SCHEMA_DEPTH = 6
+# A segment of a path that an agent fills with free text, as a catalogue and a call both
+# write it. What it stands for is the call's `text`, at most this many characters.
+TEXT = "{text}"
+TEXT_MAX = 300
+# An answer that is text is read up to this many bytes; what is past them is not read, and
+# the answer says so. These content types are text beside every `text/...`.
+TEXT_BYTES = MAX_BYTES
+TEXT_TYPES = ("application/json", "application/xml", "application/yaml", "application/x-yaml")
 
 # ---- what a toolset that is data alone is held to, whatever its catalogue says -----
 # A catalogue is data, and these are not its to change. Path segments that are never
@@ -130,16 +142,27 @@ _QUERY_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _REDACT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$")
 _ENTRY_KEYS = {"service", "base", "allow", "deny", "redact", "query", "post", "tools", "examples"}
 # What an entry of a vendor that is data may say besides.
-_DATA_KEYS = {"params", "defaults", "max", "omit", "window", "write"}
+_DATA_KEYS = {"params", "defaults", "max", "omit", "window", "text", "write"}
 _EXAMPLE_KEYS = {"path", "about", "fields", "query"}
-_DATA_EXAMPLE_KEYS = {"path", "about", "query", "keep"}
+_DATA_EXAMPLE_KEYS = {"path", "about", "query", "keep", "text"}
 _WINDOW_KEYS = {"path", "from", "to", "default_minutes", "max_minutes", "back_days"}
-_WRITE_KEYS = {"method", "path", "about", "body", "segment"}
+_WRITE_KEYS = {"method", "path", "about", "body", "segment", "query", "example"}
+_WRITE_EXAMPLE_KEYS = {"path", "text", "body"}
 _SCHEMA_KEYS = ("type", "properties", "required", "enum", "const", "pattern", "maxLength", "maxItems", "items")
 _SCHEMA_TYPES = {"object": {"type", "properties", "required"}, "array": {"type", "items", "maxItems"},
                  "string": {"type", "pattern", "maxLength"}, "integer": {"type"}, "number": {"type"},
                  "boolean": {"type"}}
+# The plain kinds a schema may name several of at once, for a value that is one of them:
+# a cell of a table is text, a number, true or false, or nothing.
+_SCALARS = ("string", "integer", "number", "boolean", "null")
+_SCALAR_WORDS = {"string": "text", "integer": "a whole number", "number": "a number", "boolean": "true or false",
+                 "null": "null"}
 _PROPERTY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+# Where `{text}` may stand in a path: once, as a whole segment or the start of one that
+# ends with a `:verb`.
+_TEXT_PLACE_RE = re.compile(r"(?:^|/)\{text\}(?:$|/|:)")
+_TEXT_BAD_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WHO_RE = re.compile(r"^[A-Za-z0-9._%+@-]{3,254}$")
 _CURSOR_RE = re.compile(r"^[A-Za-z0-9._~:+=/-]+$")
 _LINK_RE = re.compile(r"<([^<>]*)>([^,<]*)")
 _REL_NEXT_RE = re.compile(r""";\s*rel\s*=\s*(?:"next"|next)\s*(?:;|$)""", re.IGNORECASE)
@@ -202,6 +225,14 @@ class Profile:
     # of a connection is its host, read from the lease: there is no `tie_field` to compare.
     host_field: str = ""
     host_of: Callable[[Any], str | None] | None = None
+    # A vendor whose API is at the same addresses for every room. `fixed_hosts` are its
+    # hosts named whole: a base is on one of them exactly, the placeholder is written
+    # nowhere, nothing of an address comes from a connection, and a lease is not tied to
+    # one (`hosts`, `tie_field` and `host_field` are empty). What such a lease reaches is
+    # the vendor's to decide, by who the lease is for: `who_field` is the field of its
+    # credential that names that ("": a sentence does not say who).
+    fixed_hosts: tuple[str, ...] = ()
+    who_field: str = ""
     # The token is one a room handed over and bab keeps, not one made for the lease: a
     # vendor that does not take it is not asked again with a new lease.
     kept_token: bool = False
@@ -261,11 +292,16 @@ class Profile:
         # A suffix with no leading dot would let a base sit on any host that ends with its
         # letters; a placeholder that is not `{name}` could not be told from a path; a
         # query key written in upper case would never match the one a call is held to.
-        if not self.hosts or not all(_SUFFIX_RE.match(host) for host in self.hosts):
+        if self.fixed_hosts:
+            if self.hosts or self.tie_field or self.host_field or not all(
+                    _HOST_RE.match(host) and "." in host for host in self.fixed_hosts):
+                raise ValueError(f"profile {self.vendor}: fixed_hosts are whole host names, e.g. api.example.com, and "
+                                 "such a profile has no hosts, tie_field or host_field")
+        elif not self.hosts or not all(_SUFFIX_RE.match(host) for host in self.hosts):
             raise ValueError(f"profile {self.vendor}: hosts must each be a suffix with its leading dot, e.g. .example.com")
         if not _PLACEHOLDER_RE.match(self.placeholder):
             raise ValueError(f"profile {self.vendor}: placeholder must be a name in braces, e.g. {{account}}")
-        if not self.auth or not self.token_field or not (self.tie_field or self.host_field):
+        if not self.auth or not self.token_field or not (self.tie_field or self.host_field or self.fixed_hosts):
             raise ValueError(f"profile {self.vendor}: auth, token_field and tie_field must each be set")
         if bool(self.host_field) != (self.host_of is not None):
             raise ValueError(f"profile {self.vendor}: host_field and host_of are set together")
@@ -295,7 +331,9 @@ class Write:
     """One change a permission allows: a method, a path, what it does in a sentence and the
     one shape its body may have. `kind` is `none` (no body is sent), `fixed` (`body` is sent
     as it is written) or `schema` (`body` is the shape an agent's body must have). `segment`
-    is the pattern every `*` of the path must match ("": the path has none)."""
+    is the pattern every `*` of the path must match ("": the path has none). `query` is
+    what the change is sent with besides, set by the room: a call carries none of its own.
+    `example` is one call the rule allows, as `api` shows it (None: it shows none)."""
 
     method: str
     glob: str
@@ -303,6 +341,19 @@ class Write:
     kind: str
     body: dict | None = None
     segment: str = ""
+    query: tuple[tuple[str, str], ...] = ()
+    example: dict | None = None
+
+
+@dataclass(frozen=True)
+class Text:
+    """A path whose answer is text and not JSON when a call's query asks for that: the
+    query parameters that ask, each with the values it may have on the path. A call that
+    carries every one of them is read as text; one that gives any of them another value
+    is not sent."""
+
+    glob: str
+    query: tuple[tuple[str, tuple[str, ...]], ...]
 
 
 @dataclass(frozen=True)
@@ -330,6 +381,7 @@ class Described(Rest):
     maxima: tuple[tuple[str, int], ...] = ()
     omit: tuple[str, ...] = ()  # lower case
     windows: tuple[Window, ...] = ()
+    texts: tuple[Text, ...] = ()
     writes: tuple[Write, ...] = ()
 
 
@@ -349,16 +401,18 @@ class _Bad(ValueError):
 
 
 @functools.lru_cache(maxsize=4096)
-def _compiled(glob: str, placeholder: str, key: str, loose: bool) -> re.Pattern:
+def _compiled(glob: str, placeholder: str, key: str, loose: bool, text: bool = False) -> re.Pattern:
     """A path glob as a pattern. `*` is one path segment with no colon in it, so a call
     a vendor spells `name:verb` is opened only where the glob writes the verb out; `**` is
-    anything; the placeholder is the key of the connection the call is for."""
+    anything; the placeholder is the key of the connection the call is for. With `text`
+    (a vendor that is data) neither `*` nor `**` takes a brace, so a `{text}` in a call's
+    path is opened only by a glob that writes `{text}` in the same place."""
     parts = []
     for part in re.split(rf"(\*\*|\*|{re.escape(placeholder)})", glob):
         if part == "**":
-            parts.append(".+")
+            parts.append("[^{}]+" if text else ".+")
         elif part == "*":
-            parts.append("[^/:]+")
+            parts.append("[^/:{}]+" if text else "[^/:]+")
         elif part == placeholder:
             parts.append(re.escape(key))
         else:
@@ -367,7 +421,7 @@ def _compiled(glob: str, placeholder: str, key: str, loose: bool) -> re.Pattern:
 
 
 def _matches(profile: Profile, glob: str, key: str, path: str, loose: bool = False) -> bool:
-    return _compiled(glob, profile.placeholder, key, loose).fullmatch(path) is not None
+    return _compiled(glob, profile.placeholder, key, loose, profile.data).fullmatch(path) is not None
 
 
 def _never_kind(profile: Profile, path: str) -> str | None:
@@ -404,11 +458,18 @@ def _texts(raw: Any, what: str) -> tuple[str, ...]:
 
 
 def _glob(profile: Profile, glob: str, what: str, sent: bool) -> str:
-    bare = glob.replace(profile.placeholder, "")
+    # A vendor with fixed hosts has no key to stand in a path, so its globs hold no placeholder.
+    bare = glob if profile.fixed_hosts else glob.replace(profile.placeholder, "")
+    if profile.data and TEXT in bare:
+        if not _text_placed(bare):
+            raise _Bad(f"{what} {glob!r} may hold {TEXT} once, as a whole segment or before a :verb")
+        bare = bare.replace(TEXT, "")
     if (not _GLOB_RE.match(glob) or "//" in glob or glob.endswith("/") or "***" in glob or "{" in bare or "}" in bare
             or ".." in glob):
         raise _Bad(f"{what} {glob!r} is not a path glob: letters, digits and . _ - : @ /, * for one segment, "
-                   f"** for anything, {profile.placeholder} for the {profile.noun}")
+                   + ("** for anything" if profile.fixed_hosts else
+                      f"** for anything, {profile.placeholder} for the {profile.noun}")
+                   + (f", {TEXT} for a segment of free text" if profile.data else ""))
     if sent and _never_kind(profile, glob):
         raise _Bad(f"{what} {glob!r} names a call that is never sent")
     return glob
@@ -424,7 +485,10 @@ def _scalar(value: Any) -> str | None:
 
 def _hosted(profile: Profile, netloc: str) -> bool:
     """Whether a base's host is a plain name under one of the profile's suffixes: no
-    user, no port, and at least one name before the suffix."""
+    user, no port, and at least one name before the suffix. For a profile with fixed
+    hosts, whether it is one of them."""
+    if profile.fixed_hosts:
+        return netloc in profile.fixed_hosts
     return bool(_HOST_RE.match(netloc)) and netloc.endswith(profile.hosts)
 
 
@@ -450,6 +514,9 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
         if not plain or parts.netloc != here or here in parts.path:
             raise _Bad(f"base must be https://{here} and a plain path with no query: the host is the "
                        f"{profile.noun}'s own, ending {_or(profile.hosts)}")
+    elif profile.fixed_hosts:
+        if not plain or here in base or not _hosted(profile, parts.netloc):
+            raise _Bad(f"base must be https on {_or(profile.fixed_hosts)}, with a plain path and no query")
     elif not plain or not _hosted(profile, parts.netloc):
         raise _Bad(f"base must be https on a host ending {_or(profile.hosts)}, with a plain path and no query")
     allow = tuple(_glob(profile, g, "allow", sent=True) for g in _texts(raw.get("allow"), "allow"))
@@ -466,6 +533,8 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
                                               and k.lower() not in profile.never_query and _scalar(v) is not None
                                               for k, v in query.items()):
         raise _Bad("query must be a mapping of query parameters the tool sets itself, each one value")
+    if profile.fixed_hosts and any(here in str(v) for v in query.values()):
+        raise _Bad(f"query names {here}, and a {profile.noun} of {profile.label} has no key to stand there")
     posts = raw.get("post") or []
     if not isinstance(posts, list) or not all(isinstance(p, dict) and set(p) == {"path", "body"}
                                               and isinstance(p["path"], str) and isinstance(p["body"], dict)
@@ -484,7 +553,7 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
     globs = (*allow, *(glob for glob, _ in post))
     if not globs and not tools and not more.get("writes"):
         raise _Bad("opens nothing: it needs allow, post or tools" + (" or write" if profile.data else ""))
-    if globs and here not in base and not any(here in str(v) for v in query.values()) \
+    if globs and not profile.fixed_hosts and here not in base and not any(here in str(v) for v in query.values()) \
             and not all(here in glob for glob in globs):
         raise _Bad(f"does not hold a call to the {profile.noun} it is for: put {here} in base, in every allow and "
                    "post path, or in a query value")
@@ -532,6 +601,21 @@ def _data(profile: Profile, raw: dict, tier: str) -> dict:
             raise _Bad(f"window {w['path']!r} needs whole numbers for default_minutes, max_minutes and back_days, "
                        "the default no wider than the max")
         read_windows.append(Window(w["path"], w["from"], w["to"], *numbers))
+    texts = raw.get("text") or []
+    if not isinstance(texts, list) or not all(isinstance(t, dict) and set(map(str, t)) == {"path", "query"} for t in texts):
+        raise _Bad("text must be a list of {path, query}: a path whose answer is text, and the query parameters that "
+                   "ask for it, each with the values it may have there")
+    read_texts = []
+    for t in texts:
+        if t["path"] not in _texts(raw.get("allow"), "allow"):
+            raise _Bad(f"text {t['path']!r} must be one of its entry's allow paths, written the same")
+        asks = t["query"]
+        if not isinstance(asks, dict) or not asks or not all(
+                name in params and isinstance(values, list) and values
+                and all(isinstance(v, str) and v and len(v) <= SHOWN_MAX for v in values) for name, values in asks.items()):
+            raise _Bad(f"text {t['path']!r} query must name params of its entry, each with the list of values that "
+                       "ask for text")
+        read_texts.append(Text(t["path"], tuple((name, tuple(values)) for name, values in asks.items())))
     writes = raw.get("write") or []
     if not isinstance(writes, list):
         raise _Bad("write must be a list of {method, path, about, body}")
@@ -539,17 +623,25 @@ def _data(profile: Profile, raw: dict, tier: str) -> dict:
         raise _Bad("write is for a permission above the read tier: a read permission changes nothing")
     return {"params": params, "defaults": tuple((k, _scalar(v)) for k, v in defaults.items()),
             "maxima": tuple(maxima.items()), "omit": tuple(key.lower() for key in omit),
-            "windows": tuple(read_windows),
+            "windows": tuple(read_windows), "texts": tuple(read_texts),
             "writes": tuple(_write(profile, rule, tier, f"write[{i}]") for i, rule in enumerate(writes))}
 
 
 def _write(profile: Profile, raw: Any, tier: str, at: str) -> Write:
     """One write rule. A method is one of a closed set, and DELETE only for the destroy tier;
     the path is a glob with no `**`, and every `*` in it is held to `segment`; the body is
-    `none`, `{fixed: {...}}` or `{schema: {...}}`."""
+    `none`, `{fixed: {...}}` or `{schema: {...}}`. `query` is what the room sends the change
+    with, and `example` one call the rule itself allows."""
     if not isinstance(raw, dict) or set(map(str, raw)) - _WRITE_KEYS or not {"method", "path", "about", "body"} <= set(raw):
-        raise _Bad(f"{at} must be {{method, path, about, body}}, with segment when the path has a *")
+        raise _Bad(f"{at} must be {{method, path, about, body}}, with segment when the path has a *; it may also "
+                   "say query and example")
     method, path, about, body, segment = (raw.get(k) for k in ("method", "path", "about", "body", "segment"))
+    query = raw.get("query") or {}
+    if not isinstance(query, dict) or not all(isinstance(k, str) and _QUERY_KEY_RE.match(k)
+                                              and k.lower() not in profile.never_query and _scalar(v) is not None
+                                              and profile.placeholder not in str(v) for k, v in query.items()):
+        raise _Bad(f"{at} query must be a mapping of query parameters the change is sent with, each one value")
+    sets = tuple((k, _scalar(v)) for k, v in query.items())
     allowed = (*WRITE_METHODS, *(DESTROY_METHODS if tier == "destroy" else ()))
     if method in DESTROY_METHODS and tier != "destroy":
         raise _Bad(f"{at} method {method} is for a permission of the destroy tier, not {tier}")
@@ -570,16 +662,40 @@ def _write(profile: Profile, raw: Any, tier: str, at: str) -> Write:
     if not isinstance(about, str) or not about.strip():
         raise _Bad(f"{at} about must say what the change does, in a sentence")
     if body == "none":
-        return Write(method, path, about.strip(), "none", None, segment or "")
-    if isinstance(body, dict) and len(body) == 1 and isinstance(body.get("fixed"), dict):
+        rule = Write(method, path, about.strip(), "none", None, segment or "", sets)
+    elif isinstance(body, dict) and len(body) == 1 and isinstance(body.get("fixed"), dict):
         _unwritten(body["fixed"], f"{at} body.fixed")
-        return Write(method, path, about.strip(), "fixed", json.loads(json.dumps(body["fixed"])), segment or "")
-    if isinstance(body, dict) and len(body) == 1 and "schema" in body:
+        rule = Write(method, path, about.strip(), "fixed", json.loads(json.dumps(body["fixed"])), segment or "", sets)
+    elif isinstance(body, dict) and len(body) == 1 and "schema" in body:
         _schema(body["schema"], f"{at} body")
         if not isinstance(body["schema"], dict) or body["schema"].get("type") != "object":
             raise _Bad(f"{at} body schema must be an object at the top")
-        return Write(method, path, about.strip(), "schema", json.loads(json.dumps(body["schema"])), segment or "")
-    raise _Bad(f"{at} body must be none, {{fixed: {{...}}}} or {{schema: {{...}}}}")
+        rule = Write(method, path, about.strip(), "schema", json.loads(json.dumps(body["schema"])), segment or "", sets)
+    else:
+        raise _Bad(f"{at} body must be none, {{fixed: {{...}}}} or {{schema: {{...}}}}")
+    if raw.get("example") is None:
+        return rule
+    return dataclasses.replace(rule, example=_write_example(profile, rule, raw["example"], at))
+
+
+def _write_example(profile: Profile, rule: Write, raw: Any, at: str) -> dict:
+    """A write rule's example as `api` shows it: `{path, text, body}`. It is a call its own
+    rule allows, so an example an agent copies is never one it is refused."""
+    if not isinstance(raw, dict) or set(map(str, raw)) - _WRITE_EXAMPLE_KEYS or not isinstance(raw.get("path"), str):
+        raise _Bad(f"{at} example must be {{path, text, body}}, with a path")
+    path, text, body = raw["path"], raw.get("text"), raw.get("body")
+    hit = _captured(rule.glob, profile.placeholder, profile.sample).fullmatch(path) if _plain(profile, path) else None
+    if hit is None or not all(re.fullmatch(rule.segment, part) for part in hit.groups()):
+        raise _Bad(f"{at} example {path!r} is not a path its own rule allows")
+    if (TEXT in path) != (text is not None) or (text is not None and _free(text) is None):
+        raise _Bad(f"{at} example {path!r} must say text when its path holds {TEXT}, and only then")
+    if body is not None and not isinstance(body, dict):
+        raise _Bad(f"{at} example body must be a mapping")
+    why = _body_of(rule, body)[1]
+    if why:
+        raise _Bad(f"{at} example body does not fit its own rule: {why}")
+    return {"path": path, **({"text": text} if text is not None else {}),
+            **({"body": json.loads(json.dumps(body))} if body is not None else {})}
 
 
 def _never_written(path: str) -> bool:
@@ -623,6 +739,18 @@ def _schema(raw: Any, at: str, path: str = "", depth: int = 0) -> None:
                        "with nothing beside but type")
         return
     kind = raw.get("type")
+    if isinstance(kind, list):
+        # One of several plain kinds, for a value such as a cell of a table. Text among
+        # them is bounded as text is anywhere.
+        if len(kind) < 2 or not all(isinstance(k, str) for k in kind) or len(set(kind)) != len(kind) \
+                or not set(kind) <= set(_SCALARS):
+            raise _Bad(f"{at} schema: a list of types is two or more of {', '.join(_SCALARS)}, each once")
+        beside = sorted(set(raw) - ({"type", "pattern", "maxLength"} if "string" in kind else {"type"}))
+        if beside:
+            raise _Bad(f"{at} schema: {beside[0]} is not for {' or '.join(kind)}")
+        if "string" in kind:
+            _schema({**raw, "type": "string"}, at, path, depth)
+        return
     if kind not in _SCHEMA_TYPES:
         raise _Bad(f"{at} schema must say its type: one of {', '.join(_SCHEMA_TYPES)}")
     beside = sorted(set(raw) - _SCHEMA_TYPES[kind])
@@ -681,6 +809,15 @@ def _fits(schema: dict, value: Any, at: str = "body") -> str | None:
             return f"{at} must be {_or(json.dumps(v) for v in values)}"
         return None
     kind = schema["type"]
+    if isinstance(kind, list):
+        one_of = f"{at} must be one of: {', '.join(_SCALAR_WORDS[k] for k in kind)}"
+        if value is None:
+            return None if "null" in kind else one_of
+        whys = {k: _fits({**schema, "type": k}, value, at) for k in kind if k != "null"}
+        if None in whys.values():
+            return None
+        # Text that is the wrong text says why; anything else says what the value may be.
+        return whys["string"] if isinstance(value, str) and "string" in whys else one_of
     if kind == "object":
         if not isinstance(value, dict):
             return f"{at} must be an object"
@@ -738,6 +875,7 @@ def _data_example(profile: Profile, raw: Any, rest: Rest) -> dict:
     if not isinstance(raw, dict) or set(map(str, raw)) - _DATA_EXAMPLE_KEYS or not isinstance(raw.get("path"), str):
         raise _Bad("examples must each be {path, about, query, keep}, with a path")
     path, query, keep, about = raw["path"], raw.get("query") or {}, raw.get("keep") or [], raw.get("about")
+    text = raw.get("text")
     forced = {name.lower() for name, _ in rest.query}
     if (not isinstance(query, dict) or not all(isinstance(k, str) and (k in rest.params or k.lower() in forced)
                                                and _scalar(v) is not None for k, v in query.items())
@@ -745,10 +883,12 @@ def _data_example(profile: Profile, raw: Any, rest: Rest) -> dict:
         raise _Bad(f"example {path!r} must have text for about, and a query of its entry's params")
     if not isinstance(keep, list) or not all(isinstance(k, str) and _REDACT_RE.match(k) for k in keep):
         raise _Bad(f"example {path!r} keep must list dotted keys, e.g. id, profile.name")
-    if not _well_formed(path) or _never_kind(profile, path) or _opened_by(profile, rest, path, profile.sample) is None:
+    if not _plain(profile, path) or _never_kind(profile, path) or _opened_by(profile, rest, path, profile.sample) is None:
         raise _Bad(f"example {path!r} is not a path its own entry opens")
-    return {**({"about": about} if about else {}), "path": path, **({"query": dict(query)} if query else {}),
-            **({"keep": list(keep)} if keep else {})}
+    if (TEXT in path) != (text is not None) or (text is not None and _free(text) is None):
+        raise _Bad(f"example {path!r} must say text when its path holds {TEXT}, and only then")
+    return {**({"about": about} if about else {}), "path": path, **({"text": text} if text is not None else {}),
+            **({"query": dict(query)} if query else {}), **({"keep": list(keep)} if keep else {})}
 
 
 # What each profile last read, and the catalogue it read it from.
@@ -879,7 +1019,9 @@ def not_opened(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str,
     sentence, and so into the ledger, only when it is plain characters: one that is not
     is answered as that."""
     lister = f"{profile.toolset}.{profile.lister}"
-    openers = [name for name, rests in found.items() if any(rest.service == service for rest in rests)]
+    # An entry that holds changes alone opens no read: holding it would not open this path.
+    openers = [name for name, rests in found.items()
+               if any(rest.service == service and (rest.allow or rest.post or rest.tools) for rest in rests)]
     if not openers:
         return Refused(f"no permission in the room opens {_a(profile.label)} service called {service}; "
                        f"{lister} lists the services yours open")
@@ -887,7 +1029,7 @@ def not_opened(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str,
     if not mine:
         return _lacking(cat, service, openers, where)
     try:
-        shaped(path)
+        shaped(path, profile, found)
         never(profile, service, path)
     except ToolError as exc:
         return exc
@@ -932,11 +1074,79 @@ def _well_formed(path: str) -> bool:
         and len(path) <= PATH_MAX
 
 
-def shaped(path: str) -> None:
-    """A path is plain characters, and stays where it is put."""
+def _text_placed(path: str) -> bool:
+    """Whether a path holds `{text}` once, where a segment of free text may stand."""
+    return path.count(TEXT) == 1 and _TEXT_PLACE_RE.search(path) is not None
+
+
+def _plain(profile: Profile, path: str) -> bool:
+    """Whether a path is plain characters, a `{text}` of a vendor that is data aside."""
+    if profile.data and TEXT in path:
+        return _text_placed(path) and _well_formed(path.replace(TEXT, "t"))
+    return _well_formed(path)
+
+
+def shaped(path: str, profile: Profile | None = None, found: dict[str, tuple[Rest, ...]] | None = None) -> None:
+    """A path is plain characters, and stays where it is put. With the profile of a vendor
+    that is data it may hold `{text}` once, written as that: what it stands for is not in
+    the path at all. With what that vendor's permissions open (`found`), a path that is
+    not plain is told where free text goes when a path of the vendor's takes any."""
+    if profile is not None and profile.data and TEXT in path:
+        if not _text_placed(path):
+            raise Invalid(f"{TEXT} is written once in a path, as a whole segment or before a :verb, where "
+                          f"{profile.toolset}.{profile.lister} shows it; what it stands for goes in text")
+        path = path.replace(TEXT, "t")
     if not _well_formed(path):
+        free = profile is not None and profile.data and _takes_text(found or {})
         raise Invalid("path is letters, digits and . _ - : @ / and nothing else: no .., no //, no % and no "
-                      "query (that goes in query)")
+                      "query (that goes in query)"
+                      + (f". Free text goes in text, with {TEXT} in its place in the path, where "
+                         f"{profile.toolset}.{profile.lister} shows it" if free else ""))
+
+
+def _takes_text(found: dict[str, tuple[Rest, ...]]) -> bool:
+    """Whether any path a permission opens or changes holds `{text}`."""
+    return any(TEXT in glob for rests in found.values() for rest in rests
+               for glob in (*rest.allow, *(rule.glob for rule in getattr(rest, "writes", ()))))
+
+
+def _free(text: Any) -> str | None:
+    """Free text as one segment of an address, or None for text that cannot be one. Every
+    character but letters, digits and `-._~` is sent encoded, so nothing in it ends the
+    segment, starts a query or stands for another character. Text that is dots alone is
+    refused: an address reads `.` and `..` as here and up."""
+    if not isinstance(text, str) or not text.strip() or len(text) > TEXT_MAX or _TEXT_BAD_RE.search(text) \
+            or not text.strip("."):
+        return None
+    try:
+        return urllib.parse.quote(text, safe="")
+    except UnicodeEncodeError:
+        return None
+
+
+def _filled(arguments: dict[str, Any], path: str) -> str:
+    """What the `{text}` of a call's path is sent as: the call's `text`, encoded. "" for a
+    path with none. The text is in no sentence, no log line and no event."""
+    text = arguments.get("text")
+    if TEXT not in path:
+        if text not in (None, ""):
+            raise Invalid(f"text is what the {TEXT} of a path stands for, and this path has none")
+        return ""
+    sent = _free(text)
+    if sent is None:
+        raise Invalid(f"text is what the {TEXT} in the path stands for: at most {TEXT_MAX} characters on one line, "
+                      "and not dots alone")
+    return sent
+
+
+def _start(arguments: dict[str, Any]) -> int | None:
+    """Where in a text an answer starts, None when the call does not say."""
+    start = arguments.get("start")
+    if start is None:
+        return None
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise Invalid("start is the character a text answer starts from: a whole number, 0 or more")
+    return start
 
 
 def _asked(profile: Profile, arguments: dict[str, Any]) -> list[tuple[str, str]]:
@@ -1057,6 +1267,7 @@ class Lease:
         self.where = row["id"]
         self.lease: dict = {}
         self.token = ""
+        self.who = ""
         self.take()
 
     def take(self, fresh: bool = False) -> None:
@@ -1074,9 +1285,11 @@ class Lease:
                 raise Failed(f"the lease on {self.where} names a host that is not {_a(profile.label)} host, so "
                              "nothing is sent there; an admin can save the connection again")
             self.key = host
-        elif str(credential.get(profile.tie_field) or "") != self.key:
+        elif not profile.fixed_hosts and str(credential.get(profile.tie_field) or "") != self.key:
             raise Failed(f"the lease on {self.where} is for another {profile.noun} than the room's row names")
-        self.lease, self.token = lease, token
+        # Who the vendor sees a call as, for a sentence: said only when it is a plain name.
+        who = str(credential.get(profile.who_field) or "") if profile.who_field else ""
+        self.lease, self.token, self.who = lease, token, who if _WHO_RE.match(who) else ""
 
     @property
     def granted(self) -> list[str]:
@@ -1099,18 +1312,20 @@ class Lease:
 class At:
     """What a call was, for the sentence that says how the vendor answered it: what was
     asked, on which integration, the key of its connection, the permission that opened
-    it and what the catalogue writes under that permission (`extra`)."""
+    it, what the catalogue writes under that permission (`extra`), and who the vendor
+    saw the call as when the lease says ("": it does not)."""
 
     what: str
     where: str
     key: str
     permission: str
     extra: Mapping[str, Any]
+    who: str = ""
 
 
 def _at(call: Call, what: str, lease: Lease, permission: str) -> At:
     action = call.catalogue.action(permission)
-    return At(_shown(what), lease.where, lease.key, permission, action.extra if action else {})
+    return At(_shown(what), lease.where, lease.key, permission, action.extra if action else {}, lease.who)
 
 
 class _TooLarge(Exception):
@@ -1154,10 +1369,13 @@ def _user_agent(profile: Profile, agent: str) -> str:
 
 def _exchange(profile: Profile, method: str, url: str, pairs: list[tuple[str, str]], token: str, body: dict | None, *,
               accept: str = "application/json", narrow: str | None = None,
-              agent: str = "") -> tuple[int, str, bytes, httpx.Headers]:
+              agent: str = "", cut: int = 0) -> tuple[int, str, bytes, httpx.Headers]:
     """`_send`, with the answer's headers after its body: `(status, content type, body,
     headers)`. A vendor that names the next page in a header is read through this.
-    `agent` is the calling agent, for a profile whose calls name it (`_user_agent`)."""
+    `agent` is the calling agent, for a profile whose calls name it (`_user_agent`).
+    `cut` is for an answer that is text: one longer than `cut` bytes is read that far and
+    no further, and handed back one byte longer so its reader knows, where any other
+    answer past `MAX_BYTES` is not read at all."""
     wanted = urllib.parse.urlsplit(url)
     started = profile.clock()
     _sending.on = True
@@ -1175,17 +1393,21 @@ def _exchange(profile: Profile, method: str, url: str, pairs: list[tuple[str, st
             response = client.send(request, stream=True)
             try:
                 declared = response.headers.get("content-length", "")
-                if declared.isdigit() and int(declared) > MAX_BYTES:
+                if not cut and declared.isdigit() and int(declared) > MAX_BYTES:
                     raise _TooLarge
                 chunks, size = [], 0
                 for chunk in response.iter_bytes():
                     size += len(chunk)
-                    if size > MAX_BYTES:
+                    if not cut and size > MAX_BYTES:
                         raise _TooLarge
                     if profile.clock() - started > TIMEOUT_SEC:
                         raise httpx.ReadTimeout("the answer took too long")
                     chunks.append(chunk)
-                return response.status_code, response.headers.get("content-type", ""), b"".join(chunks), response.headers
+                    if cut and size > cut:
+                        break
+                read = b"".join(chunks)
+                return (response.status_code, response.headers.get("content-type", ""),
+                        read[:cut + 1] if cut else read, response.headers)
             finally:
                 response.close()
     except _TooLarge:
@@ -1233,13 +1455,20 @@ def answered(profile: Profile, status: int, content_type: str, raw: bytes, at: A
                          "An admin can replace it by saving the connection again with a new token", "denied")
         raise Expired(f"the hour's lease on {at.where} ended mid-call; try again")
     if status == 403:
+        if profile.forbidden is None and not profile.kept_token:
+            # The token was made for this lease, so what it may do is the vendor's answer
+            # to who the lease is for.
+            raise Failed(f"{profile.api} refused {at.what} on {at.where}: {message[:SAID_MAX] or 'it did not say why'}. "
+                         f"The room allowed the call, so this is what {at.who or 'the lease'} may do at "
+                         f"{profile.label}", "denied")
         if profile.forbidden is None:
             raise Failed(f"{profile.api} refused {at.what} on {at.where}: {message[:SAID_MAX] or 'it did not say why'}. "
                          f"The room allowed the call, so this is what the token kept for {at.where} may do at "
                          f"{profile.label}; an admin can tell", "denied")
         raise profile.forbidden(data, message, at)
     if status == 404:
-        raise Failed(f"{at.what} was not found on {at.where}: {profile.not_found}")
+        why = profile.not_found.replace("{who}", at.who or "the lease")
+        raise Failed(f"{at.what} was not found on {at.where}: {why}")
     if status == 429:
         raise Failed(f"{profile.api}'s rate limit was reached; wait before asking again")
     if status == 400:
@@ -1422,6 +1651,41 @@ def fitted_list(profile: Profile, answer: dict) -> str:
     return json.dumps(cut)
 
 
+def fitted_text(profile: Profile, kind: str, raw: bytes, at: At, start: int | None) -> str:
+    """An answer that is text as an agent reads it: `{text, format, characters}`. `raw` is
+    what `_exchange` read with `cut=TEXT_BYTES`. A text too long for one turn is cut to
+    what fits, and the answer says where it was cut and how to read on (`start`); a file
+    longer than was read says that too. An answer of a kind that is not text is not read."""
+    form = kind.split(";")[0].strip().lower()
+    if not (form.startswith("text/") or form in TEXT_TYPES):
+        raise Failed(f"{at.what} is {form[:60] or 'of no kind it names'}, which is not read as text")
+    longer = len(raw) > TEXT_BYTES
+    text = raw[:TEXT_BYTES].decode("utf-8", "replace").removeprefix("\ufeff")
+    if longer:
+        text = text.rstrip("\ufffd")  # a character the cut went through
+    total, begin = len(text), start or 0
+    unread = f"the file is longer than {TEXT_BYTES // 1024} KiB and only that much of it was read"
+    size = max(0, min(total - begin, OUTPUT_CAP))
+    while True:
+        piece = text[begin:begin + size]
+        end = begin + len(piece)
+        out: dict[str, Any] = {"text": piece, "format": form, "characters": total, **({"start": begin} if begin else {})}
+        if end < total:
+            out.update(truncated=True, next_start=end,
+                       note=f"the text is cut: this is characters {begin} to {end} of {total}. Call again with start "
+                            f"{end} for what follows" + (f"; {unread}" if longer else ""))
+        elif begin and begin >= total:
+            out["note"] = f"start is at or past the end: the text has {total} characters" + (f"; {unread}" if longer else "")
+        elif longer:
+            out.update(truncated=True, note=unread)
+        said = json.dumps(out, ensure_ascii=False)
+        if len(said) <= OUTPUT_CAP or not size:
+            return said
+        # Quotes and line breaks are longer once written as JSON, so the cut is made in
+        # the proportion the answer was too long by, and a little more.
+        size = max(0, size * OUTPUT_CAP // len(said) - 16)
+
+
 def _one(pairs: list[tuple[str, str]], name: str) -> str | None:
     """The one value a query gives `name`, None when it gives none."""
     values = [value for key, value in pairs if key == name]
@@ -1430,13 +1694,36 @@ def _one(pairs: list[tuple[str, str]], name: str) -> str | None:
     return values[0] if values else None
 
 
+def texted(profile: Profile, rest: Rest, path: str, key: str, pairs: list[tuple[str, str]]) -> Text | None:
+    """The rule a call is read as text under, or None for one that is read as JSON. On a
+    path a rule names, a parameter the rule names has one of the values the rule lists or
+    the call is not sent: asking for any other form of answer is not something a
+    permission opens. The call is text when it carries every parameter of the rule."""
+    for rule in rest.texts:
+        if not _matches(profile, rule.glob, key, path):
+            continue
+        said = 0
+        for name, values in rule.query:
+            value = _one(pairs, name)
+            if value is None:
+                continue
+            if value not in values:
+                raise Refused(f"the query key {name} on this path is {_or(values)}: the answer is read as text, and "
+                              "no permission in the room opens another form of it")
+            said += 1
+        if said == len(rule.query):
+            return rule
+    return None
+
+
 def queried(profile: Profile, pairs: list[tuple[str, str]], rest: Rest, service: str, path: str,
             key: str) -> tuple[list[tuple[str, str]], dict[str, str] | None]:
     """The query of a call to a vendor that is data, as it is sent, and the window it was
     held to (None: the path has none). Only what the entry lists passes (`params`); what the
     entry sets (`query`) a call cannot change; a path with a window gets both its times from
     here, and a wider one is refused; a parameter with a `max` is cut to it, and one with a
-    default has it when the agent sends none."""
+    default has it when the agent sends none. A call that is read as text (`texted`) is
+    sent without the defaults: they pick what a JSON answer holds."""
     forced = {name.lower() for name, _ in rest.query}
     for name, _ in pairs:
         if name not in rest.params and name.lower() not in forced:
@@ -1458,6 +1745,8 @@ def queried(profile: Profile, pairs: list[tuple[str, str]], rest: Rest, service:
         if not value.lstrip("-").isdigit():
             raise Invalid(f"query.{name} must be a whole number, at most {top}")
         sent = [(k, str(max(1, min(int(value), top))) if k == name else v) for k, v in sent]
+    if texted(profile, rest, path, key, sent) is not None:
+        return sent, times
     given = {k for k, _ in sent}
     return [*sent, *[(k, v) for k, v in rest.defaults if k not in given]], times
 
@@ -1513,14 +1802,20 @@ def _path(profile: Profile, arguments: dict[str, Any]) -> str:
     return path.strip()
 
 
-def _address(profile: Profile, rest: Rest, lease: Lease, path: str) -> str:
-    """Where a call goes: the entry's base with the connection's key in it, then the path.
-    A host that comes from the connection is held to the vendor's hosts once more here, at
-    the last moment before a token is sent to it."""
+def _address(profile: Profile, rest: Rest, lease: Lease, path: str, filled: str = "") -> str:
+    """Where a call goes: the entry's base with the connection's key in it, then the path,
+    its `{text}` filled with what the call's text is sent as (`_filled`). A host that comes
+    from the connection is held to the vendor's hosts once more here, at the last moment
+    before a token is sent to it, and so is a base of a vendor whose hosts are fixed."""
     if profile.host_field and profile.host_of(lease.key) is None:
         raise Failed(f"the lease on {lease.where} names a host that is not {_a(profile.label)} host, so nothing is "
                      "sent there; an admin can save the connection again")
-    return f"{rest.base.replace(profile.placeholder, lease.key)}/{path}"
+    if profile.fixed_hosts and urllib.parse.urlsplit(rest.base).netloc not in profile.fixed_hosts:
+        raise Failed(f"the catalogue names a base for {rest.service} that is not on {_a(profile.label)} host, so "
+                     "nothing is sent there")
+    if (TEXT in path) != bool(filled):
+        raise Failed(f"the path's {TEXT} was not filled, so nothing is sent")
+    return f"{rest.base.replace(profile.placeholder, lease.key)}/{path.replace(TEXT, filled) if filled else path}"
 
 
 def _shape(write: Write) -> Any:
@@ -1536,6 +1831,7 @@ def _opens_data(profile: Profile, rests: tuple[Rest, ...]) -> list[dict]:
     for rest in rests:
         writes = [{"method": w.method, "path": w.glob, "about": w.about,
                    **({"segment": w.segment} if w.segment else {}), "body": _shape(w),
+                   **({"example": w.example} if w.example else {}),
                    **({"enabled": False, "note": "nothing is listed for it in this room, so it opens nothing"}
                       if w.kind == "schema" and _takes_nothing(w.body) else {})} for w in rest.writes]
         out.append({"service": rest.service,
@@ -1546,6 +1842,8 @@ def _opens_data(profile: Profile, rests: tuple[Rest, ...]) -> list[dict]:
                     **({"windows": [{"path": w.glob, "from": w.start, "to": w.end, "default_minutes": w.default_minutes,
                                      "max_minutes": w.max_minutes, "back_days": w.back_days} for w in rest.windows]}
                        if rest.windows else {}),
+                    **({"text": [{"path": t.glob, "when": {name: list(values) for name, values in t.query}}
+                                 for t in rest.texts]} if rest.texts else {}),
                     **({"writes": writes} if writes else {}),
                     **({"examples": list(rest.examples)} if rest.examples else {})})
     return out
@@ -1567,7 +1865,10 @@ def api(profile: Profile, call: Call) -> dict[str, Any]:
     row = connection_row(profile, call)
     call.integration = row["id"]
     levels = {name: cat.action(name) for name in row["expanded"] if getattr(cat.action(name), "level", "")}
-    writes = any(rest.writes for name in row["expanded"] for rest in found.get(name, ()))
+    mine = [rest for name in row["expanded"] for rest in found.get(name, ())]
+    writes = any(rest.writes for rest in mine)
+    free = _takes_text({"": tuple(mine)})
+    texts = any(rest.texts for rest in mine)
     return {"connection": row["id"], "name": row["name"],
             "permissions": [{"permission": levels[name].label or name, "covers": list(levels[name].covers)}
                             if name in levels else
@@ -1576,15 +1877,32 @@ def api(profile: Profile, call: Call) -> dict[str, Any]:
             **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
             "note": f"pass a path to {profile.toolset}.read with the query parameters listed for it; * in a path is "
                     "one name. keep names the keys to keep from each item"
+                    + (f". {TEXT} in a path is written as it is, and what it stands for goes in text: it is sent as "
+                       "one segment whatever it says" if free else "")
+                    + (". A path listed under text answers as {text, format, characters} when the call's query is one "
+                       "listed for it; a text too long for one answer is cut, and start reads on from there"
+                       if texts else "")
                     + (f". A change is {profile.toolset}.write with a method, a path and a body one of the writes "
                        "listed allows; each * in its path must match its segment" if writes else "")}
 
 
+@dataclass(frozen=True)
+class _AsText:
+    """An answer that was read as text, already as an agent reads it (`fitted_text`)."""
+
+    said: str
+
+
 def read(profile: Profile, call: Call) -> str:
-    """One GET on a path the agent's permissions on the connection open, one page."""
+    """One GET on a path the agent's permissions on the connection open, one page. A path
+    its entry says answers as text is read as text when the call's query asks for it."""
     arguments = call.arguments
     path, asked, keys = _path(profile, arguments), _asked(profile, arguments), _keep(arguments)
     found = _rules(profile, call)
+    # `text` and `start` are arguments only of a vendor whose rows use them: for any
+    # other they are not read, like any argument a tool does not have.
+    filled = _filled(arguments, path) if _takes_text(found) else ""
+    start = _start(arguments) if any(rest.texts for rests in found.values() for rest in rests) else None
     service = service_of(profile, found, arguments)
     call.operation = service
     row = connection_row(profile, call)
@@ -1592,9 +1910,12 @@ def read(profile: Profile, call: Call) -> str:
     hit = opened(profile, found, row["expanded"], service, path, "")
     if hit is None:
         raise not_opened(profile, found, where, row["expanded"], service, path, "", call.catalogue)
-    shaped(path)
+    shaped(path, profile, found)
     never(profile, service, path)
-    queried(profile, asked, hit.rest, service, path, "")
+    first, _ = queried(profile, asked, hit.rest, service, path, "")
+    if start is not None and texted(profile, hit.rest, path, "", first) is None:
+        raise Invalid(f"start is for a call that is answered as text; {profile.toolset}.{profile.lister} lists the "
+                      "paths that are, and the query that asks for it")
     lease = Lease(profile, call, row)
 
     def once() -> Any:
@@ -1606,12 +1927,23 @@ def read(profile: Profile, call: Call) -> str:
         call.operation = f"{service}:{now.method} {now.glob}"
         pairs, times = queried(profile, asked, now.rest, service, path, lease.key)
         at = _at(call, f"{service} {path}", lease, now.permission)
-        status, kind, raw, headers = _exchange(profile, now.method, _address(profile, now.rest, lease, path), pairs,
-                                               lease.token, now.body, agent=call.agent)
+        address = _address(profile, now.rest, lease, path, filled)
+        if texted(profile, now.rest, path, lease.key, pairs) is not None:
+            # Read as text: whatever its kind says it is, and up to the cap and no further.
+            status, kind, raw, _ = _exchange(profile, now.method, address, pairs, lease.token, now.body,
+                                             accept="*/*", agent=call.agent, cut=TEXT_BYTES)
+            if not 200 <= status < 300:
+                answered(profile, status, kind, raw[:TEXT_BYTES], at, lease.token)
+                raise Failed(f"{profile.api} answered {at.what} with HTTP {status}")
+            return _AsText(fitted_text(profile, kind, raw, at, start)), {}, times
+        status, kind, raw, headers = _exchange(profile, now.method, address, pairs, lease.token, now.body,
+                                               agent=call.agent)
         return cleaned(profile, now.rest, answered(profile, status, kind, raw, at, lease.token)), \
             next_cursor(profile, headers), times
 
     data, more, times = lease.ask(once)
+    if isinstance(data, _AsText):
+        return data.said
     if not isinstance(data, list):
         if isinstance(data, dict) and keys:
             token = data.get(profile.page_token) if profile.page_token else None
@@ -1643,10 +1975,11 @@ def writing(profile: Profile, found: dict[str, tuple[Rest, ...]], permissions, s
 
 @functools.lru_cache(maxsize=1024)
 def _captured(glob: str, placeholder: str, key: str) -> re.Pattern:
-    """A write rule's path glob as a pattern that hands back what each `*` stood for."""
+    """A write rule's path glob as a pattern that hands back what each `*` stood for. A
+    `*` takes no brace, so a `{text}` in a call's path is matched only by the rule's own."""
     parts = []
     for part in re.split(rf"(\*|{re.escape(placeholder)})", glob):
-        parts.append("([^/:]+)" if part == "*" else re.escape(key) if part == placeholder else re.escape(part))
+        parts.append("([^/:{}]+)" if part == "*" else re.escape(key) if part == placeholder else re.escape(part))
     return re.compile("".join(parts))
 
 
@@ -1699,7 +2032,8 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     """One change on a path, with a method and a body one of the agent's write rules on the
     connection allows. It is decided on the row and then on the lease, like a read; what is
     sent is put on record (`call.wrote`) with its method, the rule's own path and the
-    vendor's status, and never its body."""
+    vendor's status, and never its body or the text of a `{text}` segment. The one query
+    it is sent with is the rule's own."""
     arguments = call.arguments
     method = arguments.get("method")
     if not isinstance(method, str) or method.strip().upper() not in (*WRITE_METHODS, *DESTROY_METHODS):
@@ -1713,11 +2047,12 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     if arguments.get("query"):
         raise Invalid("a change takes no query: its method, its path and its body say all of it")
     found = _rules(profile, call)
+    filled = _filled(arguments, path) if _takes_text(found) else ""
     service = service_of(profile, found, arguments)
     call.operation = service
     row = connection_row(profile, call)
     call.integration = where = row["id"]
-    shaped(path)
+    shaped(path, profile, found)
     never(profile, service, path)
     allowed_write(profile, found, where, row["expanded"], service, method, path, body, "", call.catalogue)
     lease = Lease(profile, call, row)
@@ -1728,13 +2063,14 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
         name, rest, rule, sent = allowed_write(profile, found, where, lease.granted, service, method, path, body,
                                                lease.key, call.catalogue)
         call.operation = f"{service}:{method} {rule.glob}"
-        address = _address(profile, rest, lease, path)
+        address = _address(profile, rest, lease, path, filled)
         # On record from the moment it may have been sent: a change the vendor never
         # answered may still have been made, and is there with no status.
         record = {"integration": where, "permission": name, "method": method, "glob": rule.glob, "status": None}
         call.wrote.append(record)
         try:
-            status, kind, raw, _ = _exchange(profile, method, address, [], lease.token, sent, agent=call.agent)
+            status, kind, raw, _ = _exchange(profile, method, address, list(rule.query), lease.token, sent,
+                                             agent=call.agent)
         except Refused:
             call.wrote.remove(record)  # refused before it left: nothing was sent
             raise
@@ -1759,15 +2095,20 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
     if said is None:
         raise ToolsetError(f"BAB_TOOLS names {vendor}, and the catalogue says nothing of its API (vendors.{vendor}.rest)")
     label = entry.label or vendor
-    smaller = "ask for fewer with a smaller limit, or name the keys you need in keep"
+    smaller = said.smaller or "ask for fewer with a smaller limit, or name the keys you need in keep"
+    # Where the token is from. Kept: the connection's own host and the one token a room
+    # handed over. Leased: the vendor's hosts, named whole, and a token its minter makes
+    # for each lease, so one the vendor no longer takes is asked for again.
+    token = ({"sample": "", "hosts": (), "fixed_hosts": said.hosts, "who_field": said.who,
+              "not_found": "it is not there, or {who} may not see it"} if said.leased else
+             {"sample": f"acme{said.hosts[0]}", "hosts": said.hosts, "host_field": "host", "host_of": said.host_of,
+              "kept_token": True, "not_found": "it is not there, or the connection's token cannot see it"})
     profile = Profile(
         vendor=vendor, toolset=vendor, label=label, api=label, noun="connection", lister="api", data=True,
-        placeholder="{host}", sample=f"acme{said.hosts[0]}", hosts=said.hosts,
-        auth=said.auth, token_field="token", tie_field="", host_field="host", host_of=said.host_of, kept_token=True,
+        placeholder="{host}", auth=said.auth, token_field="token", tie_field="",
         agent_in_user_agent=said.agent_in_user_agent, never_open=NEVER_OPENED, always_redact=ALWAYS_REDACTED,
         page_token=said.page_token, page_link=said.page_link, error_text=said.error_text,
-        service_example=vendor, query_examples="limit, after", narrow=smaller, shorten=smaller,
-        not_found="it is not there, or the connection's token cannot see it")
+        service_example=vendor, query_examples="limit, after", narrow=smaller, shorten=smaller, **token)
     try:
         found = rules(profile, cat)
     except ToolsetError as exc:
@@ -1785,8 +2126,20 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
     service = {} if one else {"service": {"type": "string", "description": f"The service's short name, as {vendor}.api "
                                                                            "lists it."}}
     needs = [] if one else ["service"]
+    every = [rest for rests in found.values() for rest in rests]
+    # What only some vendors' entries say is in a tool's description and arguments only
+    # for a vendor that says it.
+    free = _takes_text(found)
+    texts = any(rest.texts for rest in every)
     path = {"type": "string", "description": f"The path under the service's base, as {vendor}.api lists it; a * there "
-                                             "is one name or id."}
+                                             "is one name or id."
+                                             + (f" A {TEXT} there is written as it is." if free else "")}
+    text = {"text": {"type": "string", "description": f"What the {TEXT} in the path stands for, as plain text: it is "
+                                                      "sent as one segment of the address whatever it says. Left out "
+                                                      f"for a path with no {TEXT}."}} if free else {}
+    start = {"start": {"type": "integer", "description": "For an answer that is text: the character to start from, "
+                                                         "when an earlier answer was cut. Its next_start is the "
+                                                         "number."}} if texts else {}
     tools = [
         Tool(name="api",
              description=f"What you may call on {label}. With a connection (or when you hold one): the permissions the "
@@ -1800,14 +2153,20 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
                          f"({vendor}.api lists them, with the query parameters each takes). A list comes back as "
                          "{items, count, next}: pass what next holds in query for the page after. keep names the keys "
                          "to keep from each item, which makes an answer much shorter. Credentials are never in an "
-                         "answer.",
+                         "answer."
+                         + (f" An answer that holds {said.page_token} has a page after it: pass it in query the way "
+                            f"{vendor}.api shows." if said.page_token else "")
+                         + (f" A path {vendor}.api lists under text answers as {{text, format, characters}} when the "
+                            "query is one listed for it: a text too long for one answer is cut, and start reads on "
+                            "from where it was cut." if texts else ""),
              input_schema={"type": "object", "properties": {
-                 "connection": connection, **service, "path": path,
+                 "connection": connection, **service, "path": path, **text,
                  "query": {"type": "object", "description": f"Query parameters as the {label} API names them; only the "
                                                             f"ones {vendor}.api lists for the path are sent."},
                  "keep": {"type": "array", "items": {"type": "string"},
                           "description": "Dotted keys to keep from each item, e.g. [\"id\", \"profile.name\"]. Left "
                                          "out, each item comes whole."},
+                 **start,
              }, "required": [*needs, "path"]},
              run=_named("read", lambda call: read(profile, call), vendor)),
     ]
@@ -1820,7 +2179,7 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
             input_schema={"type": "object", "properties": {
                 "connection": connection, **service,
                 "method": {"type": "string", "enum": [*WRITE_METHODS, *DESTROY_METHODS]},
-                "path": path,
+                "path": path, **text,
                 "body": {"type": "object", "description": f"The body, in the shape {vendor}.api shows for the change. "
                                                           "Left out for a change that takes none."},
             }, "required": [*needs, "method", "path"]},

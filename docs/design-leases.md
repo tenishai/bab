@@ -217,6 +217,7 @@ principal the vendor trusts.
 | Amplitude (built) | client-credentials exchange of the connection's service account at Amplitude's token endpoint for its region (`us`, `eu`), scope read only | the token's scope; the gateway holds the agent to its grant | the token's own life less a minute, an hour at most |
 | Any MCP server (built) | nothing is made: the lease carries the bearer token the room kept for that connection | the gateway only: it offers the agent the read tools or every tool, by the level it holds | the lease is an hour; the token is the connection's until a reviewer replaces it |
 | A vendor the catalogue describes: Okta (built) | nothing is made: bab keeps the connection's one API token, with the host it was handed over for | bab's own tools only: the token is leased to them and to no other caller, and they send a call only when a permission the lease grants opens it | the lease is an hour; the token is the connection's until a reviewer replaces it |
+| Google Workspace (built) | `generateAccessToken` on the agent's own service account (`BAB_GCP_AGENT_ACCOUNT`), asked for with bab's identity and with Workspace scopes alone. Nothing is kept | the scopes of the permissions held; bab's own `gworkspace` tools also send a call only when a permission the lease grants opens it. Google decides which files, by who each is shared with | 1 h at most |
 | Fastly | create a token with `scope` and `expires_at` | the token's scope | expires itself |
 | OAuth vendors (Atlassian, Wiz; Okta later, in place of its static token) | client-credentials access token with scopes | the scopes | vendor default, about 1 h |
 
@@ -420,7 +421,7 @@ agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Three are modules: `aws`, `gcp` and `k8s`. One more is there for each vendor whose API the catalogue describes: `okta` in `catalogues/room.yaml` |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Three are modules: `aws`, `gcp` and `k8s`. One more is there for each vendor whose API the catalogue describes: `okta` and `gworkspace` in `catalogues/room.yaml` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 | `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
@@ -524,6 +525,52 @@ keys, secrets, credentials, sign-in factors, sessions, an account's
 lifecycle, admin roles or grants, and it leaves credentials out of every
 answer. Each call's User-Agent carries the agent's name, so Okta's own log
 says which agent called.
+
+The `gworkspace` toolset has no module either: Google Drive, Docs and Sheets
+from `vendors.gworkspace.rest` and the two Google Workspace permissions, read
+by the same engine, with the same three tools. A lease is what it was: a
+token for the agent's own Google address, with the scopes of the permissions
+the agent holds, made for each lease and never kept. So the block says
+`lease` where Okta's says `connect`, and it names Google's hosts whole
+(`www.googleapis.com`, `docs.googleapis.com`, `sheets.googleapis.com`,
+`slides.googleapis.com`): a permission's address is on one of them, and
+nothing else is called. The lease is still given to any caller that asks for
+the agent, so a gateway that has tools of its own for Workspace keeps
+working beside these.
+
+`gworkspace_files_read` finds files with Drive's own query, reads one file's
+name, kind and link, and reads a file as text: a Doc as Markdown, the first
+sheet of a Sheet as CSV, a Slides file or a plain file as text. A file is
+named by its id. It also reads a spreadsheet's sheet names and the cells of
+a range. `gworkspace_files_write` reads the same and makes four changes:
+write cells, add rows, add text at the end of a Doc or replace text in it,
+and make a new Doc, Sheet or Slides file in a shared drive folder. Nothing
+deletes a file, shares one, copies one or changes who can open it, and who a
+file is shared with is left out of every answer.
+
+Three things in a catalogue serve this, and any vendor that is data may use
+them:
+
+- **Free text in a path.** A path may hold `{text}`: one segment the agent
+  fills with free text, such as a range of cells (`Sheet1!A1:C10`). The
+  agent writes `{text}` in the path as it is and passes the text beside it.
+  It is sent encoded, so it is one segment whatever it says: it cannot add a
+  segment or a query, or step out of its place. It is only taken where a
+  row writes `{text}`, and it is never in a log line or an event.
+- **An answer that is text.** An entry's `text` names a path whose answer is
+  text and the query that asks for it. The answer is `{text, format,
+  characters}`. A text too long for one answer is cut, with the place to
+  read on from (`start`), and a file longer than 1 MiB says that only so
+  much was read. An answer of a kind that is not text is not read.
+- **What a change is sent with.** A write rule may say the `query` the room
+  sends its change with, and an `example` of a call it allows, which `api`
+  shows. A body value may be one of several plain kinds (`type: [string,
+  number, boolean, "null"]`), which a cell of a table is.
+
+Its card is in `GET /tools/cards` once there is a Google Workspace
+connection and agents have a Google address of their own here
+(`BAB_GCP_AGENT_ACCOUNT`). Google is not asked when the cards are read: a
+lease that Google then refuses says so in its own sentence.
 
 The `k8s` toolset reads what runs in a Google Cloud project's GKE clusters,
 through GKE Connect Gateway, with the same lease the `gcp` toolset takes. It

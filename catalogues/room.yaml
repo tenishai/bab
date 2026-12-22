@@ -8,9 +8,10 @@
 # service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
 # `vendor` names the family; `group` is the vendor's own section; `extra` carries what a
-# minter needs (aws: IAM actions; gcp: roles; azure: role definitions), and for gcp and okta
-# what each permission opens to bab's own tools (`rest`, described where the gcp and the
-# okta permissions start). A vendor may also say what its API is like (`vendors.<name>.rest`):
+# minter needs (aws: IAM actions; gcp: roles; azure: role definitions), and for gcp, okta
+# and gworkspace what each permission opens to bab's own tools (`rest`, described where the
+# gcp, the okta and the gworkspace permissions start). A vendor may also say what its API
+# is like (`vendors.<name>.rest`):
 # its toolset is then made from the catalogue alone. Read permissions
 # on a cloud are the service's Describe/Get/List surface; the AWS minter adds a standing
 # Deny for data-plane reads (object bodies, secret values, parameter values, table items,
@@ -60,7 +61,28 @@ vendors:
       agent_in_user_agent: true
       page: {link: [after]}
       error_text: errorSummary
-  gworkspace: {kind: service, label: Google Workspace}
+  # Google Workspace is data alone too: bab's `gworkspace` toolset is this block and the two
+  # gworkspace permissions below. No token is kept for it. `lease` says the vendor's own
+  # minter makes a token for each lease, here for the agent's own Google address (`who` is
+  # the field of a lease that names it), so `hosts` are Google's own, named whole: a
+  # permission's `base` is on one of them, and nothing else is ever called.
+  gworkspace:
+    kind: service
+    label: Google Workspace
+    rest:
+      scope: "gworkspace:read"
+      write_scope: "gworkspace:write"
+      about: "Google Drive, Docs, Sheets and Slides with the calling agent's own Google address: find the files
+        shared with that address, read a Doc, a Sheet or a Slides file as text, read the cells of a sheet, and
+        with the writing permission write cells, add rows, add or replace text in a Doc and make a new file in a
+        shared drive folder. A call is sent only when a permission the calling agent holds opens it. Google
+        decides which files, by who each is shared with."
+      hosts: ["www.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com", "slides.googleapis.com"]
+      lease: {who: google_address}
+      auth: Bearer
+      page: {token: nextPageToken}
+      error_text: error.message
+      smaller: "ask for fewer files with pageSize or a smaller range of cells, or read a text on with start"
   amplitude: {kind: service, label: Amplitude}
   mcp:       {kind: service, label: MCP server}
   # Another agent in the room, one integration per agent (id = the agent's name). Talking
@@ -1080,13 +1102,229 @@ actions:
 
   # ---- gworkspace: Drive, Docs, Sheets and Slides, two levels. A lease is a token for the
   # agent's own Google address, so what it opens is what people share with that address.
-  # `extra.scopes` are Google's scope names, short form; the minter takes no other. ----
-  - {name: gworkspace_files_read, tier: read, vendor: gworkspace, group: Files, label: "Read shared files",
-     description: "Read the Drive files, Docs, Sheets and Slides shared with the agent",
-     extra: {scopes: ["drive.readonly", "documents.readonly", "spreadsheets.readonly", "presentations.readonly"]}}
-  - {name: gworkspace_files_write, tier: mutate, vendor: gworkspace, group: Files, label: "Change shared files",
-     description: "Edit the Docs, Sheets and Slides shared with the agent as an editor, and make files in a shared drive",
-     extra: {scopes: ["drive.readonly", "drive.file", "documents", "spreadsheets", "presentations"]}}
+  # `extra.scopes` are Google's scope names, short form; the minter takes no other.
+  # `extra.rest` is what each level opens to bab's `gworkspace` toolset, in the shape the
+  # okta permissions have, with three things more. A path may hold `{text}`: one segment
+  # an agent fills with free text (a range of cells), passed beside the path and sent
+  # encoded, so it is one segment whatever it says. `text` names a path whose answer is
+  # text and not JSON, and the query that asks for it: a Doc as Markdown, a sheet as CSV,
+  # a Slides file or a plain file as text. A write rule may say the `query` its change is
+  # sent with and an `example`. Files are named by id: the long run of letters in a link.
+  # Nothing here deletes a file, shares one or changes who can open it: no row opens
+  # `permissions`, and who a file is shared with is left out of every answer. ----
+  - name: gworkspace_files_read
+    tier: read
+    vendor: gworkspace
+    group: Files
+    label: "Read shared files"
+    description: "Read the Drive files, Docs, Sheets and Slides shared with the agent"
+    extra:
+      scopes: ["drive.readonly", "documents.readonly", "spreadsheets.readonly", "presentations.readonly"]
+      rest:
+        - &gworkspace_find
+          service: drive
+          base: "https://www.googleapis.com/drive/v3"
+          allow: ["files"]
+          params: [q, pageSize, pageToken, orderBy, corpora, driveId, fields]
+          defaults:
+            pageSize: 20
+            corpora: allDrives
+            fields: "files(id,name,mimeType,modifiedTime,webViewLink,size,capabilities/canEdit),nextPageToken"
+          max: {pageSize: 100}
+          query: {supportsAllDrives: true, includeItemsFromAllDrives: true}
+          omit: ["permissions", "permissionIds"]
+          examples:
+            - about: "Files with a word in the name or the text, among the files shared with your Google address.
+                For one kind of file add: and mimeType = 'application/vnd.google-apps.document' (a Doc;
+                spreadsheet for a Sheet, presentation for Slides, folder for a folder)."
+              path: "files"
+              query: {q: "(name contains 'budget' or fullText contains 'budget') and trashed = false", pageSize: 20}
+            - about: "The files changed most recently. Pass what nextPageToken holds as pageToken for the page after."
+              path: "files"
+              query: {q: "trashed = false", orderBy: "modifiedTime desc", pageSize: 20}
+            - about: "What is in a folder: the folder's id goes in the query."
+              path: "files"
+              query: {q: "'1AbCdEfGhIjKlMnOpQrStUvWxYz012345' in parents and trashed = false"}
+        - &gworkspace_file
+          service: drive
+          base: "https://www.googleapis.com/drive/v3"
+          allow: ["files/*"]
+          params: [fields, alt]
+          defaults: {fields: "id,name,mimeType,modifiedTime,webViewLink,size,parents,capabilities/canEdit"}
+          query: {supportsAllDrives: true}
+          omit: ["permissions", "permissionIds"]
+          text:
+            - {path: "files/*", query: {alt: [media]}}
+          examples:
+            - about: "One file's name, its kind (mimeType), its link and whether you can edit it, by its id. The id
+                is the long run of letters in a file's link, after /d/ or /folders/."
+              path: "files/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF"
+            - about: "A plain file (text, CSV, Markdown, JSON) as text. A Doc, a Sheet or a Slides file is read
+                with export."
+              path: "files/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF"
+              query: {alt: media}
+        - &gworkspace_export
+          service: drive
+          base: "https://www.googleapis.com/drive/v3"
+          allow: ["files/*/export"]
+          params: [mimeType]
+          text:
+            - {path: "files/*/export", query: {mimeType: ["text/markdown", "text/csv", "text/plain"]}}
+          examples:
+            - about: "A Google Doc as Markdown."
+              path: "files/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/export"
+              query: {mimeType: "text/markdown"}
+            - about: "The first sheet of a Google Sheet as CSV. For another sheet, or a range, read its cells on
+                the sheets service."
+              path: "files/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/export"
+              query: {mimeType: "text/csv"}
+            - about: "The text of a Google Slides file."
+              path: "files/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/export"
+              query: {mimeType: "text/plain"}
+        - &gworkspace_sheet
+          service: sheets
+          base: "https://sheets.googleapis.com/v4"
+          allow: ["spreadsheets/*"]
+          query: {fields: "properties/title,sheets/properties(sheetId,title,index,gridProperties(rowCount,columnCount))"}
+          examples:
+            - about: "The names and sizes of a spreadsheet's sheets."
+              path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF"
+        - &gworkspace_cells
+          service: sheets
+          base: "https://sheets.googleapis.com/v4"
+          allow: ["spreadsheets/*/values/{text}"]
+          params: [majorDimension, valueRenderOption, dateTimeRenderOption]
+          examples:
+            - about: "The cells of a range, in A1 form: the range goes in text and the path keeps {text} as it is.
+                A sheet's name alone reads the whole sheet."
+              path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}"
+              text: "Sheet1!A1:C10"
+  - name: gworkspace_files_write
+    tier: mutate
+    vendor: gworkspace
+    group: Files
+    label: "Change shared files"
+    description: "Edit the Docs, Sheets and Slides shared with the agent as an editor, and make files in a shared drive"
+    extra:
+      scopes: ["drive.readonly", "drive.file", "documents", "spreadsheets", "presentations"]
+      rest:
+        # Everything the read level opens, then the changes. Each needs the file shared
+        # with the agent's address as an editor: Google refuses it otherwise.
+        - *gworkspace_find
+        - *gworkspace_file
+        - *gworkspace_export
+        - *gworkspace_sheet
+        - *gworkspace_cells
+        - service: sheets
+          base: "https://sheets.googleapis.com/v4"
+          write:
+            - method: PUT
+              path: "spreadsheets/*/values/{text}"
+              segment: "^[A-Za-z0-9_-]{10,128}$"
+              query: {valueInputOption: USER_ENTERED}
+              about: "Write values into a range of a sheet, replacing what is there. The range goes in text, in
+                A1 form. values is a list of rows, each a list of cells; a cell is read as if it were typed, so
+                text that starts with = is a formula."
+              body:
+                schema: &gworkspace_values
+                  type: object
+                  required: [values]
+                  properties:
+                    values:
+                      type: array
+                      maxItems: 5000
+                      items:
+                        type: array
+                        maxItems: 500
+                        items: {type: [string, number, boolean, "null"], maxLength: 50000}
+              example:
+                path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}"
+                text: "Sheet1!A1:B2"
+                body: {values: [["Name", "Total"], ["Ada", 42]]}
+            - method: POST
+              path: "spreadsheets/*/values/{text}:append"
+              segment: "^[A-Za-z0-9_-]{10,128}$"
+              query: {valueInputOption: USER_ENTERED, insertDataOption: INSERT_ROWS}
+              about: "Add rows after the last row of a table. The table goes in text, as a range that covers it,
+                such as Sheet1!A:C."
+              body:
+                schema: *gworkspace_values
+              example:
+                path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}:append"
+                text: "Sheet1!A:C"
+                body: {values: [["Grace", 17, true]]}
+        - service: docs
+          base: "https://docs.googleapis.com/v1"
+          write:
+            - method: POST
+              path: "documents/*:batchUpdate"
+              segment: "^[A-Za-z0-9_-]{10,128}$"
+              about: "Change the text of a Google Doc. insertText adds text at the end of the document: start it
+                with a line break to begin a new paragraph. replaceAllText replaces every exact match of some
+                text, capitals included when matchCase is true, and an empty replaceText removes it."
+              body:
+                schema:
+                  type: object
+                  required: [requests]
+                  properties:
+                    requests:
+                      type: array
+                      maxItems: 20
+                      items:
+                        type: object
+                        properties:
+                          insertText:
+                            type: object
+                            required: [endOfSegmentLocation, text]
+                            properties:
+                              endOfSegmentLocation:
+                                type: object
+                                required: [segmentId]
+                                properties:
+                                  segmentId: {const: ""}
+                              text: {type: string, maxLength: 100000}
+                          replaceAllText:
+                            type: object
+                            required: [containsText, replaceText]
+                            properties:
+                              containsText:
+                                type: object
+                                required: [text, matchCase]
+                                properties:
+                                  text: {type: string, maxLength: 1000}
+                                  matchCase: {type: boolean}
+                              replaceText: {type: string, maxLength: 100000}
+              example:
+                path: "documents/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF:batchUpdate"
+                body:
+                  requests:
+                    - insertText: {endOfSegmentLocation: {segmentId: ""}, text: "\nA new last paragraph."}
+                    - replaceAllText: {containsText: {text: "DRAFT", matchCase: true}, replaceText: "FINAL"}
+        - service: drive
+          base: "https://www.googleapis.com/drive/v3"
+          write:
+            - method: POST
+              path: "files"
+              query: {supportsAllDrives: true, fields: "id,name,mimeType,webViewLink"}
+              about: "Make a new, empty Doc, Sheet or Slides file in a folder. The folder must be in a shared
+                drive the agent's address is a member of: an agent cannot own a file in a personal Drive."
+              body:
+                schema:
+                  type: object
+                  required: [name, mimeType, parents]
+                  properties:
+                    name: {type: string, maxLength: 200}
+                    mimeType:
+                      enum: ["application/vnd.google-apps.document", "application/vnd.google-apps.spreadsheet",
+                             "application/vnd.google-apps.presentation"]
+                    parents:
+                      type: array
+                      maxItems: 1
+                      items: {type: string, pattern: "^[A-Za-z0-9_-]{10,128}$"}
+              example:
+                path: "files"
+                body: {name: "Notes", mimeType: "application/vnd.google-apps.document",
+                       parents: ["1AbCdEfGhIjKlMnOpQrStUvWxYz012345"]}
 
   # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
   # every server, granted per connection: holding one on a server says nothing about the

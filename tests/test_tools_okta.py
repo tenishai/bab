@@ -190,7 +190,7 @@ def with_rest(name: str, entry: dict) -> catalogue.Catalogue:
 
 def test_okta_is_rows_in_the_catalogue_and_no_module():
     cat = catalogue.load("catalogues/room.yaml")
-    assert "okta" not in tools.OWN and tools.described(cat) == ("okta",)
+    assert "okta" not in tools.OWN and tools.described(cat) == ("okta", "gworkspace")
     api = cat.vendor("okta").api
     assert (api.scope, api.write_scope, api.auth, api.agent_in_user_agent, api.page_link, api.error_text) == (
         "okta:read", "okta:write", "SSWS", True, ("after",), ("errorSummary",))
