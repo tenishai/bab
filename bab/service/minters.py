@@ -2491,7 +2491,12 @@ class KeptTokenMinter(KeptCredential):
     the token is kept and on every mint. It is kept beside the token: a token is handed over for one host, so a
     connection whose host has changed since mints nothing until the token is handed over
     again (`remade` ends what is in hand). Nothing is made at the vendor, so there is
-    nothing to end there: `end` is how the service marks such a lease over."""
+    nothing to end there: `end` is how the service marks such a lease over.
+
+    A vendor whose API is at the same addresses for every room names its hosts whole and
+    no key for a connection's host (`api.host` is ""): nothing of a connection's settings
+    is a host, so none is read, checked or kept, a save never changes one, and a lease's
+    credential is `{token}`. Where a call goes is then the catalogue's alone."""
 
     fields = ("token",)
     tools_only = True
@@ -2507,7 +2512,10 @@ class KeptTokenMinter(KeptCredential):
 
     def host(self, spec: dict | None) -> str:
         """The connection's host, or `BadCredential` in a sentence that repeats nothing a
-        person typed: a token pasted into the wrong field is then in no answer."""
+        person typed: a token pasted into the wrong field is then in no answer. "" for a
+        vendor whose hosts are named whole: its connections have no host of their own."""
+        if not self.api.host:
+            return ""
         host = self.api.host_of((spec or {}).get(self.api.host))
         if host is None:
             names = list(self.api.hosts)
@@ -2521,7 +2529,7 @@ class KeptTokenMinter(KeptCredential):
         a connection saved before bab kept this vendor's token, or one a room has yet to
         finish: it is saved as it was, no token is kept for it (`keep` needs the host) and
         nothing is minted for it."""
-        if (spec or {}).get(self.api.host) not in (None, ""):
+        if self.api.host and (spec or {}).get(self.api.host) not in (None, ""):
             self.host(spec)
 
     def keep(self, integration_id: str, credential: dict, spec: dict | None = None) -> None:
@@ -2531,11 +2539,11 @@ class KeptTokenMinter(KeptCredential):
                 len(token.strip()) > KEPT_TOKEN_MAX or not _KEPT_TOKEN.fullmatch(token.strip())):
             raise BadCredential(f"token must be the {self.label} API token alone: one run of characters with no "
                                 f"space in it, at most {KEPT_TOKEN_MAX} long")
-        self._keep(integration_id, credential, self.fields, self.label, also={"host": host})
+        self._keep(integration_id, credential, self.fields, self.label, also={"host": host} if host else None)
 
     def remade(self, old: dict | None, new: dict | None) -> bool:
         """Did a save change the host? Then what is in hand was made for the old one."""
-        return (old or {}).get(self.api.host) != (new or {}).get(self.api.host)
+        return bool(self.api.host) and (old or {}).get(self.api.host) != (new or {}).get(self.api.host)
 
     def settled(self, integration_id: str, spec: dict | None) -> None:
         """Such a save is on the books. The token stays kept, for the host it was handed
@@ -2548,10 +2556,11 @@ class KeptTokenMinter(KeptCredential):
         except BadCredential as exc:
             raise NotConfigured(f"{integration_id} cannot be used: {exc}; an admin can save the connection again") from None
         kept = self._credential(integration_id).values
-        if kept.get("host") != host:
+        if (kept.get("host") or "") != host:
             raise NotConfigured(f"the host of {integration_id} has changed since its token was kept: an admin can "
                                 "save the connection again with its token")
-        return Minted(credential={"token": kept["token"], "host": host}, expires_at=self.now() + max(1, int(seconds)),
+        return Minted(credential={"token": kept["token"], **({"host": host} if host else {})},
+                      expires_at=self.now() + max(1, int(seconds)),
                       handle={"connection": integration_id}, note=KEPT_TOKEN_NOTE)
 
     def end(self, handle):

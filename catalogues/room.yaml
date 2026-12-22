@@ -3,14 +3,14 @@
 # Two kinds of vendor. A CLOUD (aws, gcp, azure) is connected one account, project or
 # subscription at a time; a permission is read access to one service there, and the
 # minter narrows the leased session to it. A SERVICE (datadog, atlassian, github, okta,
-# amplitude, gworkspace) is one connection; a permission is one read capability the vendor's own API or
+# amplitude, gworkspace, fastly) is one connection; a permission is one read capability the vendor's own API or
 # MCP server exposes, and the gateway in front of it is what honours the grant. `mcp` is a
 # service a room names itself: any MCP server, one connection per server, as many as it likes.
 #
 # `vendor` names the family; `group` is the vendor's own section; `extra` carries what a
-# minter needs (aws: IAM actions; gcp: roles; azure: role definitions), and for gcp, okta
-# and gworkspace what each permission opens to bab's own tools (`rest`, described where the
-# gcp, the okta and the gworkspace permissions start). A vendor may also say what its API
+# minter needs (aws: IAM actions; gcp: roles; azure: role definitions), and for gcp, okta,
+# gworkspace and fastly what each permission opens to bab's own tools (`rest`, described where the
+# gcp, the okta, the gworkspace and the fastly permissions start). A vendor may also say what its API
 # is like (`vendors.<name>.rest`):
 # its toolset is then made from the catalogue alone. Read permissions
 # on a cloud are the service's Describe/Get/List surface; the AWS minter adds a standing
@@ -83,6 +83,30 @@ vendors:
       page: {token: nextPageToken}
       error_text: error.message
       smaller: "ask for fewer files with pageSize or a smaller range of cells, or read a text on with start"
+  # Fastly is data alone, as Okta is: bab's `fastly` toolset is this block and the fastly
+  # permissions below. Its API is at one address for every room, so a connection is one API
+  # token and has no host of its own: `connect` names no `host`, and `hosts` is that address
+  # named whole. Fastly reads the token from a header of its own, which `auth` names
+  # (catalogue.py `AUTH_HEADERS`), and names the next page of a list in the `Link` header.
+  fastly:
+    kind: service
+    label: Fastly
+    rest:
+      scope: "fastly:read"
+      write_scope: "fastly:write"
+      about: "Fastly through the room's permissions: read services, their versions and what a version is made
+        of, VCL, TLS certificates and domains, traffic statistics and the account, and with the purge permission
+        purge one surrogate key from one service's cache. Each call is sent with the connection's token, which
+        never leaves the permission service, and only when a permission the calling agent holds on the
+        connection opens it. API tokens, logging endpoints, dictionary items and secret stores are never read,
+        and nothing but a purge is ever changed."
+      hosts: ["api.fastly.com"]
+      connect: {keep: [token]}
+      auth: Fastly-Key
+      agent_in_user_agent: true
+      page: {link: [page]}
+      error_text: msg
+      smaller: "ask for fewer with per_page, a shorter time with from and to, or name the keys you need in keep"
   amplitude: {kind: service, label: Amplitude}
   mcp:       {kind: service, label: MCP server}
   # Another agent in the room, one integration per agent (id = the agent's name). Talking
@@ -962,7 +986,7 @@ actions:
   # The connection's token is the outer wall: what its admin role in Okta cannot do, nothing
   # here can, so a room connected with a read-only token never changes anything whatever is
   # granted. Whatever a row says, the toolset opens no path with a segment named tokens,
-  # api-tokens, keys, secrets, credentials, factors, sessions, lifecycle, roles, authn,
+  # api-tokens, keys, secret, secrets, credentials, factors, sessions, lifecycle, roles, authn,
   # oauth2 or grants, and no write rule may list a credential or a sign-in attribute
   # (rest.py `NEVER_OPENED`, `NEVER_WRITTEN`). ----
   - name: okta_directory_read
@@ -1092,6 +1116,191 @@ actions:
                     profile:
                       type: object
                       properties: {}
+
+  # ---- fastly: one level over five reads, and one permission that changes something. Each
+  # says what it opens to bab's `fastly` toolset (`rest`), in the shape the okta permissions
+  # have, on the one address Fastly's API has. The connection's token is the outer wall: a
+  # token made with Fastly's read-only scope changes nothing whatever is granted here.
+  # What is left closed, by not being listed and whatever a room adds: API tokens (a
+  # segment named tokens is never opened, rest.py `NEVER_OPENED`), logging endpoints, whose
+  # settings hold what another vendor is signed in to with (`deny`), the items of a
+  # dictionary and the entries of an ACL (a version's dictionaries and ACLs are read by
+  # name), secret stores, people other than the token's own user, and every change but one:
+  # no VCL is uploaded, no version is made, activated or edited, and nothing is purged whole.
+  # VCL is a permission of its own, since VCL is whatever a person wrote into it: the
+  # service reads leave the text of VCL and snippets out (`omit`).
+  # A list is a page: `page` and `per_page` on most paths, and what `next` holds is the page
+  # after. The TLS paths are JSON:API (`accept`), so they page with `page[number]` and
+  # `page[size]` and say how many pages there are under `meta`. ----
+  - {name: fastly_all_read, tier: read, vendor: fastly, group: Access level, level: all, label: "Full read access",
+     description: "Read-only access to Fastly: services and configuration, VCL, TLS certificates and domains, traffic statistics and the account. API tokens, logging endpoints, dictionary items and secret stores are never read. Purging is a separate permission.",
+     covers: [fastly_services_read, fastly_vcl_read, fastly_tls_read, fastly_stats_read, fastly_account_read]}
+  - name: fastly_services_read
+    tier: read
+    vendor: fastly
+    group: Services
+    label: "Services and configuration"
+    description: "List services and read a service's versions and what a version is made of: backends, domains, health checks, headers, conditions, directors, cache and request settings, and ACLs and dictionaries by name"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          allow:
+            ["service", "service/*", "service/*/domain", "service/*/version",
+             "service/*/version/*", "service/*/version/*/backend", "service/*/version/*/domain",
+             "service/*/version/*/domain/check_all", "service/*/version/*/healthcheck",
+             "service/*/version/*/header", "service/*/version/*/condition", "service/*/version/*/director",
+             "service/*/version/*/cache_settings", "service/*/version/*/request_settings",
+             "service/*/version/*/response_object", "service/*/version/*/gzip", "service/*/version/*/settings",
+             "service/*/version/*/acl", "service/*/version/*/dictionary"]
+          deny: ["service/*/version/*/logging/**"]
+          params: [page, per_page, sort, direction, name]
+          max: {per_page: 200}
+          omit: ["publish_key", "ssl_client_key", "vcls.content", "snippets.content"]
+          examples:
+            - about: "Every service, a page at a time. Pass what next holds for the page after."
+              path: "service"
+              query: {per_page: 50}
+              keep: [id, name, type, version, updated_at]
+            - about: "One service by its exact name."
+              path: "service/search"
+              query: {name: "www.example.com"}
+              keep: [id, name, type, versions.number, versions.active]
+            - about: "The versions of a service: which is active, which are locked, and each one's comment."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version"
+              keep: [number, active, locked, comment, updated_at]
+            - about: "The backends of one version of a service: the service's id, then the version's number."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version/12/backend"
+              keep: [name, address, port, shield, healthcheck, weight, use_ssl, ssl_cert_hostname]
+            - about: "Whether each domain of a version points at Fastly in DNS."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version/12/domain/check_all"
+  - name: fastly_vcl_read
+    tier: read
+    vendor: fastly
+    group: Services
+    label: "VCL"
+    description: "Read the custom VCL and the snippets of a version, and the VCL Fastly generates from it"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          allow:
+            ["service/*/version/*/vcl", "service/*/version/*/vcl/{text}", "service/*/version/*/snippet",
+             "service/*/version/*/snippet/{text}", "service/*/version/*/generated_vcl"]
+          omit: ["publish_key"]
+          examples:
+            - about: "The custom VCL files of a version, by name, with which one is main."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version/12/vcl"
+              keep: [name, main, updated_at]
+            - about: "One custom VCL file whole, by its name."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version/12/vcl/{text}"
+              text: "main"
+            - about: "The snippets of a version, each with where it runs and its text."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version/12/snippet"
+              keep: [name, type, priority, dynamic, content]
+            - about: "The whole VCL a version runs as, generated from its settings, snippets and custom VCL. It
+                is long: one too long for an answer is cut, so read a file or a snippet by name where you can."
+              path: "service/SU1Z0isxPaozGVKXdv0eY/version/12/generated_vcl"
+              keep: [content]
+  - name: fastly_tls_read
+    tier: read
+    vendor: fastly
+    group: TLS
+    label: "TLS certificates and domains"
+    description: "Read TLS subscriptions, certificates and their expiry, the domains they cover and where each is activated"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          accept: "application/vnd.api+json"
+          allow:
+            ["tls/subscriptions", "tls/subscriptions/*", "tls/certificates", "tls/certificates/*", "tls/domains",
+             "tls/activations", "tls/activations/*"]
+          params:
+            ["page[number]", "page[size]", sort, include, "filter[state]", "filter[tls_domains.id]",
+             "filter[has_active_order]", "filter[in_use]", "filter[not_after]", "filter[tls_certificates.id]",
+             "filter[tls_subscriptions.id]", "filter[tls_certificate.id]", "filter[tls_configuration.id]",
+             "filter[tls_domain.id]"]
+          max: {"page[size]": 100}
+          examples:
+            - about: "The TLS subscriptions Fastly manages, a page at a time: meta says how many pages there are,
+                and page[number] asks for another."
+              path: "tls/subscriptions"
+              query: {"page[size]": 20, "page[number]": 1}
+            - about: "The subscription that covers one domain, by the domain's name."
+              path: "tls/subscriptions"
+              query: {"filter[tls_domains.id]": "www.example.com"}
+            - about: "The certificates in the account, the first to end first: attributes.not_after is when each ends."
+              path: "tls/certificates"
+              query: {sort: "not_after", "page[size]": 20}
+            - about: "The domains that have TLS, and whether each is in use."
+              path: "tls/domains"
+              query: {"filter[in_use]": "true", "page[size]": 50}
+  - name: fastly_stats_read
+    tier: read
+    vendor: fastly
+    group: Statistics
+    label: "Traffic statistics"
+    description: "Read traffic statistics for every service or for one, by minute, hour or day, and the account's usage"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          allow:
+            ["stats", "stats/aggregate", "stats/field/*", "stats/service/*", "stats/service/*/field/*", "stats/usage",
+             "stats/usage_by_service", "stats/usage_by_month", "stats/regions"]
+          params: [from, to, by, region, year, month]
+          examples:
+            - about: "One service's traffic for the last day, an hour a row: requests, hits, misses, errors and
+                bytes. from and to take a Unix time or words such as 2 hours ago; by is minute, hour or day."
+              path: "stats/service/SU1Z0isxPaozGVKXdv0eY"
+              query: {from: "1 day ago", by: hour}
+            - about: "One field of one service's traffic, for a short answer."
+              path: "stats/service/SU1Z0isxPaozGVKXdv0eY/field/status_5xx"
+              query: {from: "2 hours ago", by: minute}
+            - about: "Requests and bandwidth for the whole account in a span of time, by region."
+              path: "stats/usage"
+              query: {from: "1 day ago"}
+  - name: fastly_account_read
+    tier: read
+    vendor: fastly
+    group: Account
+    label: "Account"
+    description: "Read the Fastly account the connection is for and the user its token belongs to"
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          allow: ["current_customer", "current_user"]
+          omit: ["raw_api_key"]
+          examples:
+            - about: "The account the connection is for."
+              path: "current_customer"
+              keep: [id, name, pricing_plan, created_at]
+            - about: "The user the connection's token belongs to, and its role."
+              path: "current_user"
+              keep: [id, login, name, role, customer_id]
+  - name: fastly_purge_write
+    tier: mutate
+    vendor: fastly
+    group: Cache
+    label: "Purge by surrogate key"
+    description: "Purge every object tagged with one surrogate key from one service's cache. Purging a whole service is not offered."
+    extra:
+      rest:
+        - service: fastly
+          base: "https://api.fastly.com"
+          # The one change there is. The service's id is held to `segment`; the key is free
+          # text, sent as one segment whatever it says, so it can never spell another path.
+          # purge_all is another path, which no rule names.
+          write:
+            - method: POST
+              path: "service/*/purge/{text}"
+              segment: "^[A-Za-z0-9]{16,40}$"
+              about: "Purge every object tagged with one surrogate key from one service's cache: the service's id
+                in the path, the key as text. Fastly fetches each object again the next time it is asked for."
+              body: none
+              example: {path: "service/SU1Z0isxPaozGVKXdv0eY/purge/{text}", text: "product-1234"}
 
   # ---- amplitude: one level. The room holds one service account (a client id and secret) and
   # each lease is a token Amplitude issues for it, read-only by Amplitude's own scope: Amplitude

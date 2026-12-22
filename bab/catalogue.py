@@ -64,6 +64,9 @@ VENDOR_KINDS = ("cloud", "service")
 # ---- a vendor's API, said as data (`vendors.<name>.rest`) --------------------------
 # How a token is sent: `Authorization: <scheme> <token>`. A closed set.
 AUTH_SCHEMES = ("Bearer", "SSWS")
+# A vendor that takes its token alone in a header of its own: `<header>: <token>`. A closed
+# set too, so a catalogue picks one of these and can never name a header itself.
+AUTH_HEADERS = ("Fastly-Key",)
 API_KEYS = ("scope", "write_scope", "about", "hosts", "connect", "lease", "auth", "agent_in_user_agent", "page",
             "error_text", "smaller")
 # A host that is never a vendor's, whatever a catalogue or a connection says: this machine,
@@ -94,7 +97,8 @@ class Api:
 
     `scope` is what a gateway asks of an agent for the toolset and `write_scope` for its one
     tool that changes things ("" when none is said); `about` is the toolset in a sentence.
-    `auth` is how the token is sent.
+    `auth` is how the token is sent: a scheme of `AUTH_SCHEMES` after `Authorization`, or one
+    of `AUTH_HEADERS`, the header the token rides in alone.
     `agent_in_user_agent` puts the calling agent's name in each call's User-Agent.
     A next page is named by the `Link` header's `rel="next"`, from which only the query
     parameters in `page_link` are lifted, or by the body key `page_token`. `error_text` is
@@ -105,11 +109,13 @@ class Api:
     Where the token comes from is one of two things. `connect`: a room hands one token over
     and bab keeps it. `keep` names the fields of that credential, `host` the key of the
     connection's settings that holds its host, and `hosts` are the suffixes that host must
-    end with, each with its leading dot. `lease`: a minter of the vendor's own makes a
+    end with, each with its leading dot. A `connect` that names no `host` is for a vendor
+    whose API is at the same addresses for every room (`host` is ""): its `hosts` are named
+    whole, as a leased vendor's are. `lease`: a minter of the vendor's own makes a
     token for each lease and nothing is kept (`keep` is empty, `host` is ""). `who` is the
     field of such a lease's credential that names who the vendor sees a call as, and
     `hosts` are the vendor's hosts named whole: every base is on one of them, and nothing
-    of an address comes from a connection."""
+    of an address comes from a connection (`fixed`)."""
 
     scope: str
     write_scope: str
@@ -130,6 +136,12 @@ class Api:
         """The vendor's own minter makes a token for each lease, and bab keeps none."""
         return not self.keep
 
+    @property
+    def fixed(self) -> bool:
+        """The vendor's hosts are named whole: the same addresses for every room, so no
+        connection has a host of its own. A leased vendor, or a kept token with no `host`."""
+        return self.leased or not self.host
+
     def host_of(self, value) -> str | None:
         """`value` when it is a host of this vendor's and nothing more: exactly one name
         before one of the suffixes, in lower case. Anything else is None: a scheme, a port,
@@ -137,7 +149,7 @@ class Api:
         vendor whose hosts are named whole, it is one of them as it is written."""
         if not isinstance(value, str) or value.endswith(CLOSED_HOSTS) or value.rsplit(".", 1)[-1].isdigit():
             return None
-        if self.leased:
+        if self.fixed:
             return value if value in self.hosts else None
         for suffix in self.hosts:
             if value.endswith(suffix) and _HOST_LABEL.fullmatch(value[:-len(suffix)]):
@@ -164,6 +176,13 @@ def _api(vname: str, raw: dict) -> Api:
     hosts, connect, lease = raw.get("hosts"), raw.get("connect"), raw.get("lease")
     if connect is not None and lease is not None:
         raise bad("says both connect and lease: a token is kept for a connection, or made for each lease, not both")
+
+    def whole() -> None:
+        if not isinstance(hosts, list) or not hosts or not all(
+                isinstance(h, str) and _HOST_NAME.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
+            raise bad("hosts must each be a whole host name in lower case, e.g. api.example.com, and none inside a "
+                      "cluster or a private network")
+
     if lease is not None:
         # The vendor's own minter makes the token. Its hosts are the same for every room,
         # so they are named whole and nothing of an address is a connection's to say.
@@ -171,11 +190,15 @@ def _api(vname: str, raw: dict) -> Api:
                 or not _FIELD.match(lease["who"]):
             raise bad("lease must be {who}: the field of a lease's credential that names who the vendor sees a "
                       "call as, e.g. account")
-        if not isinstance(hosts, list) or not hosts or not all(
-                isinstance(h, str) and _HOST_NAME.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
-            raise bad("hosts must each be a whole host name in lower case, e.g. api.example.com, and none inside a "
-                      "cluster or a private network")
+        whole()
         keep, host, who = (), "", lease["who"]
+    elif isinstance(connect, dict) and set(map(str, connect)) == {"keep"}:
+        # A token is kept, and the vendor's API is at the same addresses for every room:
+        # the connection has no host of its own, so the hosts are named whole here too.
+        if connect["keep"] != ["token"]:
+            raise bad("connect.keep must be [token]: one token is what is kept for such a vendor")
+        whole()
+        keep, host, who = ("token",), "", ""
     else:
         if not isinstance(hosts, list) or not hosts or not all(
                 isinstance(h, str) and _HOST_SUFFIX.match(h) and not h.endswith(CLOSED_HOSTS) for h in hosts):
@@ -183,15 +206,17 @@ def _api(vname: str, raw: dict) -> Api:
                       "and none inside a cluster or a private network")
         if not isinstance(connect, dict) or set(map(str, connect)) != {"keep", "host"}:
             raise bad("connect must be {keep, host}: the credential fields a room hands over, and the key of a "
-                      "connection's settings that holds its host")
+                      "connection's settings that holds its host; or {keep} alone for a vendor whose hosts are "
+                      "named whole")
         if connect["keep"] != ["token"]:
             raise bad("connect.keep must be [token]: one token is what is kept for such a vendor")
         if not isinstance(connect["host"], str) or not _FIELD.match(connect["host"]):
             raise bad("connect.host must name a key of a connection's settings, e.g. domain")
         keep, host, who = ("token",), connect["host"], ""
     auth = raw.get("auth")
-    if auth not in AUTH_SCHEMES:
-        raise bad(f"auth must be one of {', '.join(AUTH_SCHEMES)}")
+    if auth not in (*AUTH_SCHEMES, *AUTH_HEADERS):
+        raise bad(f"auth must be one of {', '.join(AUTH_SCHEMES)}, or a header that takes the token alone: "
+                  f"{', '.join(AUTH_HEADERS)}")
     named = raw.get("agent_in_user_agent", False)
     if not isinstance(named, bool):
         raise bad("agent_in_user_agent must be true or false")

@@ -217,9 +217,9 @@ principal the vendor trusts.
 | Datadog | a **scoped application key**: one per agent, kept across leases, where bab has a key store; else one per lease, deleted at expiry | the key's own `scopes` | the lease is an hour; bab deletes the key when the agent's access changes |
 | Amplitude (built) | client-credentials exchange of the connection's service account at Amplitude's token endpoint for its region (`us`, `eu`), scope read only | the token's scope; the gateway holds the agent to its grant | the token's own life less a minute, an hour at most |
 | Any MCP server (built) | nothing is made: the lease carries the bearer token the room kept for that connection | the gateway only: it offers the agent the read tools or every tool, by the level it holds | the lease is an hour; the token is the connection's until a reviewer replaces it |
-| A vendor the catalogue describes: Okta (built) | nothing is made: bab keeps the connection's one API token, with the host it was handed over for | bab's own tools only: the token is leased to them and to no other caller, and they send a call only when a permission the lease grants opens it | the lease is an hour; the token is the connection's until a reviewer replaces it |
+| A vendor the catalogue describes: Okta, Fastly (built) | nothing is made: bab keeps the connection's one API token, with the host it was handed over for (Fastly's API is at one address for every room, so its token is kept alone) | bab's own tools only: the token is leased to them and to no other caller, and they send a call only when a permission the lease grants opens it | the lease is an hour; the token is the connection's until a reviewer replaces it |
 | Google Workspace (built) | `generateAccessToken` on the agent's own service account (`BAB_GCP_AGENT_ACCOUNT`), asked for with bab's identity and with Workspace scopes alone. Nothing is kept | the scopes of the permissions held; bab's own `gworkspace` tools also send a call only when a permission the lease grants opens it. Google decides which files, by who each is shared with | 1 h at most |
-| Fastly | create a token with `scope` and `expires_at` | the token's scope | expires itself |
+| Fastly (later, in place of its kept token) | create a token with `scope` and `expires_at` | the token's scope | expires itself |
 | OAuth vendors (Atlassian, Wiz; Okta later, in place of its static token) | client-credentials access token with scopes | the scopes | vendor default, about 1 h |
 
 The gateway's AWS handler (`liminal` 0.6, built this week) becomes
@@ -423,7 +423,7 @@ agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Four are modules: `aws`, `gcp`, `k8s` and `github-clone`. One more is there for each vendor whose API the catalogue describes: `okta` and `gworkspace` in `catalogues/room.yaml` |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Four are modules: `aws`, `gcp`, `k8s` and `github-clone`. One more is there for each vendor whose API the catalogue describes: `okta`, `gworkspace` and `fastly` in `catalogues/room.yaml` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 | `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
@@ -527,6 +527,20 @@ keys, secrets, credentials, sign-in factors, sessions, an account's
 lifecycle, admin roles or grants, and it leaves credentials out of every
 answer. Each call's User-Agent carries the agent's name, so Okta's own log
 says which agent called.
+
+The `fastly` toolset is made the same way, from `vendors.fastly.rest` and the
+`fastly_*` permissions. Two things differ, and both are said in the block.
+Fastly's API is at one address for every room, so the block names that host
+whole and no key for a connection's host: a connection is one API token and
+nothing else. And Fastly reads the token from a header of its own,
+`Fastly-Key`, which `auth` names from a closed set; no `Authorization` header
+is sent. `fastly_all_read` is the level over five reads: services and what a
+version is made of, VCL, TLS, traffic statistics and the account. The TLS
+paths are JSON:API, so their entry asks for that form (`accept`) and pages
+with `page[number]` and `page[size]`. `fastly_purge_write` holds the one
+change: a purge of one surrogate key on one service. No row reads an API
+token, a logging endpoint, a dictionary's items or a secret store, and no row
+uploads VCL, activates a version or purges a whole service.
 
 The `gworkspace` toolset has no module either: Google Drive, Docs and Sheets
 from `vendors.gworkspace.rest` and the two Google Workspace permissions, read

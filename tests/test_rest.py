@@ -635,7 +635,7 @@ def test_a_vendor_says_what_its_api_is_like_and_the_catalogue_reads_and_keeps_it
     assert (paged.page_link, paged.page_token, paged.agent_in_user_agent) == ((), "next", False)
     assert cat.vendor("nowhere").api is None and acme().vendor("acme").api is None
     shipped = catalogue.load("catalogues/room.yaml")
-    assert shipped.vendor("gcp").api is None and [v.name for v in shipped.vendors if v.api] == ["okta", "gworkspace"]
+    assert shipped.vendor("gcp").api is None and [v.name for v in shipped.vendors if v.api] == ["okta", "gworkspace", "fastly"]
     with pytest.raises(CatalogueError, match="vendor 'acme': rest must be a mapping"):
         acme(vendors={"acme": {"rest": ["hosts"]}})
 
@@ -653,10 +653,14 @@ def test_a_vendor_says_what_its_api_is_like_and_the_catalogue_reads_and_keeps_it
     ({"hosts": [".acme.svc"]}, "and none inside a cluster or a private network"),
     ({"hosts": [".svc.cluster.local"]}, "and none inside a cluster or a private network"),
     ({"hosts": [".acme.internal"]}, "and none inside a cluster or a private network"),
-    ({"connect": {"keep": ["token"]}}, "connect must be {keep, host}"),
+    ({"connect": {"keep": ["token"], "site": "room"}}, "connect must be {keep, host}"),
+    ({"connect": {"keep": ["token"]}}, "hosts must each be a whole host name in lower case, e.g. api.example.com"),
+    ({"connect": {"keep": ["user", "password"]}}, "connect.keep must be [token]"),
     ({"connect": {"keep": ["user", "password"], "host": "site"}}, "connect.keep must be [token]"),
     ({"connect": {"keep": ["token"], "host": "The Site"}}, "connect.host must name a key of a connection's settings"),
-    ({"auth": "Basic"}, "auth must be one of Bearer, SSWS"),
+    ({"auth": "Basic"}, "auth must be one of Bearer, SSWS, or a header that takes the token alone: Fastly-Key"),
+    ({"auth": "Cookie"}, "auth must be one of Bearer, SSWS"),
+    ({"auth": "fastly-key"}, "auth must be one of Bearer, SSWS"),
     ({"agent_in_user_agent": "yes"}, "agent_in_user_agent must be true or false"),
     ({"page": {"link": []}}, "page must be {link: [the query parameters lifted from the Link header's next]} or"),
     ({"page": {"link": ["after"], "token": "next"}}, "page must be {link:"),
@@ -783,8 +787,8 @@ def test_the_profile_made_from_a_block_is_held_to_what_no_catalogue_can_change()
     assert (profile.auth, profile.agent_in_user_agent, profile.page_link, profile.error_text, profile.hosts) == (
         "Bearer", True, ("cursor",), ("error", "detail"), (".acme.example", ".acme-eu.example"))
     assert profile.never_open is rest.NEVER_OPENED and profile.always_redact is rest.ALWAYS_REDACTED
-    assert rest.NEVER_OPENED == ("tokens", "api-tokens", "keys", "secrets", "credentials", "factors", "sessions",
-                                 "lifecycle", "roles", "authn", "oauth2", "grants")
+    assert rest.NEVER_OPENED == ("tokens", "api-tokens", "keys", "secret", "secrets", "credentials", "factors",
+                                 "sessions", "lifecycle", "roles", "authn", "oauth2", "grants")
     assert profile.forbidden is None and profile.placeholder == "{host}" and profile.sample == "acme.acme.example"
     with pytest.raises(ValueError, match="host_field and host_of are set together"):
         dataclasses.replace(profile, host_of=None)
@@ -981,6 +985,83 @@ def test_a_vendor_can_say_its_token_is_made_for_each_lease_and_name_its_hosts_wh
                     {"fixed_hosts": ("files.acme.example:443",)}):
         with pytest.raises(ValueError, match="fixed_hosts are whole host names"):
             dataclasses.replace(profile, **changed)
+
+
+# ---- a kept token on hosts named whole, in a header of the vendor's own -------------------
+
+ONE_HOST = {"scope": "acme:read", "write_scope": "acme:write", "about": "Acme at one address for every room.",
+            "hosts": ["api.acme.example"], "connect": {"keep": ["token"]}, "auth": "Fastly-Key",
+            "page": {"link": ["page"]}, "error_text": "msg"}
+PAGES = {"service": "acme", "base": "https://api.acme.example/v1", "accept": "application/vnd.api+json",
+         "allow": ["certificates"], "params": ["page[number]", "page[size]", "filter[tls_domains.id]", "sort"],
+         "max": {"page[size]": 100}, "examples": [{"path": "certificates", "query": {"page[size]": 20}}]}
+PURGE = {"service": "acme", "base": "https://api.acme.example/v1", "write": [
+    {"method": "POST", "path": "sites/*/purge/{text}", "segment": ID, "about": "Purge one key.", "body": "none"}]}
+
+
+def test_a_vendor_can_keep_a_token_and_name_its_hosts_whole_so_a_connection_has_no_host():
+    cat = described(PAGES, PURGE, block=ONE_HOST)
+    api = cat.vendor("acme").api
+    assert (api.leased, api.fixed, api.keep, api.host, api.who, api.hosts, api.auth) == (
+        False, True, ("token",), "", "", ("api.acme.example",), "Fastly-Key")
+    assert (described().vendor("acme").api.fixed, leased().vendor("acme").api.fixed) == (False, True)
+    assert [api.host_of(h) for h in ("api.acme.example", "x.api.acme.example", "acme.example", "api.acme.example:443",
+                                     "API.acme.example", None)] == ["api.acme.example", None, None, None, None, None]
+    profile = _profile(cat)
+    assert (profile.fixed_hosts, profile.hosts, profile.host_field, profile.tie_field, profile.who_field,
+            profile.kept_token, profile.auth, profile.not_found) == (
+        api.hosts, (), "", "", "", True, "Fastly-Key", "it is not there, or the connection's token cannot see it")
+    # Such a block is held like any other: a suffix is not a whole host, and a host a room could name is not taken.
+    for changed, says in (({"hosts": [".acme.example"]}, "hosts must each be a whole host name in lower case"),
+                          ({"hosts": ["api.acme.svc"]}, "and none inside a cluster or a private network"),
+                          ({"connect": {"keep": ["token"], "host": "site"}}, "hosts must each be a suffix with its leading dot"),
+                          ({"connect": {"keep": []}}, "connect.keep must be [token]"),
+                          ({"auth": "X-Api-Key"}, "auth must be one of Bearer, SSWS, or a header that takes the token alone")):
+        with pytest.raises(CatalogueError) as exc:
+            described(PAGES, PURGE, block={**ONE_HOST, **changed})
+        assert str(exc.value).startswith("vendor 'acme': rest ") and says in str(exc.value)
+    # Its entries are on the hosts as written, and no placeholder stands anywhere.
+    for entry, says in (({"base": "https://{host}/v1"}, "base must be https on api.acme.example"),
+                        ({"base": "https://api.acme.example.evil.example/v1"}, "base must be https on api.acme.example"),
+                        ({"accept": "text/html"}, "accept must be one of application/json, application/vnd.api+json"),
+                        ({"params": ["page[size][x]"], "max": {}, "examples": []}, "params must list the query parameters"),
+                        ({"params": ["[size]"], "max": {}, "examples": []}, "params must list the query parameters"),
+                        ({"query": {"page[size]": 5}}, "query must be a mapping of query parameters the tool sets itself")):
+        with pytest.raises(ToolsetError) as exc:
+            rest.toolset_for(described({**PAGES, **entry}, PURGE, block=ONE_HOST), "acme")
+        assert says in str(exc.value), entry
+    found = rest.rules(profile, cat)
+    assert (found["acme_people_read"][0].accept, found["acme_people_write"][0].accept) == (
+        "application/vnd.api+json", "application/json")
+    assert rest.rules(_profile(described()), described())  # an entry that says no accept asks for plain JSON
+    assert rest.ACCEPTS == ("application/json", "application/vnd.api+json") and catalogue.AUTH_HEADERS == ("Fastly-Key",)
+    assert not set(catalogue.AUTH_HEADERS) & set(catalogue.AUTH_SCHEMES)
+    # The one header a token rides in, by the profile's auth and nothing a catalogue names itself.
+    assert rest._signed(profile, "t") == {"Fastly-Key": "t"}
+    assert rest._signed(_profile(described()), "t") == {"Authorization": "Bearer t"}
+    # A body that says it is JSON by its suffix is read; one that does not is not.
+    assert rest._json("application/vnd.api+json; charset=utf-8", b'{"data": []}') == {"data": []}
+    assert rest._json("application/json", b"[1]") == [1] and rest._json("text/html+json", b"{}") is None
+    assert rest._json("application/vnd.api+xml", b"{}") is None
+
+
+def test_the_minter_of_such_a_vendor_keeps_the_token_alone_and_reads_no_host_from_a_connection():
+    from bab.service.keys import Connections
+    from bab.service.minters import KeptTokenMinter, NotConfigured
+    from tests.conftest import FakeKeys
+
+    keys = FakeKeys()
+    minter = KeptTokenMinter(described(PAGES, PURGE, block=ONE_HOST).vendor("acme"), Connections(keys))
+    for spec in (None, {}, {"site": "evil.example", "host": "evil.example", "domain": "evil.example"}):
+        minter.check_spec(spec)
+        assert minter.host(spec) == "" and not minter.remade(spec, {"site": "other.example"})
+    with pytest.raises(NotConfigured):
+        minter.mint("ledger", "acme", {}, [], 60)
+    minter.keep("acme", {"token": "kept-token"}, {"site": "evil.example"})
+    keys.deliver()
+    assert keys.stored["acme"]["values"] == {"token": "kept-token"}
+    minted = minter.mint("ledger", "acme", {"site": "evil.example"}, [], 60)
+    assert (minted.credential, minted.handle) == ({"token": "kept-token"}, {"connection": "acme"})
 
 
 @pytest.mark.parametrize("entry,says", [
