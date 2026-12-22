@@ -119,7 +119,9 @@ class Call:
     A tool that changes something at a vendor says so by adding to `wrote`, once for each
     request it sent: `{integration, permission, method, glob, status}`, the status the
     vendor answered with or None when it did not answer, and `grant` when the change was
-    made under a scoped grant: that grant's id. Each is one `tool.wrote` event, written
+    made under a scoped grant: that grant's id. Where one credential was made from several
+    scoped grants (an AWS session), `grants` names them all and `grant` the first the
+    call could be for. Each is one `tool.wrote` event, written
     whether the tool then returns or raises. Never a path as it was called, and never a body.
     `scopes(integration)` is the scoped grants the agent holds there that are in force
     now, by permission, each `{grant, scope, expires_at}`: read from the ledger each time
@@ -396,7 +398,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         """One `tool.wrote` event for each request a tool sent that changes something: who,
         through which toolset, on which integration, under which permission, the method, the
         rule's own path glob and the vendor's status, and the grant's id when the change
-        was made under a scoped grant. A ledger that cannot take the row is a log line: the
+        was made under a scoped grant (with `grants`, every grant the credential was made
+        from, when there was more than one). A ledger that cannot take the row is a log line: the
         change is made by then, and the agent is still told how it went."""
         if not call.wrote:
             return
@@ -406,7 +409,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                     ledger.event(s, now(), "tool.wrote", agent, agent=agent, toolset=toolset.name,
                                  integration=sent.get("integration"), permission=sent.get("permission"),
                                  method=sent.get("method"), glob=sent.get("glob"), status=sent.get("status"),
-                                 **({"grant": sent["grant"]} if sent.get("grant") is not None else {}))
+                                 **({"grant": sent["grant"]} if sent.get("grant") is not None else {}),
+                                 **({"grants": sent["grants"]} if sent.get("grants") else {}))
                 s.commit()
         except Exception as exc:  # noqa: BLE001 - the record is never what fails a call
             log.warning("%d change(s) %s made through %s were not put on record: %s", len(call.wrote), agent,

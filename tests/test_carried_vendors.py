@@ -145,9 +145,9 @@ def test_a_repository_set_takes_githubs_two_changes_and_lists_its_own_repositori
     wide = gh.check("github-ledger", OPEN, {})
     assert wide["ok"] and wide["flags"][0]["sentence"] == "no repo named: this request is for every repository in the agent's set"
     assert len(wide["opens"]) == 6 and wide["opens"][0]["arguments"] == [{"argument": "owner/repo", "any": True}]
-    # Every repository is for Read alone: no change is asked for on such a set.
+    # Every repository is for Read alone, and names no set: no change is asked for on such a row.
     gh.put("github-watson", vendor="github", parent="github", ceiling=["github_repos_read"], spec={"all_repositories": True})
-    every = "github-watson is every repository, which is for Read alone: a change is asked for on a picked set of repositories"
+    every = "github-watson keeps no set of repositories for a change to be within: it is asked for on an agent's own set"
     assert [s["why_not"] for s in gh.c.get("/integrations/github-watson/shapes", headers=OWNER).json()["shapes"]] == [every, every]
     assert every in [p["sentence"] for p in gh.check("github-watson", REVIEW, {})["problems"]]
 

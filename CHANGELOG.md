@@ -8,6 +8,50 @@ All notable changes to bab are documented here. The format follows
 
 ### Added
 
+- **A change on AWS can be asked for one scope at a time.** A third family of write shapes,
+  `aws`, is enforced by AWS itself: the scope a reviewer approves is the policy of the
+  session a change runs on.
+  - **A change is a session of its own.** An action that is not a read is looked up among
+    the scoped grants the agent holds on the account, read from the ledger for that call.
+    The call runs on a lease that names that one shape: a fifteen-minute session whose
+    inline policy is one Allow for each grant in force (the shape's actions, on the ARNs a
+    dimension names, under the condition keys the others are bound to) and nothing else.
+    No read rides with it, and the read session's policy is the text it was. A call for a
+    resource no scope names is refused before AWS in a sentence that says what is approved;
+    a session made before a grant was approved, revoked or ran out is not used again.
+  - **DNS records in a Route 53 hosted zone** (`aws_route53_records_change`) is the first:
+    the hosted zones a request names, listed from the account, and the record names, record
+    types and change actions it names, held by Route 53's own condition keys. Left out, the
+    change action is CREATE and UPSERT. A wildcard label is taken and flagged.
+  - **A custom change** (`aws_custom_change`) is for a change no shape describes. The
+    request names the IAM actions, the ARNs and any conditions; bab checks each one, the
+    reviewer reads them as they will be sent, and the request carries a flag that says it
+    is custom. An action is never a whole service. A request with no resource may be
+    filed and is flagged. `GET /integrations/{id}/shapes` lists it last, marked `custom`.
+  - **What no change may name.** No shape and no custom change may name an action that
+    reads data or hands back a credential, or any action of the services that decide
+    identity (`iam`, `sts`, `sso`, `sso-admin`, `sso-directory`, `sso-oauth`,
+    `identitystore`, `signin`), the organization and the account's own standing
+    (`organizations`, `account`) or billing (`billing`, `billingconductor`, `payments`,
+    `aws-portal`, `budgets`, `ce`, `cur`, `tax`, `invoicing`, `purchase-orders`,
+    `consolidatedbilling`, `freetier`, `savingsplans`). A catalogue that says otherwise is
+    not read, and a request that does is not filed.
+  - **The budget.** Every grant of one shape an agent holds on one account is a statement
+    of one session policy, and STS takes 2,048 characters. A request that would not fit is
+    refused at the check and at filing with the numbers, and a session that would not fit
+    is refused before STS on a flat connection and on an organization's second hop.
+  - **The values a scope names are real ones.** A hosted zone is read from the account
+    with a session nobody is behind, held to the one action that lists them.
+  - **Whether an account takes changes.** The role a room is connected with carries one
+    managed policy for changes, attached once; no IAM change is made for an approval. bab
+    reads the role's attached policies for it by name (`BAB_AWS_CHANGE_POLICY`, default
+    `bab-changes`). A request on an account whose role does not carry it is flagged for
+    its reviewer and may still be filed; where bab cannot tell, nothing is said.
+    `docs/design-leases.md` says what the policy should hold.
+  - **Every change is on record.** Each action that is not a read and reached AWS leaves a
+    `tool.wrote` event with the status AWS answered and the grant it was made under (and
+    `grants`, when the session was made from more than one). A change that is granted
+    whole is on record the same way.
 - **More changes are asked for one scope at a time.** Nine shapes beside
   `gworkspace_sheet_write`, each over what its vendor already opened:
   - **Okta.** `okta_group_member_add`: `group` (the groups Okta keeps the members of,
@@ -25,7 +69,7 @@ All notable changes to bab are documented here. The format follows
     (`create`, `comment`, `edit`, `transition`; left out, all four).
   - **A connected MCP server.** `mcp_tools_call`: `tool`, listed from the tools the
     connection keeps as changing something (`spec.tools.write`).
-- **A write shape may be on a carried MCP server.** A second family, `bind.carried`
+- **A write shape may be on a carried MCP server.** A family beside `rest` and `aws`, `bind.carried`
   (bab/carried.py), says which of a server's tools a scope opens and what the scope
   holds each tool's arguments to: one of the scope's values, text that fits a pattern
   made from one of them, or one of a fixed list. `when` opens a tool only under a scope
@@ -63,10 +107,17 @@ All notable changes to bab are documented here. The format follows
   `POST /integrations/{id}/scope-values` lists `write` for `mcp_tools_call`.
 - **Values a connection keeps.** A `listed` dimension may say `list: {from: connection,
   key}`: its values are read from the connection's own row, and nothing is asked of the
-  vendor. A connection that keeps none answers 409 with the sentence.
+  vendor. A connection that keeps none answers 409 with the sentence, where a vendor that
+  could not be read answers 502.
 
 ### Changed
 
+- **No AWS session is made without a policy of its own.** Permissions that list no IAM
+  action are refused when a session is asked for, before STS, on a flat connection and on
+  an organization's second hop.
+- **A write shape does not bring its tier into a ceiling.** When ceilings catch up with
+  the catalogue, a connection saved for reading gains its vendor's shapes and no other
+  permission that changes things.
 - **Six more permissions are no longer offered.** `okta_access_write`,
   `fastly_purge_write`, `github_pulls_review`, `github_pulls_write`,
   `atlassian_jira_issues_write` and `mcp_tools_write` are `hidden` in the room's

@@ -38,6 +38,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from bab import aws_scopes
 from bab.catalogue import Action, Catalogue, Vendor
 from bab.service import models as discovery
 from bab.service.keys import (
@@ -229,6 +230,16 @@ READ_ONLY_CREDENTIALS = (
     "cognito-identity:GetCredentials*", "cognito-identity:GetOpenIdToken*",
     "connect:GetFederationToken", "lightsail:GetBucketAccessKeys", "ec2:GetPasswordData", "appsync:ListApiKeys",
 )
+# Actions whose answer is a credential. A lease is the only credential an agent's call
+# runs on: bab's AWS tools send none of these (tools_aws.py), and no change may name one.
+CREDENTIAL_READS = (
+    "sts:Assume*", "sts:Get*Token", "ecr:GetAuthorizationToken", "ecr-public:GetAuthorizationToken",
+    "codeartifact:GetAuthorizationToken", "redshift:GetClusterCredentials*",
+    "redshift-serverless:GetCredentials", "sso:GetRoleCredentials",
+    "cognito-identity:GetCredentialsForIdentity", "cognito-identity:GetOpenIdToken*",
+    "iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:CreateServiceSpecificCredential",
+    "lightsail:DownloadDefaultKeyPair", "lightsail:GetInstanceAccessDetails",
+)
 
 
 # A level is leased as AWS's own read-only policy, passed to STS by name, with a short
@@ -302,7 +313,9 @@ def policy_arns(permissions: list[Action], partition: str = "aws") -> list[dict]
 def session_policy(permissions: list[Action]) -> dict | None:
     """The inline IAM session policy that narrows the role to the granted permissions.
     Each permission's `extra.iam` lists its IAM actions; a permission without one
-    adds nothing, and if none has one the role's own policy is the only wall. Every
+    adds nothing, and if none has one there is no policy (None): `AwsMinter.mint` then
+    makes no session. A write shape AWS enforces lists its actions in its bind and not
+    under `extra.iam`, so it adds nothing here either: it is a session of its own. Every
     policy carries the data-plane Deny (`data_deny`): a lease is for configuration and listings.
 
     With a level held (`permissions` is then the lease's expanded list) the Allow is AWS's
@@ -327,9 +340,33 @@ def session_policy(permissions: list[Action]) -> dict | None:
         *([{"Sid": "BabAreas", "Effect": "Deny", "NotAction": list(scope), "Resource": "*"}] if scope else [])]}
 
 
+def change_policy(agent: str, integration_id: str, permissions: list[Action], scopes: dict, account: str,
+                  partition: str = "aws") -> dict:
+    """The inline policy of a session for a change: `permissions` is one write shape AWS
+    enforces, and `scopes` the scoped grants of it that are in force, by the shape's name.
+    One statement a grant, written from its scope (`aws_scopes.AwsFamily.policy`), and
+    nothing else: no read rides in the session, so what it can do is what was approved.
+    Anything else is refused in a sentence: more than the one shape, a permission that is
+    not such a shape, a shape with no scope in force."""
+    shaped = [p for p in permissions if p.shape is not None and p.shape.family == aws_scopes.NAME]
+    if len(permissions) != 1 or len(shaped) != 1:
+        raise MintError(f"a session for a change on {integration_id} is made for one change AWS holds to its scope, "
+                        f"not for {', '.join(p.name for p in permissions) or 'nothing'}")
+    shape = shaped[0]
+    docs = [row.get("scope") for row in scopes.get(shape.name) or [] if isinstance(row, dict)]
+    policy = aws_scopes.FAMILY.policy(shape.shape, docs, account, partition)
+    if policy is None:
+        raise MintError(f"{agent} holds {shape.label or shape.name} on {integration_id} with no approved scope in "
+                        "force, so no session is made for it")
+    return policy
+
+
 def policy_text(policy: dict | None) -> str:
     """An inline session policy as STS is sent it. One spelling, so the length that is
-    checked is the length that is sent."""
+    checked is the length that is sent. The policy of a session for a change
+    (`aws_scopes.Policy`) is written with no spaces."""
+    if isinstance(policy, aws_scopes.Policy):
+        return aws_scopes.text(policy)
     return json.dumps(policy) if policy else ""
 
 
@@ -390,12 +427,13 @@ class AwsMinter:
     name = "aws"
 
     def __init__(self, token_source=web_identity_token, assume=None, assume_role=None, list_org_accounts=None,
-                 list_bedrock=None):
+                 list_bedrock=None, list_attached=None):
         self.token_source = token_source
         self.assume = assume or self._assume
         self.assume_role = assume_role or self._assume_role
         self.list_org_accounts = list_org_accounts or self._list_org_accounts
         self.list_bedrock = list_bedrock or self._list_bedrock
+        self.list_attached = list_attached or self._list_attached
 
     @staticmethod
     def _assume(role_arn: str, token: str, name: str, seconds: int, policy: dict | None,
@@ -509,24 +547,49 @@ class AwsMinter:
         token = self.token_source(audience)
         return self.assume(hub_role_arn, token, session_name("bab-", agent), MIN_SECONDS, None)["Credentials"]
 
-    def mint(self, agent, integration_id, spec, permissions, seconds):
+    def mint(self, agent, integration_id, spec, permissions, seconds, scopes=None):
         """`permissions` is what the lease grants, each level with the permissions it covers
         (`Catalogue.expanded`). With a level among them the session is given AWS's own
         ReadOnlyAccess by name (`PolicyArns`) and a short inline policy, on whichever path
         the connection takes; with none, the inline policy alone, as before. On the one-hop
         path a policy longer than STS takes is refused here, in a sentence, and nothing is
-        sent; on an organization's second hop STS decides."""
+        sent; on an organization's second hop STS decides.
+
+        Every session carries an inline policy. Permissions that would make none (not one
+        of them lists an IAM action) are refused here on both paths: a session with no
+        narrowing policy would carry everything the account's role has.
+
+        `scopes` makes it a session for a change: `permissions` is then one write shape,
+        and `scopes` the scoped grants of it in force, `{shape: [{grant, scope, ...}]}`, as
+        the ledger has them now. The inline policy says those scopes and nothing else
+        (`aws_scopes`), no managed policy is named beside it, the session lasts the
+        shortest time STS makes one for, and a policy longer than STS takes is refused
+        here on both paths."""
         audience = str(spec.get("audience") or DEFAULT_AUDIENCE)
         seconds = max(MIN_SECONDS, min(MAX_SECONDS, seconds))
         hub, spoke = str(spec.get("hub_role_arn", "")).strip(), str(spec.get("spoke_role_arn", "")).strip()
         role_arn = spoke if hub and spoke else str(spec.get("role_arn", "")).strip()
         if not _ROLE_ARN.match(role_arn):
             raise MintError(f"integration {integration_id!r} has no IAM role ARN to assume")
-        policy = session_policy(permissions)
-        arns = policy_arns(permissions, role_arn.split(":")[1])
+        partition, account = role_arn.split(":")[1], role_arn.split(":")[4]
+        if scopes is not None:
+            policy, arns, seconds = change_policy(agent, integration_id, permissions, scopes, account, partition), [], \
+                aws_scopes.SESSION_SECONDS
+        else:
+            policy, arns = session_policy(permissions), policy_arns(permissions, partition)
+        if not policy:
+            held = ", ".join(p.name for p in permissions) or "nothing"
+            raise MintError(f"no session is made for {agent} on {integration_id}: what it would carry ({held}) lists no "
+                            "AWS actions, so no session policy would narrow it, and a session with no policy of its own "
+                            "carries everything the account's role has")
         size = len(policy_text(policy))
         log.info("aws session policy for %s on %s: %d characters inline (STS takes %d), %d managed", agent,
                  integration_id, size, POLICY_MAX, len(arns))
+        if size > POLICY_MAX and scopes is not None:
+            count = sum(len(rows) for rows in scopes.values())
+            raise MintError(f"{agent} holds too many approved changes of one kind on {integration_id} for one session: "
+                            f"the {count} in force make a session policy of {size:,} characters and AWS takes "
+                            f"{POLICY_MAX:,}. Revoking one, or asking for one with fewer values in its place, makes it fit")
         # STS states this limit for the one-hop call. For the second hop of an organization's
         # account it states none, so there STS decides and its refusal is said in a sentence.
         if size > POLICY_MAX and not (hub and spoke):
@@ -546,15 +609,83 @@ class AwsMinter:
         creds = resp["Credentials"]
         exp = creds["Expiration"]
         expires = exp.timestamp() if hasattr(exp, "timestamp") else float(exp)
-        if arns:
+        if scopes is not None:
+            note = "session for one approved change: its policy is the scopes in force, and nothing else"
+        elif arns:
             note = "read-only session for the levels held: AWS's ReadOnlyAccess, less data and anything outside them"
         else:
-            note = "session policy narrows to the granted permissions" if policy else "the role's own policy is the wall"
+            note = "session policy narrows to the granted permissions"
         return Minted(
             credential={"aws_access_key_id": creds["AccessKeyId"], "aws_secret_access_key": creds["SecretAccessKey"],
                         "aws_session_token": creds["SessionToken"], "assumed_role_arn": resp["AssumedRoleUser"]["Arn"]},
             expires_at=expires, handle={}, note=note,
         )
+
+    def session_for(self, spec: dict, name: str, policy: dict) -> dict:
+        """A brief session on the connection's role for bab's own use, with no agent behind
+        it, held to `policy`: the way a probe assumes the role (through the hub for an
+        account under an organization), but never without a policy. The credential in a
+        lease's own form, used once and kept nowhere."""
+        if not policy:
+            raise MintError("no session is made without a policy that narrows it")
+        hub, spoke = str(spec.get("hub_role_arn") or "").strip(), str(spec.get("spoke_role_arn") or "").strip()
+        role_arn = spoke if hub and spoke else str(spec.get("role_arn") or "").strip()
+        if not _ROLE_ARN.match(role_arn):
+            raise MintError("the connection names no IAM role to assume")
+        audience = str(spec.get("audience") or DEFAULT_AUDIENCE)
+        if hub and spoke:
+            resp = self.assume_role(self._hub(hub, audience, name.removeprefix("bab-")), spoke, name, MIN_SECONDS, policy,
+                                    str(spec.get("external_id") or "") or None)
+        else:
+            resp = self.assume(role_arn, self.token_source(audience), name, MIN_SECONDS, policy)
+        creds = resp["Credentials"]
+        return {"aws_access_key_id": creds["AccessKeyId"], "aws_secret_access_key": creds["SecretAccessKey"],
+                "aws_session_token": creds["SessionToken"]}
+
+    def carries(self, spec: dict, policy_name: str) -> bool | None:
+        """Whether the connection's role has the managed policy `policy_name` attached: the
+        one that lets it make changes at all. Read with the access the role already has
+        (`iam:ListAttachedRolePolicies` on itself), on a session held to that one action.
+        True or False when AWS answers; None when it cannot be told (the role may not read
+        its own attachments, or AWS did not answer)."""
+        hub, spoke = str(spec.get("hub_role_arn") or "").strip(), str(spec.get("spoke_role_arn") or "").strip()
+        role_arn = spoke if hub and spoke else str(spec.get("role_arn") or "").strip()
+        if not _ROLE_ARN.match(role_arn) or not policy_name:
+            return None
+        policy = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["iam:ListAttachedRolePolicies"], "Resource": [role_arn]}]}
+        try:
+            names = self.list_attached(self.session_for(spec, "bab-changes", policy), role_arn.rsplit("/", 1)[1])
+        except MintError:
+            return None
+        return policy_name in names
+
+    @staticmethod
+    def _list_attached(credential: dict, role_name: str) -> list[str]:
+        """The names of the managed policies attached to a role, as the session sees them."""
+        try:
+            import botocore.session
+            from botocore.exceptions import BotoCoreError, ClientError
+        except ImportError as exc:  # pragma: no cover
+            raise MintError("botocore is not installed; install bab with the [aws] extra") from exc
+        iam = botocore.session.get_session().create_client(
+            "iam", region_name="us-east-1", aws_access_key_id=credential["aws_access_key_id"],
+            aws_secret_access_key=credential["aws_secret_access_key"],
+            aws_session_token=credential["aws_session_token"])
+        names: list[str] = []
+        marker = None
+        try:
+            while True:
+                page = iam.list_attached_role_policies(RoleName=role_name, **({"Marker": marker} if marker else {}))
+                names += [str(p.get("PolicyName") or "") for p in page.get("AttachedPolicies") or []]
+                marker = page.get("Marker") if page.get("IsTruncated") else None
+                if not marker:
+                    return names
+        except ClientError as exc:
+            err = exc.response.get("Error", {})
+            raise MintError(f"AWS refused listing the role's policies: {err.get('Code', 'error')}") from exc
+        except BotoCoreError as exc:
+            raise MintError(f"AWS call failed: {exc}") from exc
 
     def end(self, handle):  # AWS cannot recall a session; the lease length is the revocation.
         return None

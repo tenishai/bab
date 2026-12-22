@@ -67,6 +67,12 @@ class Twice(ValueError):
     """A call names one argument more than once, read whatever its case."""
 
 
+class NoList(ListError):
+    """A connection keeps no list of a dimension's values: its own state, not a vendor's failure."""
+
+    status = 409
+
+
 class NothingLeft(ValueError):
     """A credential narrowed to a scope would be narrowed to nothing: none is made."""
 
@@ -308,6 +314,13 @@ class CarriedFamily:
         return next((key for key in shape.bind.get("credential", {})
                      if not (isinstance(spec.get(key), list) and spec.get(key))), None)
 
+    def unset_why(self, shape: Shape, connection: str, spec: dict) -> str | None:
+        """Why a shape whose credential is made for its scope cannot be asked for on a
+        connection that keeps no list for the scope to be within, or None."""
+        key = self.unset(shape, spec)
+        return (f"{connection} keeps no set of {key} for a change to be within: it is asked for on an agent's own "
+                "set") if key else None
+
     def narrowed(self, spec: dict, pairs: list[tuple[Shape, list[dict]]]) -> tuple[dict, tuple[str, ...]]:
         """The settings a credential is made from, with each one a shape's `credential`
         names taken from the scopes in force: `pairs` is each shape leased with its
@@ -478,8 +491,8 @@ def connection_values(spec: dict, listing: dict, where: str, *, value: str | Non
     connection that keeps none is a `ListError` with the sentence."""
     kept = shapes._dig(spec or {}, listing["key"])
     if not isinstance(kept, list) or not kept:
-        raise ListError(f"{where} keeps no list of them ({listing['key']}): an admin or the agent's owner sets it "
-                        "on the connection first")
+        raise NoList(f"{where} keeps no list of them ({listing['key']}): an admin or the agent's owner sets it "
+                     "on the connection first")
     found: dict[str, str] = {}
     for item in kept:
         name = item.get("name") if isinstance(item, dict) else item
@@ -492,3 +505,28 @@ def connection_values(spec: dict, listing: dict, where: str, *, value: str | Non
     hits = [{"value": name, "label": label} for name, label in found.items()
             if not words or words in name.casefold() or words in label.casefold()]
     return hits[:VALUES_MAX], len(hits) > VALUES_MAX
+
+
+# ---- what the service's routes ask of a family's reader (`SCOPE_READERS`) -------------
+
+def scope_credential(minter: Any, where: str, spec: dict, listing: dict) -> dict:
+    """What a `{from: connection}` list is read with: the connection's own settings.
+    Nothing is made at the vendor and nothing here is a secret."""
+    return dict(spec or {})
+
+
+def scope_values(cat: Any, vendor: str, where: str, agent: str, credential: dict, listing: dict, *,
+                 value: str | None = None, search: str = "", within: str = "") -> Any:
+    """`connection_values`, in the form every family's reader is asked in: `credential`
+    is what `scope_credential` handed back, the connection's settings."""
+    return connection_values(credential, listing, where, value=value, search=search)
+
+
+def vet(checked: Any, action: Any, *, connection: str = "the connection", spec: dict | None = None, **_: Any) -> None:
+    """What only the connection says of a checked request: a shape whose credential is
+    made for its scope is not filed on a row that keeps no list for the scope to be
+    within (`CarriedFamily.unset_why`)."""
+    why = FAMILY.unset_why(action.shape, connection, spec or {})
+    if why:
+        checked.ok = False
+        checked.problems.append({"dimension": None, "sentence": why})

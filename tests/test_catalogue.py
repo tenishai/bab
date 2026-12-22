@@ -348,6 +348,8 @@ def test_the_rooms_first_shape_is_cells_of_named_spreadsheets():
     assert [a.name for a in cat.actions if a.shape and a.shape.family == "rest"] == [
         "okta_group_member_add", "okta_app_assign", "fastly_key_purge", "gworkspace_sheet_write", "gworkspace_doc_write",
         "gworkspace_file_create"]
+    assert [a.name for a in cat.shapes_for("gworkspace")] == ["gworkspace_sheet_write", "gworkspace_doc_write",
+                                                             "gworkspace_file_create"]
     act = cat.action("gworkspace_sheet_write")
     assert (act.tier, act.hidden, act.extra["scopes"]) == ("mutate", False, ["spreadsheets"])
     # It changes what the level before it changed in a sheet, and reads nothing.
@@ -380,7 +382,7 @@ def test_the_rooms_first_shape_is_cells_of_named_spreadsheets():
     ({"shape": {"not": None}}, "shape not must list"),
     ({"shape": {"why": "x"}}, "shape has a key nothing reads: why (it takes say, not, dimensions, bind)"),
     ({"shape": {"dimensions": []}}, "shape dimensions must list at least one thing the change is narrowed by"),
-    ({"shape": {"bind": {"aws": {}}}}, "shape bind must say how a scope holds the permission's rules, under one of: rest"),
+    ({"shape": {"bind": {"telepathy": {}}}}, "shape bind must say how a scope holds the permission's rules, under one of: rest"),
     ({"shape": {"bind": None}}, "shape bind must say how a scope holds"),
     ({"dimension": {"name": "Board"}}, "shape dimensions must each be a mapping with a short lower-case name"),
     ({"dimension": {"about": None}}, "shape dimension board about must say what it is, in one line"),
