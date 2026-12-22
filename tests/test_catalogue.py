@@ -222,7 +222,9 @@ def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offer
     assert hidden["atlassian"] == reads("atlassian") and len(hidden["atlassian"]) == 9
     assert hidden["azure"] == reads("azure") and len(hidden["azure"]) == 16
     # Datadog's twelve reads stay offered one by one beside the level.
-    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian"))
+    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian", "gworkspace"))
+    # A change that is asked for as a scope takes the place of the level that changed files whole.
+    assert hidden["gworkspace"] == ["gworkspace_files_write"]
     assert len(cat.action("datadog_all_read").covers) == 12 and len(cat.action("azure_all_read").covers) == 16
 
 
@@ -280,3 +282,171 @@ def test_azure_is_a_cloud_whose_reads_say_what_they_open_and_none_changes_anythi
         "data platforms, security, observability, cost and account. Metrics and the activity log are included. Stored "
         "data is excluded: secret values, keys, connection strings, environment values, blob contents, database "
         "records and log tables.")
+
+
+# ---- write shapes -------------------------------------------------------------------
+
+def _shaped(shape=None, dimension=None, list_=None, bind=None, rules=None, **action):
+    """A small catalogue with one read and one write shape over it, one thing changed."""
+    write = rules if rules is not None else [
+        {"method": "PUT", "path": "boards/*/cards/{text}", "segment": "^[a-z0-9]+$", "about": "Change a card.",
+         "body": "none"}]
+    listing = {"through": "acme_boards_read", "service": "acme", "path": "boards", "items": "boards", "value": "id",
+               "label": "name", "one": {"path": "boards/*"}, **(list_ or {})}
+    board = {"name": "board", "about": "The boards the agent may change.", "required": True, "max": 2,
+             "values": "listed", "list": listing, "absent": "every board", "example": "b1"}
+    card = {"name": "card", "about": "The cards it may change.", "max": 3, "values": "pattern",
+            "pattern": {"regex": r"^[a-z0-9*-]+$"}, "under": "board", "absent": "any card", "example": "c-1"}
+    if dimension:
+        target = board if dimension.pop("of", "board") == "board" else card
+        for key, value in dimension.items():
+            target.pop(key, None) if value is None else target.__setitem__(key, value)
+    said = {"say": "Change {card} on {board}", "not": ["Any other board."], "dimensions": [board, card],
+            "bind": {"rest": {"path": ["board"], "text": "card", **(bind or {})}}}
+    for key, value in (shape or {}).items():
+        said.pop(key, None) if value is None else said.__setitem__(key, value)
+    return {"resources": ["room", "integration"], "actions": [
+        {"name": "acme_boards_read", "tier": "read", "vendor": "acme",
+         "extra": {"rest": [{"service": "acme", "base": "https://api.acme.example/v1", "allow": ["boards", "boards/*"]}]}},
+        {"name": "acme_card_write", "tier": "mutate", "vendor": "acme", "label": "Change cards",
+         "extra": {"rest": [{"service": "acme", "base": "https://api.acme.example/v1", "write": write}], "shape": said},
+         **action}]}
+
+
+def test_a_write_shape_is_read_with_the_permission_it_is_on():
+    cat = Catalogue.from_dict(_shaped())
+    shape = cat.action("acme_card_write").shape
+    assert cat.action("acme_boards_read").shape is None and [a.name for a in cat.shapes_for("acme")] == ["acme_card_write"]
+    assert (shape.say, shape.nots, shape.family) == ("Change {card} on {board}", ("Any other board.",), "rest")
+    assert shape.bind == {"path": ["board"], "text": "card", "unbounded": [], "body": {}}
+    board, card = shape.dimensions
+    assert (board.name, board.required, board.max, board.values, board.wildcard, board.absent, board.example) == (
+        "board", True, 2, "listed", "", "every board", "b1")
+    assert board.listing == {"through": "acme_boards_read", "service": "acme", "path": "boards", "query": {},
+                             "search": {}, "items": "boards", "value": "id", "label": "name", "keep": {},
+                             "one": {"path": "boards/*", "query": {}, "keep": {}}}
+    assert (card.required, card.values, card.pattern.regex, card.under, card.absent) == (
+        False, "pattern", r"^[a-z0-9*-]+$", "board", "any card")
+    assert card.described() == {"name": "card", "about": "The cards it may change.", "required": False,
+                                "values": "pattern", "max": 3, "wildcard": "refused",
+                                "pattern": {"regex": r"^[a-z0-9*-]+$"}, "under": "board", "when_absent": "any card",
+                                "example": "c-1"}
+
+
+def test_the_rooms_one_shape_is_cells_of_named_spreadsheets():
+    cat = load("catalogues/room.yaml")
+    assert [a.name for a in cat.actions if a.shape] == ["gworkspace_sheet_write"]
+    act = cat.action("gworkspace_sheet_write")
+    assert (act.tier, act.hidden, act.extra["scopes"]) == ("mutate", False, ["spreadsheets"])
+    # It changes what the level before it changed in a sheet, and reads nothing.
+    assert act.extra["rest"] == [cat.action("gworkspace_files_write").extra["rest"][5]]
+    shape = act.shape
+    assert shape.say == "Change cells of {range} in {spreadsheet}" and len(shape.nots) == 4
+    assert [(d.name, d.required, d.max, d.values, d.absent) for d in shape.dimensions] == [
+        ("spreadsheet", True, 3, "listed", "every spreadsheet the agent can edit"),
+        ("range", False, 5, "pattern", "any sheet")]
+    sheet, cells = shape.dimensions
+    assert (sheet.listing["through"], sheet.listing["path"], sheet.listing["one"]["path"]) == (
+        "gworkspace_files_read", "files", "files/*")
+    assert sheet.listing["keep"] == {"capabilities.canEdit": "true"} and sheet.listing["one"]["keep"] == {
+        "mimeType": "application/vnd.google-apps.spreadsheet", "capabilities.canEdit": "true"}
+    assert (cells.pattern.form, cells.under, cells.example) == ("a1", "spreadsheet", "Sheet1!A1:D50")
+    assert shape.bind == {"path": ["spreadsheet"], "text": "range", "body": {},
+                          "unbounded": ["POST spreadsheets/*/values/{text}:append"]}
+
+
+@pytest.mark.parametrize("changed,msg", [
+    ({"tier": "read"}, "shape is for a permission of the mutate tier, not read"),
+    ({"tier": "destroy"}, "shape is for a permission of the mutate tier, not destroy"),
+    ({"global": True}, "shape is for a permission that is not a level and not granted to every agent at once"),
+    ({"shape": {"say": None}}, "shape say must be one plain line of at most 200 characters"),
+    ({"shape": {"say": "Change {card}\non {board}"}}, "shape say must be one plain line"),
+    ({"shape": {"say": "Change {card} on {board} in {room}"}}, "shape say names {room}, which is not a dimension"),
+    ({"shape": {"say": "Change {card} on {board} {"}}, "shape say holds a brace that is not a {dimension}"),
+    ({"shape": {"say": "Change {card}"}}, "shape say must name {board}: every dimension is in the line a reviewer reads"),
+    ({"shape": {"not": []}}, "shape not must list, each in one line, what the change does not open"),
+    ({"shape": {"not": None}}, "shape not must list"),
+    ({"shape": {"why": "x"}}, "shape has a key nothing reads: why (it takes say, not, dimensions, bind)"),
+    ({"shape": {"dimensions": []}}, "shape dimensions must list at least one thing the change is narrowed by"),
+    ({"shape": {"bind": {"aws": {}}}}, "shape bind must say how a scope holds the permission's rules, under one of: rest"),
+    ({"shape": {"bind": None}}, "shape bind must say how a scope holds"),
+    ({"dimension": {"name": "Board"}}, "shape dimensions must each be a mapping with a short lower-case name"),
+    ({"dimension": {"about": None}}, "shape dimension board about must say what it is, in one line"),
+    ({"dimension": {"required": "yes"}}, "shape dimension board required must be true or false"),
+    ({"dimension": {"max": 0}}, "shape dimension board max must be a whole number from 1 to 20"),
+    ({"dimension": {"max": None}}, "shape dimension board max must be a whole number from 1 to 20"),
+    ({"dimension": {"values": "any"}}, "shape dimension board values must be one of listed, enum, pattern"),
+    ({"dimension": {"list": None}}, "shape dimension board says values: listed, so it must say list and neither of the other two"),
+    ({"dimension": {"enum": ["a"]}}, "shape dimension board says values: listed, so it must say list and neither"),
+    ({"dimension": {"of": "card", "pattern": None}}, "shape dimension card says values: pattern, so it must say pattern"),
+    ({"dimension": {"of": "card", "pattern": {"regex": "("}}}, "shape dimension card pattern regex is not a pattern that can be read"),
+    ({"dimension": {"of": "card", "pattern": {"form": "cidr"}}}, "shape dimension card pattern form must be one of a1"),
+    ({"dimension": {"of": "card", "pattern": "^x$"}}, "shape dimension card pattern must be {regex: ...} or {form: ...}"),
+    ({"dimension": {"of": "card", "values": "enum", "pattern": None, "enum": ["a", "a"]}},
+     "shape dimension card enum must list the values it may be, each once, as text"),
+    ({"dimension": {"of": "card", "values": "enum", "pattern": None, "enum": ["a", "b"]}},
+     "shape dimension card example is not one of its own enum"),
+    ({"dimension": {"of": "card", "example": "C 1"}}, "shape dimension card example is not a value its own pattern takes"),
+    ({"dimension": {"example": None}}, "shape dimension board example must be one value it takes"),
+    ({"dimension": {"wildcard": "flagged"}},
+     "shape dimension board takes real values, never a wildcard: wildcard is for a pattern with a regex"),
+    ({"dimension": {"of": "card", "wildcard": "yes"}}, "shape dimension card wildcard must be flagged"),
+    ({"dimension": {"of": "card", "under": "room"}}, "shape dimension card is under 'room', which is not another dimension"),
+    ({"dimension": {"of": "card", "inside": "middle"}}, "shape dimension card inside must be one of prefix, suffix"),
+    ({"dimension": {"of": "card", "absent": None}},
+     "shape dimension card absent must say, in one line, what stands in say when the dimension is left out"),
+    ({"dimension": {"absent": None}}, "shape dimension board absent must say, in one line"),
+    ({"dimension": {"required": False}}, "shape dimensions must hold at least one that is required"),
+    ({"dimension": {"colour": "red"}}, "shape dimension board has a key nothing reads: colour"),
+    # How real values are read.
+    ({"list_": {"through": "acme_card_write"}},
+     "shape dimension board list is read through 'acme_card_write', which is not a read permission of acme"),
+    ({"list_": {"through": "nope"}}, "shape dimension board list is read through 'nope', which is not a read permission"),
+    ({"list_": {"path": "cards"}},
+     "shape dimension board list reads 'cards' on acme, which acme_boards_read does not open"),
+    ({"list_": {"one": {"path": "boards/*/cards/*"}}}, "shape dimension board list one must be {path, query, keep}"),
+    ({"list_": {"one": None}}, "shape dimension board list one must be {path, query, keep}"),
+    ({"list_": {"value": None}}, "shape dimension board list must say value, and may say items and label"),
+    ({"list_": {"search": {"q": "name"}}}, "shape dimension board list search must hold {search} in each value"),
+    ({"list_": {"query": {"q": ["a"]}}}, "shape dimension board list query must be a mapping of query parameters"),
+    ({"list_": {"keep": {"a b": 1}}}, "shape dimension board list keep must be a mapping of a dotted key"),
+    ({"list_": {"page": 2}}, "shape dimension board list takes through, service, path"),
+    ({"list_": {"path": "users/tokens"}}, "shape dimension board list reads 'users/tokens', which is never opened (tokens)"),
+    # How a scope holds the rules.
+    ({"bind": {"path": []}}, "has 1 * in its path and bind.rest.path names 0: every * is pinned by a dimension"),
+    ({"bind": {"path": ["card"]}}, "shape bind.rest.path names card, which must be required and not a pattern"),
+    ({"bind": {"path": ["room"]}}, "shape bind.rest.path names a dimension for each * of a rule's path, in order"),
+    ({"bind": {"text": "board"}}, "shape bind.rest.text names the pattern dimension a rule's {text} must lie within"),
+    ({"bind": {"text": None}}, "shape dimension card narrows nothing: bind.rest says what each dimension holds"),
+    ({"bind": {"unbounded": ["PUT boards/*"]}}, "shape bind.rest.unbounded lists rules of this permission, each as METHOD path"),
+    ({"bind": {"body": {"profile.email": "board"}}}, "shape bind.rest.body.profile.email is never written"),
+    ({"bind": {"body": {"password": "board"}}}, "shape bind.rest.body.password is never written"),
+    ({"bind": {"body": {"owner": "room"}}}, "shape bind.rest.body names a dimension for a dotted key of a rule's body"),
+    ({"bind": {"tools": ["x"]}}, "shape bind.rest takes path, text, unbounded, body and nothing else"),
+    ({"rules": []}, "shape is on a permission with no write rule"),
+    ({"rules": [{"method": "PUT", "path": "boards/*", "segment": "^x$", "about": "x", "body": "none"}]},
+     "shape rule 'PUT boards/*' has no {text} for card to hold"),
+    ({"rules": [{"method": "PUT", "path": "boards/*/keys/{text}", "segment": "^x$", "about": "x", "body": "none"}]},
+     "shape sits on 'boards/*/keys/{text}', which is never opened (keys): no shape may be there"),
+    ({"rules": [{"method": "POST", "path": "users/*/lifecycle/{text}:reset", "segment": "^x$", "about": "x", "body": "none"}]},
+     "which is never opened (lifecycle): no shape may be there"),
+])
+def test_a_shape_the_catalogue_cannot_carry_is_refused_in_one_line(changed, msg):
+    with pytest.raises(CatalogueError) as refused:
+        Catalogue.from_dict(_shaped(**changed))
+    said = str(refused.value)
+    assert said.startswith("action 'acme_card_write': shape ") and msg in said and "\n" not in said
+
+
+def test_a_shape_may_not_read_and_its_a1_form_takes_no_wildcard():
+    raw = _shaped()
+    raw["actions"][1]["extra"]["rest"].append({"service": "acme", "base": "https://api.acme.example/v1", "allow": ["boards"]})
+    with pytest.raises(CatalogueError, match="shape is on a permission that also reads: a shape's extra.rest holds write "
+                                             "rules and nothing else"):
+        Catalogue.from_dict(raw)
+    with pytest.raises(CatalogueError, match="never a wildcard"):
+        Catalogue.from_dict(_shaped(dimension={"of": "card", "pattern": {"form": "a1"}, "example": "S!A1", "wildcard": "flagged"}))
+    # A body value held to a dimension, and a rule that lands past its text: both are carried.
+    cat = Catalogue.from_dict(_shaped(bind={"body": {"list.name": "board"}, "unbounded": ["PUT boards/*/cards/{text}"]}))
+    assert cat.action("acme_card_write").shape.bind == {
+        "path": ["board"], "text": "card", "unbounded": ["PUT boards/*/cards/{text}"], "body": {"list.name": "board"}}

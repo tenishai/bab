@@ -12,6 +12,9 @@ from pathlib import Path
 
 import yaml
 
+from bab import shapes
+from bab.shapes import Shape
+
 log = logging.getLogger(__name__)
 
 TIERS = ("read", "mutate", "destroy")
@@ -53,6 +56,10 @@ class Action:
     level: str = ""
     # Kept for the grants that name it, and no longer offered to a person choosing access.
     hidden: bool = False
+    # A write shape (`extra.shape`, bab/shapes.py), read and checked: the permission is
+    # never granted whole, only for a scope that names what the change is for. None for
+    # any other permission.
+    shape: Shape | None = None
 
     @property
     def gated(self) -> str:
@@ -283,6 +290,10 @@ class Catalogue:
     def for_vendor(self, vendor: str) -> tuple[Action, ...]:
         return tuple(a for a in self.actions if a.vendor == vendor)
 
+    def shapes_for(self, vendor: str) -> tuple[Action, ...]:
+        """The vendor's write shapes: the permissions that are granted for a scope and never whole."""
+        return tuple(a for a in self.actions if a.vendor == vendor and a.shape is not None)
+
     def expanded(self, names) -> tuple[str, ...]:
         """`names` and everything a level among them covers, each once, a level before what
         it covers. This is the one place a level becomes the permissions it stands for:
@@ -355,14 +366,24 @@ class Catalogue:
             hidden = entry.get("hidden", False)
             if not isinstance(hidden, bool):
                 raise CatalogueError(f"action {name!r}: hidden must be true or false")
+            shape = None
+            if "shape" in extra:
+                if covers or level or entry.get("global"):
+                    raise CatalogueError(f"action {name!r}: shape is for a permission that is not a level and not "
+                                         "granted to every agent at once")
+                try:
+                    shape = shapes.parse(tier, extra)
+                except shapes.ShapeError as exc:
+                    raise CatalogueError(f"action {name!r}: shape {exc}") from None
             actions.append(Action(name, tier, entry.get("description", ""), bool(entry.get("global")),
                                   str(entry.get("group", "") or ""), str(entry.get("vendor", "") or ""),
                                   dict(extra), str(entry.get("label", "") or ""), room_default,
-                                  tuple(dict.fromkeys(covers)), level, hidden))
+                                  tuple(dict.fromkeys(covers)), level, hidden, shape))
         names = [a.name for a in actions]
         if len(set(names)) != len(names):
             raise CatalogueError("duplicate action name")
         _check_levels(actions)
+        _check_shapes(actions)
 
         overrides = raw.get("tiers") or {}
         for t in overrides:
@@ -424,6 +445,20 @@ def _check_levels(actions: list[Action]) -> None:
                 raise CatalogueError(f"action {a.name!r}: {a.vendor or 'no vendor'} already has an all level, "
                                      f"{every[a.vendor]!r}")
             every[a.vendor] = a.name
+
+
+def _check_shapes(actions: list[Action]) -> None:
+    """What a shape says of another permission: the read its listed values are read
+    through is a read permission of the same vendor that opens the paths the list names.
+    Anything else is one line."""
+    by_name = {a.name: a for a in actions}
+    for a in actions:
+        if a.shape is None:
+            continue
+        try:
+            shapes.family_of(a.shape).through(a.shape, by_name, a.vendor)
+        except shapes.ShapeError as exc:
+            raise CatalogueError(f"action {a.name!r}: shape {exc}") from None
 
 
 def load(path: str | Path) -> Catalogue:

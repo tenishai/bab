@@ -81,6 +81,7 @@ from bab.service.tools import (
     expanded,
     shown,
 )
+from bab.shapes import ALWAYS_REDACTED, NEVER_OPENED, NEVER_WRITTEN
 
 TIMEOUT_SEC = 30
 # An answer from a vendor is read up to this many bytes and no further.
@@ -111,22 +112,10 @@ TEXT_BYTES = MAX_BYTES
 TEXT_TYPES = ("application/json", "application/xml", "application/yaml", "application/x-yaml")
 
 # ---- what a toolset that is data alone is held to, whatever its catalogue says -----
-# A catalogue is data, and these are not its to change. Path segments that are never
-# opened: where an API keeps credentials, sessions, sign-in factors and admin roles, and
-# where an account's life is changed. A whole segment, in any case: `tokens` is closed,
-# `tokensettings` is another word.
-NEVER_OPENED = ("tokens", "api-tokens", "keys", "secret", "secrets", "credentials", "factors", "sessions",
-                "lifecycle", "roles", "authn", "oauth2", "grants")
-# Keys whose values are never in an answer, by the key's own name and not the end of a
-# longer one: a name is compared in lower case with `_` and `-` left out, so `client_secret`
-# is also `clientSecret`.
-ALWAYS_REDACTED = ("password", "secret", "client_secret", "private_key", "access_token", "refresh_token", "id_token",
-                   "api_key")
-# Keys a body schema may never list, so no rule can let an agent write them: a credential,
-# and under `profile` what a person signs in or recovers an account with. A dotted name is
-# matched at the end of the key's path from the top of the body.
-NEVER_WRITTEN = (*ALWAYS_REDACTED, "credentials", "profile.login", "profile.email", "profile.secondEmail",
-                 "profile.mobilePhone", "profile.primaryPhone")
+# A catalogue is data, and these are not its to change: `NEVER_OPENED` (path segments that
+# are never opened), `ALWAYS_REDACTED` (keys whose values are never in an answer) and
+# `NEVER_WRITTEN` (keys a body schema may never list). They are bab/shapes.py's, since a
+# write shape is held to them when the catalogue is read, and are read from here as before.
 # The methods a write rule may name. DELETE is for a permission of the destroy tier alone.
 WRITE_METHODS = ("POST", "PUT", "PATCH")
 DESTROY_METHODS = ("DELETE",)
