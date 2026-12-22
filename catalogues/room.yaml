@@ -1308,22 +1308,105 @@ actions:
   - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues",
      description: "Create and edit issues, add comments and move issues between statuses"}
 
-  # ---- github: three levels, each a superset of the one before (Read < Review < Open). Each row
+  # ---- github: Read, and two changes that are asked for one scope at a time. Each row
   # names the GitHub App permissions it needs; the minter narrows an installation token to their
   # union (write wins over read per permission) and to the leased integration's `repositories`.
   # `label` is what a console shows; the names stay because grants carry them.
   # `room_default` on Read: the room allows it itself on an agent's own repository set (an agent
-  # is born reading its own repository); every other level, and Read anywhere else, is a reviewer's. ----
+  # is born reading its own repository); every other permission, and Read anywhere else, is a reviewer's.
+  # Review and Open pull requests are kept for the grants that name them and no longer
+  # offered: each is asked for as the shape below it, for the repositories a request names. ----
   - {name: github_repos_read,    tier: read,   vendor: github, group: Repositories,  label: "Read",
      room_default: true,
      description: "Read code, issues, pull requests, checks and workflow runs",
      extra: {permissions: {metadata: read, contents: read, issues: read, pull_requests: read, checks: read, actions: read}}}
   - {name: github_pulls_review,  tier: mutate, vendor: github, group: Pull requests, label: "Review pull requests",
+     hidden: true,
      description: "Comment on, approve or request changes to pull requests",
-     extra: {permissions: {metadata: read, contents: read, issues: read, pull_requests: write, checks: read, actions: read}}}
+     extra: {permissions: &github_review_token {metadata: read, contents: read, issues: read, pull_requests: write, checks: read, actions: read}}}
   - {name: github_pulls_write,   tier: mutate, vendor: github, group: Pull requests, label: "Open pull requests",
+     hidden: true,
      description: "Create branches and commits and open pull requests",
-     extra: {permissions: {metadata: read, contents: write, issues: read, pull_requests: write, checks: read, actions: read}}}
+     extra: {permissions: &github_open_token {metadata: read, contents: write, issues: read, pull_requests: write, checks: read, actions: read}}}
+  # WRITE SHAPES ON A CARRIED SERVER (`bind.carried`, bab/carried.py): the tools of GitHub's
+  # own MCP server a scope opens, each with its `owner` and `repo` held to the repositories
+  # the scope names. `repo` is listed from the agent's own repository set, as the row keeps
+  # it (`list: {from: connection}`). `credential` says the token itself is made for the
+  # scope: a call a scope opens is sent with an installation token for the repositories the
+  # agent's scopes of that shape name and the permissions the shape needs, so GitHub holds
+  # the scope too, and the token a read is sent with is the one it always was. `whole`
+  # names the permissions that open the same tools without a scope, for a grant made
+  # before the shape. The tools are named as GitHub's server lists them.
+  - name: github_pulls_review_in
+    tier: mutate
+    vendor: github
+    group: Pull requests
+    label: "Review pull requests in a repository"
+    description: "Comment on and review pull requests in the repositories a request names"
+    extra:
+      permissions: *github_review_token
+      shape:
+        say: "Comment on and review pull requests in {repo}"
+        not:
+          - "Any other repository."
+          - "Branches, commits and files: no code is changed, and no pull request is opened, merged or closed."
+          - "Repository settings, secrets, workflows, releases and who has access."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: repo
+            about: "The repositories the agent may comment and review in, each as owner/name, from the agent's own
+              repository set on the connection."
+            required: true
+            max: 3
+            absent: "every repository in the agent's set"
+            values: listed
+            list: {from: connection, key: repositories}
+            example: "acme/acme-infra"
+        bind:
+          carried:
+            whole: [github_pulls_review, github_pulls_write]
+            credential: {repositories: repo}
+            tools:
+              add_issue_comment: &github_in_repo
+                hold:
+                  - {arguments: [owner, repo], join: "/", dimension: repo, fold: true}
+              pull_request_review_write: *github_in_repo
+  - name: github_pulls_open_in
+    tier: mutate
+    vendor: github
+    group: Pull requests
+    label: "Open pull requests in a repository"
+    description: "Create branches and commits and open and update pull requests in the repositories a request names"
+    extra:
+      permissions: *github_open_token
+      shape:
+        say: "Create branches and commits and open pull requests in {repo}"
+        not:
+          - "Any other repository."
+          - "Merging a pull request, deleting a file, and making or forking a repository."
+          - "Workflow files, repository settings, secrets, releases and who has access."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: repo
+            about: "The repositories the agent may push branches and commits to and open pull requests in, each as
+              owner/name, from the agent's own repository set on the connection."
+            required: true
+            max: 3
+            absent: "every repository in the agent's set"
+            values: listed
+            list: {from: connection, key: repositories}
+            example: "acme/acme-infra"
+        bind:
+          carried:
+            whole: [github_pulls_write]
+            credential: {repositories: repo}
+            tools:
+              create_branch: *github_in_repo
+              create_or_update_file: *github_in_repo
+              push_files: *github_in_repo
+              create_pull_request: *github_in_repo
+              update_pull_request: *github_in_repo
+              update_pull_request_branch: *github_in_repo
 
   # ---- okta: three permissions, each with what it opens to bab's `okta` toolset (`rest`).
   # An entry is gcp's (`service`, `base`, `allow`, `examples`) with the host written as the

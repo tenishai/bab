@@ -223,7 +223,8 @@ def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offer
     assert hidden["atlassian"] == reads("atlassian") and len(hidden["atlassian"]) == 9
     assert hidden["azure"] == reads("azure") and len(hidden["azure"]) == 16
     # Datadog's twelve reads stay offered one by one beside the level.
-    whole = {"gworkspace": ["gworkspace_files_write"], "okta": ["okta_access_write"], "fastly": ["fastly_purge_write"]}
+    whole = {"gworkspace": ["gworkspace_files_write"], "okta": ["okta_access_write"], "fastly": ["fastly_purge_write"],
+             "github": ["github_pulls_review", "github_pulls_write"]}
     assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian", *whole))
     # A change that is asked for as a scope takes the place of the permission that changed things whole.
     assert {v: hidden[v] for v in whole} == whole

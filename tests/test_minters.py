@@ -1206,15 +1206,21 @@ def test_github_minter_signs_a_real_app_jwt():
 
 def test_github_is_three_nested_levels_with_labels():
     """Read < Review < Open: each level's app permissions are a superset of the one before, the
-    two mutate rows are the only writes, and every row carries a label for the console."""
+    mutate rows are the only writes, and every row carries a label for the console. The two
+    changes that are asked for one scope at a time need the app permissions of the level each
+    took the place of, and no more."""
     cat = catalogue.load("catalogues/room.yaml")
     rows = {a.name: a for a in cat.for_vendor("github")}
-    assert list(rows) == ["github_repos_read", "github_pulls_review", "github_pulls_write"]
+    assert list(rows) == ["github_repos_read", "github_pulls_review", "github_pulls_write", "github_pulls_review_in",
+                          "github_pulls_open_in"]
     perms = {n: a.extra.get("permissions") for n, a in rows.items()}
     assert all(perms.values()), perms
     assert all("metadata" in p for p in perms.values()), "every token must be able to read repository metadata"
     writes = {n for n, p in perms.items() if any(v != "read" for v in p.values())}
-    assert writes == {"github_pulls_review", "github_pulls_write"}
+    assert writes == {"github_pulls_review", "github_pulls_write", "github_pulls_review_in", "github_pulls_open_in"}
+    assert perms["github_pulls_review_in"] == perms["github_pulls_review"]
+    assert perms["github_pulls_open_in"] == perms["github_pulls_write"]
+    rows = {n: a for n, a in rows.items() if not a.shape}
     assert perms["github_repos_read"] == {"metadata": "read", "contents": "read", "issues": "read", "pull_requests": "read",
                                           "checks": "read", "actions": "read"}
     assert perms["github_pulls_review"] == {**perms["github_repos_read"], "pull_requests": "write"}
