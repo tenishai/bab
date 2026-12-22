@@ -14,6 +14,12 @@ The last part is such a vendor whose token a minter of its own makes for each le
 (`lease`): its hosts named whole, free text as one segment of a path (`{text}`), an
 answer that is text, and a body value that is one of several plain kinds.
 tests/test_tools_gworkspace.py holds a real vendor's rows on the wire.
+
+The end is what a profile may switch on, each off unless it says so: a query key that
+starts with `$`, a next page named by an address in the answer, hosts named whole beside a
+key for the connection, paths read in any case, keys left out of every answer, and what is
+never opened looked for in the whole path of an address. Each is held both ways: what it
+does for the profile that says it, and that a profile which does not is as it was.
 """
 
 import dataclasses
@@ -1221,3 +1227,218 @@ def test_text_and_start_are_not_arguments_of_a_vendor_whose_rows_use_neither(mon
                 lease=lambda where, fresh=False: lease, held=lambda vendor: [row])
     assert json.loads(rest.read(profile, call)) == {"items": [{"id": "p1"}], "count": 1}
     assert str(vendor.sent[-1].url) == "https://room.acme.example/v2/people?limit=20"
+
+
+# ---- what a profile may switch on, each off unless it says so -----------------------
+
+SWITCHES = {"exact_hosts": (), "never_whole": False, "redact": (), "dollar_query": False, "loose_paths": False,
+            "page_next": ""}
+WHOLE = "https://api.acme.example/v1/orgs/{org}"
+# Acme again, with every switch on: its hosts named whole, and its own words for the rest.
+ZED = dataclasses.replace(
+    ACME, hosts=(), exact_hosts=("api.acme.example",), dollar_query=True, loose_paths=True, never_whole=True,
+    redact=("env.value", "password"), page_next="nextLink", never_query=("as_user", "$expand"),
+    never_data=(), never_credential=(), never_credential_ends=(), never_open=("**/vaults/*/items", "runcommands"),
+    post_verbs=(), page_token="", shorten="ask for a smaller page with $top")
+
+
+def switched(*entries) -> Catalogue:
+    return acme(*(entries or ({"service": "directory", "base": WHOLE, "allow": ["users", "Users/*", "vaults/*"],
+                               "query": {"api-version": "2024-01-01", "$select": "id,name"}},)))
+
+
+def test_every_switch_is_off_for_a_profile_that_does_not_say_it_and_for_every_vendor_there_was():
+    cat = catalogue.load("catalogues/room.yaml")
+    made = [tools_gcp.GCP, ACME]
+    for vendor in ("okta", "fastly", "gworkspace"):
+        rest.toolset_for(cat, vendor)
+        made.append(next(p for p, (read, _) in rest._parsed.items() if read is cat and p.vendor == vendor))
+    assert [p.vendor for p in made] == ["gcp", "acme", "okta", "fastly", "gworkspace"]
+    for profile in made:
+        assert {name: getattr(profile, name) for name in SWITCHES} == SWITCHES, profile.vendor
+    assert {f.name: f.default for f in dataclasses.fields(rest.Profile) if f.name in SWITCHES} == SWITCHES
+
+
+@pytest.mark.parametrize("changed,says", [
+    ({"hosts": (".acme.example",)}, "exact_hosts are whole host names"),
+    ({"exact_hosts": ("localhost",)}, "exact_hosts are whole host names"),
+    ({"exact_hosts": (".acme.example",)}, "exact_hosts are whole host names"),
+    ({"tie_field": ""}, "exact_hosts are whole host names"),
+    ({"fixed_hosts": ("api.acme.example",), "tie_field": ""}, "fixed_hosts are whole host names"),
+    ({"redact": ("Env.Value",)}, "redact lists key names, or the dotted end of a key path, in lower case"),
+    ({"redact": ("a b",)}, "redact lists key names"),
+    ({"never_query": ("$Expand",)}, "written in lower case"),
+])
+def test_a_switch_that_is_said_wrongly_is_refused_when_the_profile_is_made(changed, says):
+    with pytest.raises(ValueError, match=says):
+        dataclasses.replace(ZED, **changed)
+
+
+def test_hosts_named_whole_take_a_base_on_one_of_them_and_still_hold_a_call_to_its_connection():
+    found = rest.rules(ZED, switched())
+    entry = found["acme_directory_read"][0]
+    assert entry.query == (("api-version", "2024-01-01"), ("$select", "id,name"))
+    # A name before the host, a name after it, a port and another host are each not the host.
+    for base in ("https://eu.api.acme.example/v1/orgs/{org}", "https://api.acme.example.net/v1/orgs/{org}",
+                 "https://api.acme.example:8443/v1/orgs/{org}", "https://acme.example/v1/orgs/{org}",
+                 "http://api.acme.example/v1/orgs/{org}"):
+        with pytest.raises(ToolsetError) as exc:
+            rest.rules(ZED, switched({"service": "directory", "base": base, "allow": ["users"]}))
+        assert str(exc.value) == ("acme_directory_read extra.rest[0] base must be https on api.acme.example, with a "
+                                  "plain path and no query")
+    # The placeholder is still what holds a call to its connection, and the lease is still tied to it.
+    with pytest.raises(ToolsetError, match="does not hold a call to the org it is for"):
+        rest.rules(ZED, switched({"service": "directory", "base": "https://api.acme.example/v1", "allow": ["users"]}))
+    row = {"id": "acme-prod"}
+    lease = rest.Lease(ZED, calling([{"credential": {"acme_token": "tok-1", "acme_org": "org-77"}}]), row, "org-77")
+    assert rest._address(ZED, entry, lease, "users") == "https://api.acme.example/v1/orgs/org-77/users"
+    with pytest.raises(Failed, match="is for another org than the room's row names$"):
+        rest.Lease(ZED, calling([{"credential": {"acme_token": "tok-1", "acme_org": "org-78"}}]), row, "org-77")
+    # A base that is not on one of them is not sent to, whatever was read when the catalogue was.
+    with pytest.raises(Failed, match="names a base for directory that is not on an Acme host"):
+        rest._address(ZED, dataclasses.replace(entry, base="https://eu.api.acme.example/v1"), lease, "users")
+
+
+def test_a_query_key_may_start_with_a_dollar_only_for_a_profile_that_says_so():
+    assert rest._asked(ZED, {"query": {"$filter": "name eq 'a'", "$top": 5, "api-version": "2024-01-01"}}) == [
+        ("$filter", "name eq 'a'"), ("$top", "5"), ("api-version", "2024-01-01")]
+    for key in ("$", "$$top", "$1", "top$", "$to p"):
+        with pytest.raises(Invalid, match="a query key is a parameter name as the Acme API spells it"):
+            rest._asked(ZED, {"query": {key: 1}})
+    entry = rest.rules(ZED, switched())["acme_directory_read"][0]
+    assert rest.settled(ZED, [("$top", "5")], entry, "directory", "org-77") == [
+        ("$top", "5"), ("api-version", "2024-01-01"), ("$select", "id,name")]
+    # What the room sets a call cannot change, and what is never sent is refused in any case.
+    for pairs, says in (([("$SELECT", "password")], "the query key $SELECT is set by the room on directory and a call cannot change it"),
+                        ([("API-Version", "2015-01-01")], "the query key API-Version is set by the room on directory and a call cannot change it"),
+                        ([("$Expand", "userData")], "the query key $Expand is never sent to Acme; no permission in the room allows it")):
+        with pytest.raises(Refused) as exc:
+            rest.settled(ZED, pairs, entry, "directory", "org-77")
+        assert str(exc.value) == says
+    with pytest.raises(ToolsetError, match="query must be a mapping of query parameters the tool sets itself"):
+        rest.rules(ZED, switched({"service": "directory", "base": WHOLE, "allow": ["users"], "query": {"$expand": "x"}}))
+    # A profile that does not say so takes no such key: from an agent, or from its catalogue.
+    with pytest.raises(Invalid, match="a query key is a parameter name as the Acme API spells it"):
+        rest._asked(ACME, {"query": {"$top": 5}})
+    with pytest.raises(Invalid, match="a query key is a parameter name as the Google API spells it"):
+        rest._asked(tools_gcp.GCP, {"query": {"$filter": "x"}})
+    for raw in ({"query": {"$select": "id"}}, {"examples": [{"path": "users", "query": {"$top": 5}}]}):
+        with pytest.raises(ToolsetError):
+            rest.rules(ACME, acme({**DIRECTORY, **raw}))
+    assert rest.rules(ZED, switched({"service": "directory", "base": WHOLE, "allow": ["users"],
+                                     "examples": [{"path": "users", "query": {"$top": 5}}]}))
+
+
+def test_a_path_is_opened_in_any_case_only_for_a_profile_whose_vendor_reads_it_so():
+    held = ["acme_directory_read"]
+    found = rest.rules(ZED, switched())
+    for path in ("users", "USERS", "users/Ada", "USERS/ada", "Vaults/v1"):
+        assert rest.opened(ZED, found, held, "directory", path, "org-77") is not None, path
+    assert rest.opened(ZED, found, held, "directory", "users/a/b", "org-77") is None
+    strict = dataclasses.replace(ZED, loose_paths=False)
+    found = rest.rules(strict, switched())
+    assert [path for path in ("users", "USERS", "users/Ada", "Users/ada", "Vaults/v1")
+            if rest.opened(strict, found, held, "directory", path, "org-77")] == ["users", "Users/ada"]
+    # Acme as it was, and Google Cloud: a path in another case is not the path.
+    assert rest.opened(ACME, rest.rules(ACME, acme()), held, "directory", "Users", "org-77") is None
+    cat = catalogue.load("catalogues/room.yaml")
+    assert tools_gcp.opened(tools_gcp.rules(cat), ["gcp_compute_read"], "compute", "Zones", "my-project-1234") is None
+
+
+def test_keys_a_profile_names_are_left_out_of_every_answer_by_the_end_of_their_path():
+    entry = dataclasses.replace(rest.rules(ZED, switched())["acme_directory_read"][0], redact=("token",))
+    answer = {"value": [{"name": "web", "env": [{"name": "A", "value": "hunter2"}], "sku": {"value": "S1"},
+                         "adminPassword": "hunter2", "Env": {"Value": "hunter2"}, "token": "t"}], "count": {"value": 1}}
+    assert rest.veiled(ZED, entry, answer) == {
+        "value": [{"name": "web", "env": [{"name": "A", "value": rest.REDACTED}], "sku": {"value": "S1"},
+                   "adminPassword": rest.REDACTED, "Env": {"Value": rest.REDACTED}, "token": rest.REDACTED}],
+        "count": {"value": 1}}
+    # A profile that names none leaves an answer as its entry does, as before.
+    plain = dataclasses.replace(ZED, redact=())
+    assert rest.veiled(plain, dataclasses.replace(entry, redact=()), answer) is answer
+    assert rest.veiled(plain, entry, answer)["value"][0] == {**answer["value"][0], "token": rest.REDACTED}
+    assert rest.veiled(ACME, rest.rules(ACME, acme())["acme_directory_read"][0], {"credentials": 1, "password": 2}) == {
+        "credentials": rest.REDACTED, "password": 2}
+
+
+def test_what_is_never_opened_is_looked_for_in_the_whole_path_of_an_address_for_a_profile_that_says_so():
+    deep = {"service": "directory", "base": f"{WHOLE}/vaults", "allow": ["*", "*/items"]}
+    with pytest.raises(ToolsetError, match="allow '\\*/items' names a call that is never sent"):
+        rest.rules(ZED, switched(deep))
+    found = rest.rules(ZED, switched({**deep, "allow": ["*", "*/**"]}))
+    entry = found["acme_directory_read"][0]
+    assert rest._never_kind(ZED, "v1/items", entry.base) == "closed"
+    assert rest._never_kind(ZED, "v1/ITEMS", entry.base) == "closed" and rest._never_kind(ZED, "v1/items") is None
+    assert rest._never_kind(ZED, "v1/notes", entry.base) is None
+    with pytest.raises(Refused) as exc:
+        rest.never(ZED, "directory", "v1/items", entry.base)
+    assert str(exc.value) == "directory v1/items is closed on Acme whatever a permission says; no permission in the room allows it"
+    # Why a call is not opened says it is closed, under whichever base the service has.
+    said = rest.not_opened(ZED, {"acme_directory_read": (dataclasses.replace(entry, allow=("*",)),)}, "acme-prod",
+                           ["acme_directory_read"], "directory", "v1/items", "org-77")
+    assert str(said) == str(exc.value)
+    # An example under such a base is held to it too.
+    with pytest.raises(ToolsetError, match="example 'v1/items' is not a path its own entry opens"):
+        rest.rules(ZED, switched({**deep, "allow": ["*", "*/**"], "examples": [{"path": "v1/items"}]}))
+    # A profile that does not say so looks in the path a call names and no further, as before.
+    part = dataclasses.replace(ZED, never_whole=False)
+    assert rest.rules(part, switched(deep)) and rest._never_kind(part, "v1/items", entry.base) is None
+    assert rest._never_kind(ACME, "ada/secret", "https://api.acme.example/v1/users") == "credential"
+    assert rest._never_kind(ACME, "ada", "https://api.acme.example/v1/tokens") is None
+
+
+HERE = "https://api.acme.example/v1/orgs/org-77/users"
+
+
+@pytest.mark.parametrize("link", [
+    "https://evil.example/v1/orgs/org-77/users?$skiptoken=abc",
+    "http://api.acme.example/v1/orgs/org-77/users?$skiptoken=abc",
+    "https://api.acme.example:8443/v1/orgs/org-77/users?$skiptoken=abc",
+    "https://user@api.acme.example/v1/orgs/org-77/users?$skiptoken=abc",
+    "https://api.acme.example.evil.example/v1/orgs/org-77/users?$skiptoken=abc",
+    "https://api.acme.example/v1/orgs/org-78/users?$skiptoken=abc",
+    "https://api.acme.example/v1/orgs/org-77/users/ada/tokens?$skiptoken=abc",
+    "https://api.acme.example/v1/orgs/org-77/users/../../org-78/users?$skiptoken=abc",
+    "https://api.acme.example/v1/orgs/org-77/users?$skiptoken=abc&$expand=userData",
+    "https://api.acme.example/v1/orgs/org-77/users?$skiptoken=abc&as_user=root",
+    "https://api.acme.example/v1/orgs/org-77/users?$skiptoken=abc&$skiptoken=def",
+    "https://api.acme.example/v1/orgs/org-77/users?a b=1",
+    "https://api.acme.example/v1/orgs/org-77/users?$skiptoken=abc#frag",
+    "https://api.acme.example/v1/orgs/org-77/users?$skiptoken=" + "a" * (rest.QUERY_VALUE_MAX + 1),
+    "https://api.acme.example/v1/orgs/org-77/users",
+    "https://api.acme.example/v1/orgs/org-77/users?api-version=2024-01-01",
+    "//api.acme.example/v1/orgs/org-77/users?$skiptoken=abc",
+    "", None, 7, {"href": HERE},
+])
+def test_a_next_page_at_any_address_but_the_calls_own_is_not_used(link):
+    assert rest.next_query(ZED, link, HERE, ("api-version",)) is None
+    said = rest.paged(ZED, {"value": [1], "nextLink": link}, HERE, ("api-version",))
+    if link:
+        assert said == {"more": "Acme names a next page at another address than this call's, so it is not read; "
+                                "ask for a smaller page with $top", "value": [1]}
+    else:
+        assert said == {"value": [1]}
+
+
+def test_the_next_page_is_the_query_of_the_calls_own_address_and_the_address_is_never_called(monkeypatch):
+    link = "https://API.acme.example/V1/orgs/org-77/Users?api-version=2024-01-01&%24skiptoken=a%2Bb%3D&$filter=name%20eq%20'a'"
+    assert rest.next_query(ZED, link, HERE, ("api-version",)) == {"$skiptoken": "a+b=", "$filter": "name eq 'a'"}
+    assert rest.next_query(ZED, link, HERE) == {"api-version": "2024-01-01", "$skiptoken": "a+b=", "$filter": "name eq 'a'"}
+    # `next` comes first, so an answer cut for length still names the page after.
+    said = rest.paged(ZED, {"value": [1, 2], "nextLink": link}, HERE, ("api-version",))
+    assert list(said) == ["next", "value"] and said["next"] == {"$skiptoken": "a+b=", "$filter": "name eq 'a'"}
+    assert rest.paged(ZED, {"value": [1]}, HERE) == {"value": [1]} and rest.paged(ZED, [1], HERE) == [1]
+    # A path in another case is the call's own only for a vendor that reads paths so.
+    assert rest.next_query(dataclasses.replace(ZED, loose_paths=False), link, HERE) is None
+    # What it holds is sent like any query an agent writes: to the base, with what the room sets.
+    vendor = Vendor(httpx.Response(200, json={"value": []}))
+    monkeypatch.setattr(rest, "TRANSPORT", httpx.MockTransport(vendor))
+    entry = rest.rules(ZED, switched())["acme_directory_read"][0]
+    pairs = rest.settled(ZED, rest._asked(ZED, {"query": said["next"]}), entry, "directory", "org-77")
+    rest._send(ZED, "GET", HERE, pairs, "tok-1", None)
+    assert str(vendor.sent[0].url.copy_with(query=None)) == HERE
+    assert list(vendor.sent[0].url.params.multi_items()) == [
+        ("$skiptoken", "a+b="), ("$filter", "name eq 'a'"), ("api-version", "2024-01-01"), ("$select", "id,name")]
+    # A profile that names no such key leaves an answer as it is: Google's token stays where it was.
+    answer = {"items": [1], "nextPageToken": "t", "nextLink": "https://evil.example/x?a=1"}
+    assert rest.paged(tools_gcp.GCP, answer, HERE) is answer and rest.paged(ACME, answer, HERE) is answer
