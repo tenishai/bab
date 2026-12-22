@@ -675,6 +675,10 @@ def _and(names: Iterable[str]) -> str:
 
 def said(shape: Shape, doc: dict) -> str:
     """The shape's `say` line for one scope, with a label where a list gave one."""
+    own = getattr(FAMILIES.get(shape.family), "said", None)
+    line = own(shape, doc) if own is not None else None
+    if line:
+        return line  # a family whose line is made from the scope itself, not from `say`
     where, labels = _mapping(doc.get("where")), _mapping(doc.get("labels"))
     line = shape.say
     for d in shape.dimensions:
@@ -968,3 +972,8 @@ def shown(action: Any, doc: Any) -> dict:
         return {"said": "", "opens": [], "does_not_open": []}
     return {"said": said(shape, doc), "opens": family_of(shape).opens(action.extra, shape, doc),
             "does_not_open": list(shape.nots)}
+
+
+# Families that live in a module of their own name themselves in `FAMILIES` when they are
+# read. Here, at the end: each reads this module.
+import bab.aws_scopes  # noqa: F401

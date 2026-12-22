@@ -12,8 +12,8 @@ AccessDenied:
 
 - reading data (an object's bytes, a secret's value, a table's rows) is not sent:
   the minter's own deny lists, `DATA_PLANE_DENY` and `READ_ONLY_DATA`;
-- an action that returns a credential is not sent (`CREDENTIAL_READS` here and the
-  minter's `READ_ONLY_CREDENTIALS`);
+- an action that returns a credential is not sent (the minter's `CREDENTIAL_READS` and
+  `READ_ONLY_CREDENTIALS`);
 - an action that is not a read is sent only when the lease holds a permission above
   the read tier;
 - a lease is used only when its permissions carry IAM actions, or one of them is a level,
@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from bab.service.minters import (
+    CREDENTIAL_READS,
     DATA_PLANE_DENY,
     READ_ONLY_CREDENTIALS,
     READ_ONLY_DATA,
@@ -70,15 +71,6 @@ _ACTION_RE = re.compile(r"^[A-Z][A-Za-z0-9]{2,80}$")
 _REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-[0-9]$")
 _ASSUMED_RE = re.compile(r"^arn:aws[a-z-]*:sts::([0-9]{12}):assumed-role/([^/]+)/(.+)$")
 
-# Actions whose answer is a credential. A lease is the only credential an agent's call runs on.
-CREDENTIAL_READS = (
-    "sts:Assume*", "sts:Get*Token", "ecr:GetAuthorizationToken", "ecr-public:GetAuthorizationToken",
-    "codeartifact:GetAuthorizationToken", "redshift:GetClusterCredentials*",
-    "redshift-serverless:GetCredentials", "sso:GetRoleCredentials",
-    "cognito-identity:GetCredentialsForIdentity", "cognito-identity:GetOpenIdToken*",
-    "iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:CreateServiceSpecificCredential",
-    "lightsail:DownloadDefaultKeyPair", "lightsail:GetInstanceAccessDetails",
-)
 # What a read is called. Checked as a prefix of the API operation name.
 READ_VERBS = (
     "Describe", "List", "Get", "BatchGet", "BatchDescribe", "Lookup", "Search", "Check", "Estimate",
