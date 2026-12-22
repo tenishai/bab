@@ -121,10 +121,11 @@ permissions of the same vendor; `level` says which kind it is:
 - A ceiling that carries the read tier gains the levels when the service
   starts, as it gains any read a release adds.
 
-In `catalogues/room.yaml`: AWS and Google Cloud have Full read access and
-seven areas (Compute, Networking, Data platforms, Security, Observability,
-Cost, Account); Atlassian has Full read access, Jira and Confluence; Datadog
-and Azure have Full read access. Vertex AI model use is covered by no level.
+In `catalogues/room.yaml`: AWS, Google Cloud and Azure have Full read access
+and seven areas (Compute, Networking, Data platforms, Security,
+Observability, Cost, Account); Atlassian has Full read access, Jira and
+Confluence; Datadog has Full read access. Vertex AI model use is covered by
+no level.
 
 ### Objects
 
@@ -212,7 +213,7 @@ principal the vendor trusts.
 |---|---|---|---|
 | AWS | `AssumeRoleWithWebIdentity` into the account's `KoboAccess-Role`, trust = bab's own cloud identity, `RoleSessionName=bab-<agent>` (that API takes no SourceIdentity) | a session policy built from the granted permissions. With a level held, AWS's own `ReadOnlyAccess` is named on the call (`PolicyArns`) beside a short inline policy: the Deny on reading data always, a Deny of every service outside the areas when the levels held are areas alone, and an Allow only for a write or a read still held by its own name. The inline policy then does not grow with what a level covers; one longer than STS takes (2,048 characters) is refused before STS is asked, in a sentence | 1 h (role max) |
 | Google Cloud (built, 0.4.15) | an access token for bab's own service account from the metadata server (the admin grants it the role pack on the project, folder or organization: no federation step), or `generateAccessToken` on the connection's `service_account` when one is named. With `BAB_GCP_AGENT_ACCOUNT` set, that request goes through the agent's own service account (`delegates`), so Cloud Audit Logs name the agent on every call; see below | bab's check only; the token carries the identity's roles (no session policy on this cloud), and the lease note says so | 1 h, or the metadata token's own expiry when shorter |
-| Azure | workload identity federation client assertion | bab's check only | about 1 h |
+| Azure (built) | one exchange with Microsoft Entra: bab shows its own Google identity token, made for Entra's exchange audience (`api://AzureADTokenExchange`), as the client assertion of the connection's app registration, and Entra answers with an access token for Azure Resource Manager. The app registration trusts that identity by a federated credential (issuer, subject and audience from `GET /identity/azure`) and is assigned Reader on a management group or on one subscription. No secret is sent or kept | bab's check only; the token carries the app registration's role, so it is leased to bab's own tools alone (`BAB_TOOLS=azure`) and to no other caller | 1 h |
 | GitHub | App installation token | `permissions` and `repositories` narrowing on the token request | 1 h |
 | Datadog | a **scoped application key**: one per agent, kept across leases, where bab has a key store; else one per lease, deleted at expiry | the key's own `scopes` | the lease is an hour; bab deletes the key when the agent's access changes |
 | Amplitude (built) | client-credentials exchange of the connection's service account at Amplitude's token endpoint for its region (`us`, `eu`), scope read only | the token's scope; the gateway holds the agent to its grant | the token's own life less a minute, an hour at most |
@@ -423,7 +424,7 @@ agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Four are modules: `aws`, `gcp`, `k8s` and `github-clone`. One more is there for each vendor whose API the catalogue describes: `okta`, `gworkspace` and `fastly` in `catalogues/room.yaml` |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Five are modules: `aws`, `gcp`, `azure`, `k8s` and `github-clone`. One more is there for each vendor whose API the catalogue describes: `okta`, `gworkspace` and `fastly` in `catalogues/room.yaml` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 | `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
@@ -501,6 +502,31 @@ permissions an agent holds. So the catalogue says what each permission opens
 (`extra.rest`: the service, its address, the paths), and the toolset sends a
 call only when a permission the lease grants opens it. A catalogue whose
 `extra.rest` cannot be used stops the start with one line.
+
+The `azure` toolset is the same engine with Azure's profile. An Azure
+connection is a management group with subscriptions under it, or one
+subscription; a lease is a token for the connection's app registration, the
+same whichever permissions an agent holds, and it is used by these tools
+alone: `POST /leases` and `POST /leases/for-agent` answer 409 for it. It has
+five tools: `subscriptions` (what the agent holds, and what each permission
+opens), `read` (one GET, one page, on a service and path a permission the
+agent holds opens; the catalogue sets each entry's `api-version`), `query`
+(one Azure Resource Graph query, the one POST), `metrics` and `activity`
+(Azure Monitor metrics of a resource and the subscription's activity log,
+inside a window the tool sets). Nothing is changed at Azure. Whatever the
+catalogue says, the toolset opens no path where a service keeps or hands
+back credentials or stored values (secrets, keys, a deployment's parameters,
+an Automation account's variables, run commands, log tables), sends no
+`$expand`, and leaves passwords, secrets, keys, connection strings, user
+data and environment values out of every answer. A Resource Graph query is
+one statement that starts with a table the agent's permissions read, reads
+no other table but one they read, and names no key whose value is never
+shown; resources whose properties are stored values, such as container
+groups, are left out of it. An answer that names a next page is followed
+only at the call's own address. Its card is in `GET /tools/cards` once
+there is an Azure connection and bab has a Google identity to sign in with.
+Log Analytics tables and the Cost Management query are opened by no
+permission.
 
 The `okta` toolset has no module. The catalogue says what Okta's API is like
 (`vendors.okta.rest`: how the token is sent, which hosts are Okta's, how a
