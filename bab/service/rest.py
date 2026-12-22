@@ -67,6 +67,7 @@ from typing import Any
 
 import httpx
 
+from bab import shapes
 from bab.catalogue import AUTH_HEADERS, Catalogue
 from bab.service.tools import (
     OUTPUT_CAP,
@@ -2230,11 +2231,96 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     return lease.ask(once)
 
 
-def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
-    """The toolset of a vendor whose API the catalogue describes (`vendors.<vendor>.rest`),
-    made from that and from what each of the vendor's permissions says it opens
-    (`extra.rest`): `api`, `read`, and `write` when a permission holds a write rule. Nothing
-    here is the vendor's own. A catalogue that cannot serve it is a `ToolsetError` with one line."""
+# ---- the real values of a write shape's dimension ------------------------------------
+
+# One listing answers at most this many values; past them it says it was cut.
+SCOPE_VALUES_MAX = 50
+LABEL_MAX = 200
+
+
+def _label(value: Any) -> str:
+    """A value's label as it is kept and shown: one line of plain text, cut short."""
+    return " ".join(_TEXT_BAD_RE.sub(" ", str(value or "")).split())[:LABEL_MAX]
+
+
+def _kept(item: Any, keep: dict[str, str]) -> bool:
+    return isinstance(item, dict) and all(shapes._scalar(shapes._dig(item, key)) == want for key, want in keep.items())
+
+
+def scope_values(cat: Catalogue, vendor: str, where: str, agent: str, credential: dict, listing: dict, *,
+                 value: str | None = None, search: str = "", within: str = "") -> Any:
+    """The real values of a `listed` dimension of a write shape, read as its `list` says
+    (bab/shapes.py `RestFamily`) with `credential`: what the connection's minter made for
+    `agent` with the list's `through` permission, so the values are the ones that access
+    reaches. With `value`: that one value's label when it is there ("" when it has none),
+    None when it is not. Without: `(values, truncated)`, each value `{value, label}`, at
+    most `SCOPE_VALUES_MAX`. `search` narrows a listing as the list says, and `within` is
+    the value of the dimension this one is under.
+
+    It is one GET on a path the `through` permission opens, sent the way a read is: the
+    same hosts, the same query the room sets, the same keys left out of the answer. What
+    cannot be read is a `shapes.ListError` with the sentence. The credential is in one
+    header of that request and in nothing this returns or raises."""
+    one = value is not None
+    said = listing["one"] if one else listing
+    through, service, path = listing["through"], listing["service"], said["path"]
+    try:
+        profile = profile_for(cat, vendor)
+        found = rules(profile, cat)
+    except ToolsetError as exc:
+        raise shapes.ListError(f"the catalogue cannot read {vendor} values: {exc}") from None
+    if "{within}" in path:
+        if not shapes.SEGMENT.match(within or ""):
+            raise shapes.ListError("these are listed inside one value of the dimension they are under: name it as within")
+        path = path.replace("{within}", within)
+    if one:
+        if not shapes.SEGMENT.match(value):
+            return None
+        path = path.replace("*", value)
+    call = Call(agent=agent, arguments={}, catalogue=cat, held=lambda _vendor: [],
+                lease=lambda *_a, **_k: {"credential": credential, "granted": [through]})
+    try:
+        shaped(path, profile, found)
+        never(profile, service, path)
+        lease = Lease(profile, call, {"id": where})
+        hit = opened(profile, found, [through], service, path, lease.key)
+        if hit is None:
+            raise Failed(f"{through} does not open {service} {_shown(said['path'])}")
+        pairs = dict(said["query"])
+        if search and not one:
+            pairs.update({key: text.replace("{search}", search) for key, text in listing["search"].items()})
+        sent = settled(profile, list(pairs.items()), hit.rest, service, lease.key)
+        status, kind, raw, headers = _exchange(profile, "GET", _address(profile, hit.rest, lease, path), sent,
+                                               lease.token, None, accept=getattr(hit.rest, "accept", ACCEPTS[0]),
+                                               agent=agent)
+        if one and status == 404:
+            return None
+        at = _at(call, f"{service} {said['path']}", lease, through)
+        data = cleaned(profile, hit.rest, answered(profile, status, kind, raw, at, lease.token))
+    except ToolError as exc:
+        raise shapes.ListError(str(exc)) from None
+    if one:
+        if not _kept(data, said["keep"]) or shapes._scalar(shapes._dig(data, listing["value"])) != value:
+            return None
+        return _label(shapes._dig(data, listing["label"])) if listing["label"] else ""
+    rows = shapes._dig(data, listing["items"]) if listing["items"] else data
+    if not isinstance(rows, list):
+        raise shapes.ListError(f"{profile.api} answered {service} {_shown(path)} with no list of values")
+    values: dict[str, dict] = {}
+    for item in rows:
+        named = shapes._scalar(shapes._dig(item, listing["value"])) if _kept(item, listing["keep"]) else None
+        if named and shapes.SEGMENT.match(named) and named not in values:
+            values[named] = {"value": named,
+                             "label": _label(shapes._dig(item, listing["label"])) if listing["label"] else ""}
+    more = bool(profile.page_token and isinstance(data, dict) and data.get(profile.page_token)) \
+        or bool(next_cursor(profile, headers)) or len(values) > SCOPE_VALUES_MAX
+    return list(values.values())[:SCOPE_VALUES_MAX], more
+
+
+def profile_for(cat: Catalogue, vendor: str) -> Profile:
+    """The profile of a vendor whose API the catalogue describes (`vendors.<vendor>.rest`):
+    what `toolset_for` reads the vendor through, and what reads the real values of a write
+    shape's dimension (`scope_values`). The same catalogue and vendor make an equal profile."""
     entry = cat.vendor(vendor)
     said = entry.api
     if said is None:
@@ -2251,12 +2337,22 @@ def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
              {"sample": "", "hosts": (), "fixed_hosts": said.hosts, **kept} if said.fixed else
              {"sample": f"acme{said.hosts[0]}", "hosts": said.hosts, "host_field": "host", "host_of": said.host_of,
               **kept})
-    profile = Profile(
+    return Profile(
         vendor=vendor, toolset=vendor, label=label, api=label, noun="connection", lister="api", data=True,
         placeholder="{host}", auth=said.auth, token_field="token", tie_field="",
         agent_in_user_agent=said.agent_in_user_agent, never_open=NEVER_OPENED, always_redact=ALWAYS_REDACTED,
         page_token=said.page_token, page_link=said.page_link, error_text=said.error_text,
         service_example=vendor, query_examples="limit, after", narrow=smaller, shorten=smaller, **token)
+
+
+def toolset_for(cat: Catalogue, vendor: str) -> Toolset:
+    """The toolset of a vendor whose API the catalogue describes (`vendors.<vendor>.rest`),
+    made from that and from what each of the vendor's permissions says it opens
+    (`extra.rest`): `api`, `read`, and `write` when a permission holds a write rule. Nothing
+    here is the vendor's own. A catalogue that cannot serve it is a `ToolsetError` with one line."""
+    profile = profile_for(cat, vendor)
+    said = cat.vendor(vendor).api
+    label = cat.vendor(vendor).label or vendor
     try:
         found = rules(profile, cat)
     except ToolsetError as exc:

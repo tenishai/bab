@@ -7,6 +7,7 @@ caller's claim about what it holds.
 """
 
 import base64
+import importlib
 import inspect
 import json
 import logging
@@ -30,7 +31,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import object_session
 from starlette.background import BackgroundTask
 
-from bab import ceiling, grants
+from bab import ceiling, grants, shapes
 from bab.catalogue import Catalogue
 from bab.door import Door, Verdict, rfc3339
 from bab.service.identity import Caller, ConsoleAuth, IdentityError
@@ -83,6 +84,13 @@ ALL_REPOSITORIES = "all_repositories"
 EVERY = "every repository"
 A2A_ASK = "a2a_ask"
 NO_BORROWING = "a credential is never borrowed for another agent's task"
+# How long the credential made to read a dimension's real values lives, and how many of
+# them a suggestion offers.
+SCOPE_LIST_SECONDS = 300
+SCOPE_OFFER_MAX = 10
+# What reads the real values of a write shape's dimension, by the shape's family: the
+# module, imported when one is first read, whose `scope_values` does it.
+SCOPE_READERS = {"rest": "bab.service.rest"}
 NOT_GRANTED = "not granted"
 
 
@@ -154,12 +162,48 @@ class RequestBody(BaseModel):
     integration: str = Field(min_length=1, max_length=64)
     permissions: list[str] = Field(min_length=1, max_length=500)
     note: str | None = Field(default=None, max_length=2000)
+    # A scoped request: `permissions` names one write shape and `scope` says what it is for,
+    # `{dimension: [values]}`. `reason` is why the agent needs it (kept as the request's
+    # note; `note` is read when there is none), `days` an end for the grant (none: no end)
+    # and `widened_because` why a scope that is flagged as wide is needed.
+    scope: Any = None
+    reason: str | None = Field(default=None, max_length=2000)
+    days: Any = None
+    widened_because: str | None = Field(default=None, max_length=2000)
 
 
 class DecideBody(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=500)
     verdict: str = Field(pattern="^(approve|deny)$")
     reason: str | None = Field(default=None, max_length=2000)
+    # An approval of one scoped request may narrow it: `scope` is `{dimension: [values]}`
+    # with values taken away, or with values for a dimension the request left open.
+    # `days` sets the grant's end, and `days: null` clears the one that was asked for;
+    # left out, the request's own stands.
+    scope: Any = None
+    days: Any = None
+
+
+class ScopeValuesBody(BaseModel):
+    """Which real values to read: a `listed` dimension of a write shape, for one agent."""
+
+    agent: str = Field(min_length=1, max_length=100)
+    shape: str = Field(min_length=1, max_length=100)
+    dimension: str = Field(min_length=1, max_length=32)
+    within: str | None = Field(default=None, max_length=200)
+    search: str | None = Field(default=None, max_length=80)
+
+
+class ScopeCheckBody(BaseModel):
+    """A scoped request as it would be filed, to be checked and not kept."""
+
+    agent: str = Field(min_length=1, max_length=100)
+    integration: str = Field(min_length=1, max_length=64)
+    shape: str = Field(min_length=1, max_length=100)
+    scope: Any = None
+    reason: str | None = Field(default=None, max_length=2000)
+    days: Any = None
+    widened_because: str | None = Field(default=None, max_length=2000)
 
 
 class LeaseBody(BaseModel):
@@ -869,7 +913,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             raise no
         for rid in body.ids:
             req = s.get(Request, rid)
-            if (req is None or req.status != "pending" or req.kind == "repositories"
+            if (req is None or req.status != "pending" or req.kind in ("repositories", "scoped")
                     or req.requested_by != settings.room_actor or not req.permissions):
                 raise no
             if not all(cat.action(p) and cat.action(p).room_default for p in req.permissions):
@@ -925,13 +969,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         every older connection: requested, approved, and refused with "holds no ceiling".
         Each row with a ceiling gains the vendor's permissions it lacks in the tiers it
         already carries (a read-only connection gains new read permissions and never one
-        that changes things), and every team the store knows gets the same ceiling tuple
-        connect would have written. A row with an empty ceiling (a parent that only holds
+        that changes things, but for the vendor's write shapes, which every connection with a
+        ceiling takes: one is granted only for a scope a reviewer approved), and every team the
+        store knows gets the same ceiling tuple connect would have written. A row with an empty ceiling (a parent that only holds
         accounts, a connection for models alone) stays empty. Returns what each row gained."""
         gained: dict[str, list[str]] = {}
         for row in s.scalars(select(Integration)):
             carried = {cat.action(n).tier for n in row.ceiling if cat.action(n) is not None}
-            new = [a.name for a in cat.for_vendor(row.vendor) if a.tier in carried and a.name not in row.ceiling]
+            # A write shape is an extra layer on whatever is held, and its reviewer is the
+            # control: every connection that grants anything takes its vendor's shapes.
+            new = [a.name for a in cat.for_vendor(row.vendor)
+                   if (a.tier in carried or (a.shape is not None and row.ceiling)) and a.name not in row.ceiling]
             if new:
                 gained[row.id] = new
         if not gained:
@@ -1016,11 +1064,27 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 if not isinstance(rule.get("once", False), bool):
                     raise HTTPException(422, f"{at}.once is true or false")
 
-    def grant_summary(g: GrantRow) -> dict:
-        return {"id": g.id, "agent": g.agent, "integration": g.integration, "permission": g.permission,
-                "tier": (cat.action(g.permission).tier if cat.action(g.permission) else None),
-                "gated": g.gated, "expires_at": g.expires_at, "granted_by": g.granted_by,
-                "created_at": g.created_at.isoformat(), "request_id": g.request_id}
+    def scoped_summary(permission: str, doc: dict, expires_at: str | None) -> dict:
+        """What a listing says of a scoped request or grant besides: the scope, the line a
+        reviewer reads, the exact things it opens, what it does not, what is flagged as
+        wider than it needs to be, and how long it lasts."""
+        return {"shape": permission, "scope": doc, **shapes.shown(cat.action(permission), doc),
+                "flags": list(doc.get("flags") or []), "days": doc.get("days"),
+                "term": shapes.term(doc.get("days"), expires_at)}
+
+    def grant_summary(g: GrantRow, s=None) -> dict:
+        """A grant as a listing shows it. A scoped one (`s` is the session it was read in)
+        says its scope and who asked for it and why, from its request."""
+        out = {"id": g.id, "agent": g.agent, "integration": g.integration, "permission": g.permission,
+               "tier": (cat.action(g.permission).tier if cat.action(g.permission) else None),
+               "gated": g.gated, "expires_at": g.expires_at, "granted_by": g.granted_by,
+               "created_at": g.created_at.isoformat(), "request_id": g.request_id}
+        if isinstance(g.scope, dict):
+            req = s.get(Request, g.request_id) if s is not None and g.request_id else None
+            out |= {"kind": "scoped", **scoped_summary(g.permission, g.scope, g.expires_at),
+                    "reason": req.note if req is not None else None,
+                    "requested_by": req.requested_by if req is not None else None}
+        return out
 
     def request_summary(r: Request) -> dict:
         permissions = r.permissions
@@ -1034,11 +1098,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             a = cat.action(p)
             if a:
                 tiers[a.tier] = tiers.get(a.tier, 0) + 1
+        scoped = {}
+        if r.kind == "scoped" and isinstance(r.scope, dict) and permissions:
+            # A request that waits has no end yet: its days run from the day it is approved.
+            ends = shapes.ends(r.scope.get("days"), r.decided_at) if r.status == "approved" and r.decided_at else None
+            scoped = scoped_summary(permissions[0], r.scope, rfc3339(ends) if ends else None)
         return {"id": r.id, "agent": r.agent, "integration": r.integration, "permissions": permissions,
                 "tiers": tiers, "kind": r.kind, "status": r.status, "requested_by": r.requested_by,
                 "note": r.note, "created_at": r.created_at.isoformat(),
                 "decided_at": r.decided_at.isoformat() if r.decided_at else None,
-                "decided_by": r.decided_by, "reason": r.reason, "outcome": r.outcome, "proposal": r.proposal}
+                "decided_by": r.decided_by, "reason": r.reason, "outcome": r.outcome, "proposal": r.proposal,
+                **scoped}
 
     def minted_from(names) -> list:
         """What a credential for these permissions is made from: each one's catalogue entry
@@ -1151,6 +1221,152 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                            expires_at=t.expires_at, granted_by=actor, created_at=now))
             outcome[p] = "granted"
         return outcome
+
+    def mint_spec_of(s, integ: Integration) -> dict:
+        """What a credential for `integ` is made from: its own settings, with what its
+        parent says a child's are made with."""
+        mint_spec = dict(integ.spec or {})
+        if integ.parent:
+            parent = s.get(Integration, integ.parent)
+            if parent is not None and parent.kind == "org":
+                # The organization's external id is every spoke's unless the account was
+                # connected with one of its own (the per-account shape, kept working).
+                # An Azure subscription under a management group signs in as its
+                # organization's app registration, unless it names one of its own.
+                mint_spec = {"hub_role_arn": parent.spec.get("hub_role_arn"), "audience": parent.spec.get("audience"),
+                             "external_id": parent.spec.get("external_id"),
+                             **{k: parent.spec[k] for k in ("tenant_id", "client_id") if parent.spec.get(k)},
+                             **{k: v for k, v in mint_spec.items() if v is not None}}
+            elif parent is not None:
+                # A child of a service connection: the connection's spec, narrowed by the child's own
+                # (its `repositories`); the minter's credentials come from bab's mounted Secret either way.
+                mint_spec = {**{k: v for k, v in (parent.spec or {}).items() if k != ALL_REPOSITORIES},
+                             **{k: v for k, v in mint_spec.items() if v is not None}}
+        return mint_spec
+
+    # ---- scoped requests: a write shape asked for one scope ------------------------------
+
+    def cannot_lease(vendor: str, integration: str) -> str | None:
+        """Why bab cannot make a credential for a connection of `vendor`, or None when it can:
+        what reads a dimension's real values, and what carries a change out, is one."""
+        minter = minters.get(vendor)
+        if minter is None or not (connected(vendor) or (getattr(minter, "has_credential", None) is None
+                                                         and getattr(minter, "can_lease", None) is None)):
+            return (f"the permission service cannot make a credential for {integration} yet, so it can neither "
+                    "read what a change would be for nor carry one out; an admin finishes the connection")
+        return None
+
+    def scope_readers(agent: str, integration: str, vendor: str, mint_spec: dict, family: str,
+                      known: dict | None = None):
+        """`(lister, offers)` for `shapes.check`: how the real values of a `listed`
+        dimension are read for `agent` on `integration`, with a credential the connection's
+        own minter makes for the permission the dimension's list is read through. For
+        Google Workspace that is a token for the agent's own Google address, so the values
+        are the files that address can edit. The credential is made once a call and kept
+        nowhere. `known` is a scope already checked: a value in it is answered from its
+        label and not read again."""
+        made: dict[str, dict] = {}
+        had = {(d, v): str(label) for d, labels in ((known or {}).get("labels") or {}).items() for v, label in labels.items()}
+        was = {(d, v) for d, values in ((known or {}).get("where") or {}).items() for v in values}
+
+        def credential(through: str) -> dict:
+            if through not in made:
+                try:
+                    made[through] = minters[vendor].mint(agent, integration, mint_spec, minted_from([through]),
+                                                         SCOPE_LIST_SECONDS).credential
+                except MintError as exc:
+                    raise shapes.ListError(str(exc)) from None
+            return made[through]
+
+        def read(d, **asked):
+            module = importlib.import_module(SCOPE_READERS[family])
+            return module.scope_values(cat, vendor, integration, agent, credential(d.listing["through"]), d.listing, **asked)
+
+        def within(d, where: dict) -> str:
+            return str((where.get(d.under) or [""])[0]) if d.under else ""
+
+        def lister(d, value: str, where: dict) -> str | None:
+            if (d.name, value) in was:
+                return had.get((d.name, value), "")
+            return read(d, value=value, within=within(d, where))
+
+        def offers(d, where: dict) -> list[dict]:
+            return read(d, within=within(d, where))[0][:SCOPE_OFFER_MAX]
+
+        return lister, offers
+
+    def check_scoped(s, agent: str, integ: Integration, names, scope, *, reason, days, widened_because,
+                     now: datetime, offer: bool, known: dict | None = None) -> shapes.Checked:
+        """`shapes.check` for one agent on one connection: the connection's vendor and
+        ceiling, and its own access to read real values with. A connection bab cannot make
+        a credential for reads none, and the check says so of each listed value."""
+        lister = offers = None
+        name = names[0] if isinstance(names, list) and len(names) == 1 and isinstance(names[0], str) else ""
+        shape = getattr(cat.action(name), "shape", None)
+        if shape is not None and shape.family in SCOPE_READERS and cannot_lease(integ.vendor, integ.id) is None:
+            lister, offers = scope_readers(agent, integ.id, integ.vendor, mint_spec_of(s, integ), shape.family, known)
+        return shapes.check(cat, names, scope, reason=reason, days=days, widened_because=widened_because,
+                            vendor=integ.vendor, ceiling=list(integ.ceiling or []), connection=integ.id,
+                            lister=lister, offers=offers if offer else None, now=now)
+
+    def put_shape_tuple(s, agent: str, shape: str, integration: str, now: datetime) -> None:
+        """The one tuple a shape's scoped grants share, written to stand for the grant just made."""
+        ends = [g.expires_at for g in ledger.active_grants(s, agent, integration)
+                if g.permission == shape and isinstance(g.scope, dict) and not g.gated]
+        store.write([Tuple(f"agent:{agent}", shape, obj(integration), None if None in ends else max(ends))])
+
+    def decide_scoped(s, req: Request, body: DecideBody, actor: str, now: datetime) -> dict:
+        """Approve one scoped request: the scope as filed, or as the reviewer narrowed it
+        (`shapes.narrower`: values taken away, or a dimension the request left open held to
+        values; checked again the way a request is), for the days asked, set or cleared. One
+        grant row with that scope, and the tuple the shape's grants share. What cannot be
+        approved as sent is refused whole (422) and the request stays pending."""
+        name = req.permissions[0] if req.permissions else ""
+        action = cat.action(name)
+        filed = dict(req.scope or {})
+        if action is None or action.shape is None:
+            req.status, req.outcome = "refused", {name: "refused: this change is no longer offered"}
+            return {"granted": None}
+        doc = filed
+        integ = s.get(Integration, req.integration)
+        if integ is None:
+            req.status, req.outcome = "refused", {name: "refused: the connection is gone"}
+            return {"granted": None}
+        if body.scope is not None:
+            try:
+                where = shapes.narrower(filed, body.scope)
+            except shapes.ScopeError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            checked = check_scoped(s, req.agent, integ, [name], where, reason=req.note or "narrowed at review",
+                                   days=filed.get("days"), widened_because=filed.get("widened_because"), now=now,
+                                   offer=False, known=filed)
+            if not checked.ok:
+                raise HTTPException(422, checked.problems[0]["sentence"])
+            doc = checked.scope
+        try:
+            days = shapes.days_of(body.days) if "days" in body.model_fields_set else filed.get("days")
+        except shapes.ScopeError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        doc = {**doc, "days": days}
+        team = ceiling.team_of(store, req.agent)
+        if team is None:
+            req.status, req.outcome = "refused", {name: "refused: the agent has no team (topology sync)"}
+            return {"granted": None}
+        if not ceiling.permitted(store, team, ceiling.Grant(req.agent, name, obj(req.integration))):
+            req.status = "refused"
+            req.outcome = {name: f"refused: {team} holds no ceiling for {name} on {obj(req.integration)}"}
+            return {"granted": None}
+        ends = shapes.ends(days, now)
+        row = GrantRow(request_id=req.id, agent=req.agent, integration=req.integration, permission=name,
+                       expires_at=rfc3339(ends) if ends else None, granted_by=actor, created_at=now, scope=doc)
+        s.add(row)
+        s.flush()
+        put_shape_tuple(s, req.agent, name, req.integration, now)
+        narrowed = doc.get("where") != filed.get("where")
+        req.scope = doc
+        req.status, req.outcome = "approved", {name: "granted", **({"narrowed_from": filed} if narrowed else {})}
+        return {"granted": doc, "grant": row.id, "expires_at": row.expires_at,
+                **({"narrowed_from": filed} if narrowed else {})}
 
     def end_leases(s, rows, now: datetime) -> int:
         """Delete the vendor-side credential of each lease whose minter can (Datadog deletes
@@ -1382,6 +1598,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         with `PUT /integrations/{id}/rules`."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
+        if names:
+            # The vendor's write shapes ride with any ceiling: a change is asked for one scope
+            # at a time and a reviewer approves each, whatever the connection was made to read.
+            names += [a.name for a in cat.shapes_for(body.vendor) if a.name not in names]
         minter = minters.get(body.vendor)
         if body.credential is not None:
             reviewer(caller)
@@ -1930,19 +2150,140 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                  caller.actor, revoked, withdrawn, len(removed), len(gone))
         return out
 
+    @app.get("/integrations/{integration}/shapes")
+    def integration_shapes(integration: str, _: Console):
+        """The write shapes a connection could take: the changes that are asked for one
+        scope at a time. Each says what it is (`label`, `say`, `does_not_open`), what a
+        request names (`dimensions`: how values are given, how many a request is meant to
+        name, what leaving one out means, an example), how long a grant may last (`days`),
+        and whether it can be asked for here (`offered`, with `why_not` in a sentence when it
+        cannot). A vendor with no shape answers an empty list and says so in `why_not`."""
+        with ledger.session() as s:
+            integ = integration_or_404(s, integration)
+            vendor, kind, held = integ.vendor, integ.kind, list(integ.ceiling or [])
+        label = cat.vendor(vendor).label or vendor
+        found = cat.shapes_for(vendor)
+
+        def why_not(action) -> str | None:
+            if kind == "org":
+                return f"{integration} is an organization: a change is asked for on one of the accounts under it"
+            if action.name not in held:
+                return (f"{integration} grants nothing to agents as it is saved: an admin saves the connection with "
+                        "what agents may hold there")
+            return cannot_lease(vendor, integration)
+
+        out = []
+        for action in found:
+            why = why_not(action)
+            out.append({**shapes.described(action), "offered": why is None, "why_not": why})
+        return {"integration": integration, "vendor": vendor, "shapes": out,
+                "why_not": None if found else f"{label} has no change that can be asked for this way yet"}
+
+    @app.post("/integrations/{integration}/scope-values")
+    def integration_scope_values(integration: str, body: ScopeValuesBody, caller: Console):
+        """The real values one dimension of a write shape can be, for one agent: up to 50
+        `{value, label}` and `truncated`. A `listed` dimension is read with the connection's
+        own access for that agent, as the shape's `list` says (`scope_readers`): the values
+        are the ones that access reaches, and `search` (plain words) narrows them. An `enum`
+        dimension answers its values. A `pattern` dimension has none to list: 422 with what
+        one looks like. No credential is in the answer, the event or a log line."""
+        now = settings.now()
+        with ledger.session() as s:
+            integ = integration_or_404(s, integration)
+            action = cat.action(body.shape)
+            if action is None or action.shape is None or action.vendor != integ.vendor:
+                raise HTTPException(422, f"{body.shape[:64]} is not offered yet: no change of that name can be asked "
+                                         f"for on {integration}")
+            d = action.shape.dimension(body.dimension)
+            if d is None:
+                raise HTTPException(422, f"{body.dimension} is not something {action.label or action.name} is narrowed "
+                                         f"by; it takes {', '.join(x.name for x in action.shape.dimensions)}")
+            if d.values == "pattern":
+                raise HTTPException(422, f"{d.name} is written, not picked from a list. {d.about} One looks like {d.example}")
+            if d.values == "enum":
+                return {"integration": integration, "shape": action.name, "dimension": d.name,
+                        "values": [{"value": v, "label": v} for v in d.enum], "truncated": False}
+            search = (body.search or "").strip()
+            if search and not shapes.SEARCH.match(search):
+                raise HTTPException(422, "search is plain words: letters, digits, spaces and . _ -, at most 80 characters")
+            why = cannot_lease(integ.vendor, integration)
+            if why:
+                raise HTTPException(409, why)
+            vendor, mint_spec = integ.vendor, mint_spec_of(s, integ)
+        made: dict = {}
+        try:
+            try:
+                made = minters[vendor].mint(body.agent, integration, mint_spec, minted_from([d.listing["through"]]),
+                                            SCOPE_LIST_SECONDS).credential
+            except MintError as exc:
+                raise shapes.ListError(str(exc)) from None
+            values, truncated = importlib.import_module(SCOPE_READERS[action.shape.family]).scope_values(
+                cat, vendor, integration, body.agent, made, d.listing, search=search, within=(body.within or "").strip())
+        except shapes.ListError as exc:
+            raise HTTPException(502, f"the {d.name}s could not be read: {exc}") from exc
+        with ledger.session() as s:
+            ledger.event(s, now, "scope.listed", caller.actor, agent=body.agent, integration=integration,
+                         shape=action.name, dimension=d.name, values=len(values), truncated=truncated)
+            s.commit()
+        return {"integration": integration, "shape": action.name, "dimension": d.name, "values": values,
+                "truncated": truncated}
+
+    @app.post("/requests/check")
+    def check_request(body: ScopeCheckBody, _: Console):
+        """What a scoped request would be, before it is filed: whether it can be (`ok`),
+        what stops it (`problems`, each a sentence with the dimension it is about), how it
+        could be narrower (`suggestions`, with real values to offer where a list has some),
+        what its reviewer would be shown as wider than it needs to be (`flags`), the line a
+        reviewer reads (`said`), the exact things it would open (`opens`), what it would not
+        (`does_not_open`) and how long it would last (`days`, `expires`, `term`). The same
+        function decides at filing. Nothing is written."""
+        now = settings.now()
+        with ledger.session() as s:
+            integ = integration_or_404(s, body.integration)
+            checked = check_scoped(s, body.agent, integ, [body.shape], body.scope, reason=body.reason, days=body.days,
+                                   widened_because=body.widened_because, now=now, offer=True)
+        return checked.answer()
+
     @app.post("/requests", status_code=201)
     def post_request(body: RequestBody, caller: Console):
         """Ask for permissions on an integration: 201 and the request. A permission the agent
         already holds there through a level is left out, and named under `already_held`
         with the level that holds it. When that is every permission asked for, no request
-        is made: the answer is 200, shaped as a request with no id and status `held`."""
+        is made: the answer is 200, shaped as a request with no id and status `held`.
+
+        With `scope` it is a scoped request (kind `scoped`): `permissions` names one write
+        shape, and `shapes.check` decides whether it is filed, as `POST /requests/check`
+        answers beforehand. What is not a real request is 422 with the first problem's
+        sentence; a scope that is wider than it needs to be is filed with its flags. A
+        write shape asked for with no scope is 422 with a sentence that names the scoped way."""
         now = settings.now()
         with ledger.session() as s:
             # Locked, as a pick is: the set cannot become every repository between this read and the commit.
             integ = s.get(Integration, body.integration, with_for_update=True)
             if integ is None:
                 raise HTTPException(404, f"no integration {body.integration!r}")
+            if body.scope is not None:
+                # A scoped request: the same check the check route runs, and nothing is
+                # filed that it refuses. What it flags is kept on the request for its reviewer.
+                reason = body.reason if (body.reason or "").strip() else body.note
+                checked = check_scoped(s, body.agent, integ, body.permissions, body.scope, reason=reason,
+                                       days=body.days, widened_because=body.widened_because, now=now, offer=False)
+                if not checked.ok:
+                    raise HTTPException(422, checked.problems[0]["sentence"])
+                req = Request(agent=body.agent, integration=body.integration, permissions=[checked.shape],
+                              requested_by=caller.actor, note=reason.strip(), kind="scoped", created_at=now,
+                              scope=checked.scope)
+                s.add(req)
+                ledger.event(s, now, "request.created", caller.actor, agent=body.agent, integration=body.integration,
+                             permissions=1, request_kind="scoped", shape=checked.shape, scope=checked.scope)
+                s.commit()
+                return request_summary(req)
             acts = permissions_or_422(body.permissions, integ.vendor)
+            whole = next((a for a in acts if a.shape is not None), None)
+            if whole is not None:
+                raise HTTPException(422, f"{whole.label or whole.name} is granted for a scope and never whole: ask "
+                                         f"for it with scope, naming {', '.join(d.name for d in whole.shape.dimensions)}"
+                                         "; POST /requests/check says what a scope would open before it is filed")
             over = beyond_read(a.name for a in acts) if every_repository(integ.spec) else []
             if over:
                 raise HTTPException(409, f"{EVERY} is for Read alone: {', '.join(over)} needs a picked set of repositories")
@@ -1991,7 +2332,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         beside it: its outcome says which level holds it.
 
         Where a room sets `reviewer_not_requester`, a reviewer's approval of a request they
-        raised themselves is skipped with a sentence and the request stays pending."""
+        raised themselves is skipped with a sentence and the request stays pending.
+
+        A scoped request is approved as one grant with its scope (`decide_scoped`). Decided
+        by itself, its approval may carry `scope`, the request's own with values taken away
+        or with a dimension it left open held to values, never with a value added to one it
+        named, and `days`, 1 to 365 for an end or null for none. The `request.decided`
+        event says each scoped request's scope as filed and as granted."""
         who = {"admin": is_member(caller.actor, settings.admin_team),
                "security": is_member(caller.actor, settings.security_team)}
         by_room = not (who["admin"] or who["security"])
@@ -2001,9 +2348,15 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         results = []
         own: list[str] = []  # the caller's own requests, when a room holds those back (`reviewer_not_requester`)
         changed: set[tuple[str, str]] = set()
+        scoped: list[dict] = []  # each scoped request decided here: its scope as filed and as granted
+        narrows = body.scope is not None or "days" in body.model_fields_set
+        if narrows and (body.verdict != "approve" or len(body.ids) != 1):
+            raise HTTPException(422, "scope and days are set on the approval of one scoped request: decide it by itself")
         with ledger.session() as s:
             if by_room:
                 room_default_or_403(s, body, caller)
+            if narrows and getattr(s.get(Request, body.ids[0]), "kind", None) != "scoped":
+                raise HTTPException(422, "scope and days are set on the approval of one scoped request: decide it by itself")
             for rid in body.ids:
                 req = s.get(Request, rid)
                 if req is None or req.status != "pending":
@@ -2018,6 +2371,20 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 if body.verdict == "deny":
                     req.status, req.decided_at, req.decided_by, req.reason = "denied", now, caller.actor, body.reason
                     results.append({"id": rid, "status": "denied"})
+                    if req.kind == "scoped":
+                        scoped.append({"id": rid, "shape": (req.permissions or [None])[0], "filed": req.scope,
+                                       "granted": None})
+                    continue
+                if req.kind == "scoped":
+                    filed = req.scope
+                    made = decide_scoped(s, req, body, caller.actor, now)
+                    req.decided_at, req.decided_by, req.reason = now, caller.actor, body.reason
+                    result = {"id": rid, "status": req.status, "outcome": req.outcome}
+                    scoped.append({"id": rid, "shape": (req.permissions or [None])[0], "filed": filed, **made})
+                    if made["granted"] is not None and (req.agent, req.integration) not in changed:
+                        changed.add((req.agent, req.integration))
+                        result["leases_ended"] = end_live(s, req.agent, req.integration, now)
+                    results.append(result)
                     continue
                 if req.kind == "repositories":
                     holders = apply_repositories(s, req, who, caller.actor, now)
@@ -2079,7 +2446,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     result["leases_ended"] = end_live(s, req.agent, req.integration, now)
                 results.append(result)
             ledger.event(s, now, "request.decided", caller.actor, verdict=body.verdict, ids=body.ids,
-                         **({"room_default": True} if by_room else {}), **({"own_request": own} if own else {}))
+                         **({"room_default": True} if by_room else {}), **({"own_request": own} if own else {}),
+                         **({"scoped": scoped} if scoped else {}))
             s.commit()
         forget_live(changed)
         return {"results": results}
@@ -2088,10 +2456,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def agent_grants(agent: str, _: Console):
         cutoff = rfc3339(settings.now())
         with ledger.session() as s:
-            rows = ledger.active_grants(s, agent)
-        return {"agent": agent, "grants": [
-            {**grant_summary(g), "state": "expired" if (g.expires_at and g.expires_at <= cutoff) else "active"}
-            for g in rows]}
+            return {"agent": agent, "grants": [
+                {**grant_summary(g, s), "state": "expired" if (g.expires_at and g.expires_at <= cutoff) else "active"}
+                for g in ledger.active_grants(s, agent)]}
 
     @app.get("/agents/{agent}/talks-to")
     def agent_talks_to(agent: str, _: Console):
@@ -2188,23 +2555,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # handed to no caller: not the agent, not a gateway, not a carried call.
                 raise HTTPException(409, f"{integ.id} is used through the permission service's own tools; "
                                          "nothing is leased for it")
-            mint_spec = dict(integ.spec or {})
-            if integ.parent:
-                parent = s.get(Integration, integ.parent)
-                if parent is not None and parent.kind == "org":
-                    # The organization's external id is every spoke's unless the account was
-                    # connected with one of its own (the per-account shape, kept working).
-                    # An Azure subscription under a management group signs in as its
-                    # organization's app registration, unless it names one of its own.
-                    mint_spec = {"hub_role_arn": parent.spec.get("hub_role_arn"), "audience": parent.spec.get("audience"),
-                                 "external_id": parent.spec.get("external_id"),
-                                 **{k: parent.spec[k] for k in ("tenant_id", "client_id") if parent.spec.get(k)},
-                                 **{k: v for k, v in mint_spec.items() if v is not None}}
-                elif parent is not None:
-                    # A child of a service connection: the connection's spec, narrowed by the child's own
-                    # (its `repositories`); the minter's credentials come from bab's mounted Secret either way.
-                    mint_spec = {**{k: v for k, v in (parent.spec or {}).items() if k != ALL_REPOSITORIES},
-                                 **{k: v for k, v in mint_spec.items() if v is not None}}
+            mint_spec = mint_spec_of(s, integ)
             wanted = permissions_or_422(body.permissions, integ.vendor) if body.permissions else [
                 cat.action(g.permission) for g in ledger.active_grants(s, agent, iid)
                 if cat.action(g.permission) and not g.gated]

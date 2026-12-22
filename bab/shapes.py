@@ -682,9 +682,12 @@ def ends(days: int | None, now: datetime) -> datetime | None:
 
 def term(days: int | None, expires: str | None) -> str:
     """How long a scoped grant lasts, as a person reads it."""
-    if expires is None:
+    if days is None and expires is None:
         return NO_END
-    return f"{days} day{'' if days == 1 else 's'}, until {expires}" if days else f"until {expires}"
+    length = f"{days} day{'' if days == 1 else 's'}" if days else ""
+    if expires is None:
+        return f"{length} from the day it is approved"
+    return f"{length}, until {expires}" if length else f"until {expires}"
 
 
 @dataclass
