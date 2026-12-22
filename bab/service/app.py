@@ -194,6 +194,12 @@ class DecideBody(BaseModel):
     days: Any = None
 
 
+class WithdrawBody(BaseModel):
+    """Why a waiting request is taken back, when its requester says."""
+
+    reason: str | None = Field(default=None, max_length=2000)
+
+
 class ScopeValuesBody(BaseModel):
     """Which real values to read: a `listed` dimension of a write shape, for one agent."""
 
@@ -338,12 +344,15 @@ class ReviewersBody(BaseModel):
 class RulesBody(BaseModel):
     """A connection's rules, by themselves: which permissions open which of its tools
     (`tool_rules`) and which fields of which tools the carrier signs (`sign`). One given as
-    null, or left out, is one the connection no longer has."""
+    null, or left out, is one the connection no longer has. `tools` is the list of tools
+    its server offers (`{read, write}`): given, it replaces the list kept; given as null,
+    the list is removed; left out, the list stays as it is."""
 
-    # Any shape is taken here: the two checks a connection's save runs answer a wrong one
-    # in a sentence.
+    # Any shape is taken here: the checks a connection's save runs answer a wrong one in a
+    # sentence.
     tool_rules: Any = None
     sign: Any = None
+    tools: Any = None
 
 
 class TopologyBody(BaseModel):
@@ -542,7 +551,10 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
     the scopes: it goes on when its tool is one a shape opens and its arguments fit a
     scope in force, and is answered here with what is approved when they do not. On a
     connection with no rules, a tool a shape names is open only to a permission the shape
-    says opens it whole, or to a scope. A tool the rules name for nobody stays closed, and
+    says opens it whole, or to a scope; and a tool no shape names is not sent on for an
+    agent that holds changes alone, on a lane that writes, unless the connection lists it
+    as reading only (`carried.Held.closed`). An agent that holds a permission whole is
+    carried there as it always was. A tool the rules name for nobody stays closed, and
     so does every tool of a connection that must have rules and has none. A call is held
     to its scope again once it is signed. A call made under a scope whose credential is
     made for that scope is sent by itself: a body that holds it and another `tools/call`
@@ -576,6 +588,11 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
                     gates = scoped.gates(tool) if scoped is not None and named else []
                     if not ruled:
                         whole = not gates or scoped.whole(gates)  # nothing else holds the call
+                        if whole and not gates and scoped is not None and named and scoped.closed(tool):
+                            # A tool no change names, asked for by an agent that holds changes
+                            # alone, on a lane that writes: not sent on unless the connection
+                            # lists it as reading only.
+                            whole = False
                     elif not named:
                         whole, why = False, f"{agent} named no tool to call on {integration}"
                     elif rules is None:
@@ -1149,7 +1166,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         wider than it needs to be, and how long it lasts."""
         return {"shape": permission, "scope": doc, **shapes.shown(cat.action(permission), doc),
                 "flags": list(doc.get("flags") or []), "days": doc.get("days"),
-                "term": shapes.term(doc.get("days"), expires_at)}
+                "term": shapes.term(doc.get("days"), expires_at),
+                # A custom change says so on its own row, whichever family holds it, so a
+                # page can label it without asking what shapes there are.
+                **({"custom": True} if is_custom(permission) else {})}
+
+    def is_custom(permission: str) -> bool:
+        """Whether a permission is a custom change: a shape whose family marks it as one."""
+        action = cat.action(permission)
+        if action is None or action.shape is None:
+            return False
+        return bool(getattr(shapes.family_of(action.shape), "marks", lambda _action: {})(action).get("custom"))
 
     def grant_summary(g: GrantRow, s=None) -> dict:
         """A grant as a listing shows it. A scoped one (`s` is the session it was read in)
@@ -1858,21 +1885,31 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def put_integration_rules(integration: str, body: RulesBody, caller: Console):
         """The room replaces a connection's rules by themselves: `tool_rules` and `sign`, each
         checked as `PUT /integrations/{id}` checks it. The row's spec ends with exactly the
-        ones given; one that is null or left out is removed. Every other spec key, the ceiling,
+        ones given; one that is null or left out is removed. `tools`, the list of tools the
+        connection's server offers (`{read, write}`, what a change that names its tools is
+        picked from), rides the same route so a room can send it for a server connected
+        before there was one: it is checked as the save checks it, replaces the list kept
+        when it is given, removes it when it is given as null, and leaves it as it is when
+        it is left out, so a caller that sends rules alone changes no list. Every other spec key, the ceiling,
         the parent and a kept credential stay as they are, and so does every lease in hand:
         the credential is the same one. Which tools a room's agents reach, and how the room
         signs what they write, is the room's own fact, like the topology: the console token is
         the authority, the actor is recorded, and it may be the room itself. A row that is not
         there is 404."""
         given = {k: v for k, v in (("tool_rules", body.tool_rules), ("sign", body.sign)) if v is not None}
+        lists = "tools" in body.model_fields_set  # said at all: a list to keep, or null to remove the one kept
+        listed = {"tools": body.tools} if lists and body.tools is not None else {}
         now = settings.now()
         with ledger.session() as s:
             row = integration_or_404(s, integration)
             tool_rules_or_422(given, row.vendor)
             sign_or_422(given)
+            tools_or_422(listed)
             vendor = row.vendor
-            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in ("tool_rules", "sign")} | given
+            replaced = ("tool_rules", "sign", *(("tools",) if lists else ()))
+            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in replaced} | given | listed
             row.updated_at = now
+            kept = row.spec.get("tools")
 
             def tools_named(names) -> list[str]:
                 return sorted(t[:64] for t in names)[:RULES_EVENT_TOOLS]
@@ -1881,9 +1918,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # row a person reads at a glance. None is one the connection no longer has.
             ledger.event(s, now, "integration.rules", caller.actor, integration=integration, vendor=vendor,
                          tool_rules=tools_named(given["tool_rules"].get("tools", {})) if "tool_rules" in given else None,
-                         sign=tools_named(given["sign"]) if "sign" in given else None)
+                         sign=tools_named(given["sign"]) if "sign" in given else None,
+                         # How many tools the list now names of each kind, when this call said the list.
+                         **({"tools": {kind: len(names) for kind, names in (listed.get("tools") or {}).items()}}
+                            if lists else {}))
             s.commit()
-        return {"integration": integration, "vendor": vendor, "tool_rules": given.get("tool_rules"), "sign": given.get("sign")}
+        return {"integration": integration, "vendor": vendor, "tool_rules": given.get("tool_rules"), "sign": given.get("sign"),
+                "tools": kept}
 
     @app.put("/reviewers")
     def put_reviewers(body: ReviewersBody, caller: Console):
@@ -2171,8 +2212,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def list_integrations(caller: Console):
         """Every connected integration and its ceiling: what a picker may offer. A child row (an
         account under its organization, a repository set under its connection) names its `parent`
-        and is kind `account`; a console lists it under that parent. A row's `tool_rules` and
-        `sign` are listed as they were saved, null for a row without."""
+        and is kind `account`; a console lists it under that parent. A row's `tool_rules`,
+        `sign` and `tools` (the tools its server offers, names and descriptions as kept) are
+        listed as they were saved, null for a row without."""
         with ledger.session() as s:
             rows = list(s.scalars(select(Integration).order_by(Integration.id)))
 
@@ -2207,6 +2249,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                                   # Its rules, whole, so the room can show and edit what it set.
                                   "tool_rules": (r.spec or {}).get("tool_rules"),
                                   "sign": (r.spec or {}).get("sign"),
+                                  # The tools its server offers, as the room sent them: what the
+                                  # service holds for a change that names its tools.
+                                  "tools": (r.spec or {}).get("tools"),
                                   "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat()}
                                  for r in rows]}
 
@@ -2304,25 +2349,44 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         return out
 
     @app.get("/integrations/{integration}/shapes")
-    def integration_shapes(integration: str, _: Console):
+    def integration_shapes(integration: str, _: Console, agent: str | None = Query(default=None, max_length=100)):
         """The write shapes a connection could take: the changes that are asked for one
-        scope at a time. Each says what it is (`label`, `say`, `does_not_open`), what a
-        request names (`dimensions`: how values are given, how many a request is meant to
-        name, what leaving one out means, an example), how long a grant may last (`days`),
-        and whether it can be asked for here (`offered`, with `why_not` in a sentence when it
-        cannot). A vendor with no shape answers an empty list and says so in `why_not`."""
+        scope at a time. Each says what it is (`label`, `say`, `does_not_open`), the family
+        that holds it (`family`: `rest`, `aws` or `carried`), what a request names
+        (`dimensions`: how values are given, how many a request is meant to name, what
+        leaving one out means, an example), how long a grant may last (`days`), and whether
+        it can be asked for here (`offered`, with `why_not` in a sentence when it cannot).
+        A carried shape says the tools it can open (`tools`), or for one whose tools are
+        the scope's own values, the dimension that names them (`tools_named_by`). A vendor
+        with no shape answers an empty list and says so in `why_not`.
+
+        With `agent`, a shape that is asked for on an agent's own set and not on this
+        connection (a GitHub connection, which keeps no set of repositories) names that
+        agent's own set: the row and the answer carry its id as `ask_on`, null when the
+        agent has no set there yet, and `why_not` says which. Without `agent` the answer
+        says only that it is asked for on an agent's own set, and has no `ask_on`."""
+        asked_for = (agent or "").strip()
         with ledger.session() as s:
             integ = integration_or_404(s, integration)
             vendor, kind, held = integ.vendor, integ.kind, list(integ.ceiling or [])
             mint_spec = mint_spec_of(s, integ)
+            # The agent's own set under this connection, as the room names one: `<connection>-<agent>`.
+            own = s.get(Integration, f"{integration}-{asked_for}") if asked_for else None
+            own_set = own.id if own is not None and own.parent == integration and own.vendor == vendor else None
         label = cat.vendor(vendor).label or vendor
         found = cat.shapes_for(vendor)
+        elsewhere: set[str] = set()  # the shapes that are asked for on the agent's own set
 
         def why_not(action) -> str | None:
             if kind == "org":
                 return f"{integration} is an organization: a change is asked for on one of the accounts under it"
             # A family may say a shape has nothing to be held to on this row (`unset_why`).
             unset = getattr(shapes.family_of(action.shape), "unset_why", lambda *_: None)(action.shape, integration, mint_spec)
+            if unset and asked_for:
+                elsewhere.add(action.name)
+                lead = unset.split(": ", 1)[0]
+                return (f"{lead}: for {asked_for} it is asked for on {own_set}" if own_set else
+                        f"{lead}: {asked_for} has no set of its own under {integration} yet")
             if unset:
                 return unset
             if action.name not in held:
@@ -2335,10 +2399,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             why = why_not(action)
             # What a family says of a shape besides: a custom change is marked, and comes last.
             marks = getattr(shapes.family_of(action.shape), "marks", lambda _action: {})(action)
-            out.append({**shapes.described(action), **marks, "offered": why is None, "why_not": why})
+            out.append({**shapes.described(action), "family": action.shape.family, **marks, "offered": why is None,
+                        "why_not": why, **({"ask_on": own_set} if action.name in elsewhere else {})})
         out.sort(key=lambda row: bool(row.get("custom")))
         return {"integration": integration, "vendor": vendor, "shapes": out,
-                "why_not": None if found else f"{label} has no change that can be asked for this way yet"}
+                "why_not": None if found else f"{label} has no change that can be asked for this way yet",
+                **({"ask_on": own_set if elsewhere else None} if asked_for else {})}
 
     @app.post("/integrations/{integration}/scope-values")
     def integration_scope_values(integration: str, body: ScopeValuesBody, caller: Console):
@@ -2475,6 +2541,42 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             if agent:
                 q = q.where(Request.agent == agent)
             return {"requests": [request_summary(r) for r in s.scalars(q.order_by(Request.id))]}
+
+    @app.post("/requests/{request_id}/withdraw")
+    def withdraw_request(request_id: int, caller: Console, body: WithdrawBody | None = None):
+        """Take a waiting request back: 200 and the request, now `withdrawn`. It is the
+        requester's own end for a request, where a denial is a reviewer's: nothing is
+        granted, nothing is revoked, and no reviewer is asked. Any kind of request can be
+        taken back (ordinary, scoped, a pick of repositories, an hour's lease), and only
+        while it is pending: one already decided or taken back is 409 with what it is,
+        one that is not there 404.
+
+        Whoever may file may take back. A request is filed through the console, which has
+        settled that its caller may ask for that agent before it calls (this service keeps
+        no list of owners), so the same door takes one back: the person who filed it, or
+        anyone else the room lets ask for that agent. The `request.withdrawn` event says
+        who did, who had filed it, and whether the two are the same (`own`). `reason`, when
+        the body says one, is kept as the request's reason."""
+        now = settings.now()
+        said = ((body.reason if body is not None else None) or "").strip()
+        with ledger.session() as s:
+            req = s.get(Request, request_id, with_for_update=True)
+            if req is None:
+                raise HTTPException(404, f"no request {request_id}")
+            if req.status != "pending":
+                raise HTTPException(409, f"request {request_id} is {req.status}: only a request that is still waiting "
+                                         "can be taken back")
+            if req.kind == "repositories":
+                req.permissions = levels_on(s, req.integration)  # frozen, as when a pick is decided
+            req.status, req.decided_at, req.decided_by = "withdrawn", now, caller.actor
+            req.reason = said or "taken back before it was decided"
+            own = (req.requested_by or "").strip().lower() == caller.actor
+            ledger.event(s, now, "request.withdrawn", caller.actor, request=req.id, agent=req.agent,
+                         integration=req.integration, request_kind=req.kind, permissions=len(req.permissions or []),
+                         requested_by=req.requested_by, own=own,
+                         **({"shape": (req.permissions or [None])[0]} if req.kind == "scoped" else {}))
+            s.commit()
+            return request_summary(req)
 
     @app.post("/requests/decide")
     def decide(body: DecideBody, caller: Console):
@@ -2700,7 +2802,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         the repositories its scopes name and the permissions the shape needs. Such a
         credential is kept apart from one made for other scopes.
         A shape whose scope is written into the credential itself (`own_session`: AWS) is
-        leased only by a lease that names it and nothing else. The minter is handed the
+        leased only by a lease that names it and nothing else, and so is a shape of a
+        vendor whose changes run as another identity than its reads (the minter's
+        `changes_apart`: Google Cloud), so no read is made with the token a change is. The minter is handed the
         scoped grants in force (`scopes`), the answer names their ids under `scopes`, and
         a credential made for one set of grants is never handed out for another."""
         now = settings.now()
@@ -2794,7 +2898,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     family = shapes.family_of(a.shape)
                     if not in_force.get(a.name) or (via != "tools" and family.tools_alone):
                         return True
-                    if getattr(family, "own_session", False) and not alone:
+                    if (getattr(family, "own_session", False) or getattr(minter, "changes_apart", False)) and not alone:
                         return True
                     if getattr(family, "carrier_alone", False):
                         # The carrier holds the scope as it reads each call, so no other
@@ -3060,8 +3164,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             scoped = None
             if offered and (live or any(not a.shape.bind["named_by"] for a in offered)):
                 # A lane that asks the server to read only changes nothing: no scope opens a tool on it.
+                listed = spec.get("tools") if isinstance(spec.get("tools"), dict) else {}
+                reads = tuple(name for tool in (listed.get("read") if isinstance(listed.get("read"), list) else [])
+                              if isinstance(name := tool.get("name") if isinstance(tool, dict) else tool, str))
                 scoped = carried.Held(offered, live, held, agent, integration,
-                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES)
+                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES, reads=reads)
             ruled = True
             if "tool_rules" in spec:
                 rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}

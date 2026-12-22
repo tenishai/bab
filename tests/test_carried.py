@@ -207,11 +207,19 @@ def test_a_tool_a_shape_names_goes_on_under_a_scope_it_fits_and_under_nothing_el
     twice = '{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "add_card", "arguments": {"owner": "ops", "board": "roadmap", "Board": "plans"}}}'
     answer, _ = refused_calls(twice.encode(), None, [], "ledger", "acme", ruled=False, scoped=live)
     assert answer["error"]["message"] == "this call to acme cannot be read against its tool rules"
-    # No scope in force: the tool is one only a shape opens, so it opens for nobody. A tool no shape names goes on as it did.
+    # No scope in force: the tool is one only a shape opens, so it opens for nobody. A tool no shape names goes on as
+    # it did for an agent that holds a permission whole.
     assert carried_on(add, held()) == (
         "ledger may not call add_card on acme: no approved change opens it; its owner can ask for Change cards on a board",
         [None], json.dumps(add).encode())
-    assert carried_on(call("list_cards"), held())[:2] == (None, [None])
+    assert carried_on(call("list_cards"), held(whole=["acme_cards_read"]))[:2] == (None, [None])
+    assert carried_on(call("a_tool_added_later"), held({11: {"board": ["ops/roadmap"]}}, whole=["acme_cards_read"]))[0] is None
+    # For an agent that holds changes alone it is not sent on, unless the connection lists it as reading only;
+    # on a lane that changes nothing it is carried as it was.
+    alone = "ledger may not call list_cards on acme: it holds only approved changes there, and no change names this tool"
+    assert carried_on(call("list_cards"), live)[:2] == (alone, [None])
+    assert carried_on(call(" List_Cards "), held({11: {"board": ["ops/roadmap"]}}, reads=("list_cards",)))[:2] == (None, [None])
+    assert carried_on(call("list_cards"), held({11: {"board": ["ops/roadmap"]}}, writes=False))[:2] == (None, [None])
     # The second of two grants opens what the first does not, and the call is made under it.
     two = held({11: {"board": ["ops/roadmap"], "action": ["add"]}, 12: {"board": ["ops/plans"]}})
     assert carried_on(call("add_card", owner="ops", board="plans"), two)[1] == [Opened("acme_cards_in", 12, narrow=True)]
@@ -245,7 +253,7 @@ def test_the_permission_that_opened_a_tool_whole_still_does_and_the_vendors_own_
 
 
 def test_a_batch_goes_whole_or_not_at_all_and_a_call_under_a_scope_whose_credential_is_its_own_goes_alone():
-    scope = held({11: {"board": ["ops/roadmap"]}})
+    scope = held({11: {"board": ["ops/roadmap"]}}, reads=("list_cards",))
     good, bad = call("add_card", 1, owner="ops", board="roadmap"), call("add_card", 2, owner="ops", board="plans")
     said = carried_on([good, bad, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}], scope)[0]
     assert len(said) == 3 and all("with owner/board ops/plans" in line for line in said)
@@ -256,7 +264,7 @@ def test_a_batch_goes_whole_or_not_at_all_and_a_call_under_a_scope_whose_credent
     assert carried_on([good, call("list_cards", 2)], scope)[0] == [apart, apart]
     # A shape that makes no credential of its own shares a batch.
     plain = Catalogue.from_dict(acme(bind={"tools": {"add_card": {"when": {"action": "add"}, "hold": [IN_BOARD]}}}))
-    shared = held({11: {"board": ["ops/roadmap"]}}, actions=(plain.action("acme_cards_in"),))
+    shared = held({11: {"board": ["ops/roadmap"]}}, actions=(plain.action("acme_cards_in"),), reads=("list_cards",))
     assert carried_on([good, call("list_cards", 2)], shared)[:2] == (None, [Opened("acme_cards_in", 11, narrow=False), None])
 
 

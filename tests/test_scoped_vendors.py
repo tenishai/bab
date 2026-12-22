@@ -93,8 +93,10 @@ def add(r, gid=GROUP, uid=USER):
 
 def test_an_okta_connection_made_for_reading_takes_both_changes_and_lists_the_groups_a_person_fills(r):
     row = next(i for i in r.c.get("/integrations", headers=ADMIN).json()["integrations"] if i["integration"] == "okta")
-    assert row["ceiling"] == [READ, GROUP_ADD, APP_ASSIGN]
+    assert row["ceiling"] == [READ, GROUP_ADD, APP_ASSIGN, "okta_custom_change"]
     found = r.c.get("/integrations/okta/shapes", headers=OWNER).json()["shapes"]
+    assert (found[-1]["shape"], found[-1]["custom"]) == ("okta_custom_change", True)
+    found = found[:-1]
     assert [(s["shape"], s["label"], s["say"], s["offered"]) for s in found] == [
         (GROUP_ADD, "Add people to a group", "Add {person} to {group}", True),
         (APP_ASSIGN, "Assign people to an app", "Assign {person} to {app}", True)]

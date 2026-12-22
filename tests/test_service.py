@@ -126,6 +126,51 @@ def test_ask_decide_hold_lease_revoke_sweep(world):
     assert len(minter.ended) == 2
 
 
+def test_a_waiting_request_is_taken_back_by_whoever_may_file_and_reads_as_withdrawn(world):
+    c, store, _, _ = world
+    connect(c, ["aws_inventory_read", "aws_logs_read"])
+    ask = {"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_inventory_read"]}
+    rid = c.post("/requests", json=ask, headers=OWNER).json()["id"]
+    before = set(store.tuples)
+    # The person who filed it takes it back: no reviewer is asked, and nothing is granted or revoked.
+    out = c.post(f"/requests/{rid}/withdraw", json={"reason": "asked on the wrong account"}, headers=OWNER)
+    assert out.status_code == 200, out.text
+    assert {k: out.json()[k] for k in ("id", "status", "decided_by", "reason", "outcome", "decided_at")} == {
+        "id": rid, "status": "withdrawn", "decided_by": "owner@example.com", "reason": "asked on the wrong account",
+        "outcome": {}, "decided_at": T0.isoformat()}
+    assert set(store.tuples) == before and c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"] == []
+    # It reads as withdrawn wherever a request is listed, never as denied, and no longer waits.
+    assert c.get("/requests", headers=ADMIN).json()["requests"] == []
+    assert [r["status"] for r in c.get("/requests?status=all", headers=ADMIN).json()["requests"]] == ["withdrawn"]
+    assert [r["id"] for r in c.get("/requests?status=withdrawn&agent=sherlock", headers=ADMIN).json()["requests"]] == [rid]
+    assert c.get("/requests?status=denied", headers=ADMIN).json()["requests"] == []
+    # A reviewer who decides it afterwards decides nothing; taking it back twice is said, not done.
+    decided = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"]
+    assert decided == [{"id": rid, "status": "skipped", "reason": "not a pending request"}]
+    again = c.post(f"/requests/{rid}/withdraw", headers=OWNER)
+    assert again.status_code == 409 and again.json()["detail"] == (
+        f"request {rid} is withdrawn: only a request that is still waiting can be taken back")
+    # Anyone the room lets ask for the agent may take one back, with no reason; the event says who had filed it.
+    other = c.post("/requests", json=ask, headers=OWNER).json()["id"]
+    out = c.post(f"/requests/{other}/withdraw", headers=ADMIN).json()
+    assert (out["status"], out["decided_by"], out["reason"]) == ("withdrawn", "kyle@example.com", "taken back before it was decided")
+    events = [e["detail"] for e in c.get("/events?kind=request.withdrawn", headers=ADMIN).json()["events"]]
+    assert sorted(events, key=lambda e: e["request"]) == [
+        {"request": rid, "agent": "sherlock", "integration": "aws-prod", "request_kind": "standing", "permissions": 1,
+         "requested_by": "owner@example.com", "own": True},
+        {"request": other, "agent": "sherlock", "integration": "aws-prod", "request_kind": "standing", "permissions": 1,
+         "requested_by": "owner@example.com", "own": False}]
+    # A request that was decided stays decided, and its grant stands; one that is not there, and a caller
+    # that is not the console, are answered as that.
+    third = c.post("/requests", json=ask, headers=OWNER).json()["id"]
+    assert c.post("/requests/decide", json={"ids": [third], "verdict": "approve"}, headers=ADMIN).status_code == 200
+    late = c.post(f"/requests/{third}/withdraw", headers=OWNER)
+    assert late.status_code == 409 and "is approved" in late.json()["detail"]
+    assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_inventory_read"]
+    assert c.post("/requests/9999/withdraw", headers=OWNER).status_code == 404
+    assert c.post(f"/requests/{rid}/withdraw", headers=AGENT).status_code == 401
+
+
 def test_destroy_tier_needs_the_security_team_and_a_denial_needs_a_reason(world):
     c, _store, _, _ = world
     connect(c, ["aws_ec2_stop_instances", "aws_inventory_read"])
@@ -2507,7 +2552,8 @@ def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_sho
     assert (was["tool_rules"], was["sign"], row("plain")["tool_rules"], row("plain")["sign"]) == ({"default": []}, None, None, None)
     # The room replaces both as itself: no reviewer is asked.
     r = c.put("/integrations/pay/rules", json={"tool_rules": rules, "sign": sign}, headers=room)
-    assert (r.status_code, r.json()) == (200, {"integration": "pay", "vendor": "mcp", "tool_rules": rules, "sign": sign}), r.text
+    assert (r.status_code, r.json()) == (200, {"integration": "pay", "vendor": "mcp", "tool_rules": rules, "sign": sign,
+                                               "tools": None}), r.text
     assert c.put("/integrations/pay/rules", json={"sign": sign}, headers={"X-Bab-Console-Token": "wrong", "X-Bab-Actor": "room@acme"}).status_code == 401
     now = row("pay")
     assert (now["tool_rules"], now["sign"]) == (rules, sign)
@@ -2538,6 +2584,22 @@ def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_sho
         assert (r.status_code, r.json()["detail"]) == (422, said), bad
     assert spec("pay") == {"url": "https://mcp.pay.example", "label": "Pay", "tool_rules": rules}
     assert c.put("/integrations/nope/rules", json={"sign": sign}, headers=room).status_code == 404
+    # The list of the server's tools rides the same route, for a server connected before there was one:
+    # the room sends it as itself, it is checked as a save checks it, and the listing shows what is kept.
+    tools = {"read": ["list_things"], "write": [{"name": "create_thing", "description": "Make a thing"}, "update_thing"]}
+    assert row("pay")["tools"] is None
+    r = c.put("/integrations/pay/rules", json={"tool_rules": rules, "tools": tools}, headers=room)
+    assert (r.status_code, r.json()["tools"]) == (200, tools), r.text
+    assert row("pay")["tools"] == tools and spec("pay")["tools"] == tools
+    assert c.get("/events", headers=ADMIN).json()["events"][0]["detail"] == {
+        "integration": "pay", "vendor": "mcp", "tool_rules": ["create_thing"], "sign": None, "tools": {"read": 1, "write": 2}}
+    # Rules sent alone leave the list as it is; a list that is not one changes nothing; null removes it.
+    assert c.put("/integrations/pay/rules", json={"tool_rules": rules}, headers=room).json()["tools"] == tools
+    bad = c.put("/integrations/pay/rules", json={"tool_rules": rules, "tools": {"write": "create_thing"}}, headers=room)
+    assert (bad.status_code, bad.json()["detail"]) == (422, "tools.write is a list of at most 2000 tools")
+    assert row("pay")["tools"] == tools
+    assert c.put("/integrations/pay/rules", json={"tool_rules": rules, "tools": None}, headers=room).json()["tools"] is None
+    assert "tools" not in spec("pay") and row("pay")["tools"] is None
 
 
 def test_an_atlassian_account_is_kept_and_never_shown_again():

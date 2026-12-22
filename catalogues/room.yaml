@@ -1018,6 +1018,172 @@ actions:
   # It opens model calls, not a read: it has no `rest`, and bab's own Google Cloud tools open nothing for it.
   - {name: gcp_vertex_ai_user, tier: read, vendor: gcp, group: AI, label: "Use Vertex AI models", description: "Vertex AI: call the models and endpoints the project serves", extra: {roles: ["roles/aiplatform.user"]}}
 
+  # ---- gcp: changes. A change on Google Cloud is a WRITE SHAPE (`extra.shape`, bab/shapes.py)
+  # that bab's own Google Cloud tool holds: `extra.rest` lists the `write` rules the change
+  # is (a method, a path, the one shape its body may have, as for okta), `bind.rest` says
+  # which dimension pins each `*` of a path and which key of a body, and `gcp.change` sends
+  # a call only when it fits a scope in force. Google has no session policy, so nothing in
+  # a token narrows it: a change runs as the connection's identity for changes
+  # (`spec.change_service_account`), on a lease of its own that is made for bab's tools
+  # alone, and the identity reads run as can change nothing. No rule deletes anything.
+  #
+  # Cloud DNS record sets, the twin of the Route 53 change: a record set is made (POST) or
+  # updated (PATCH) in the managed zones a request names, with the names and the types it
+  # names. A name is written whole, with the dot at its end, as Cloud DNS writes it.
+  - name: gcp_dns_records_change
+    tier: mutate
+    vendor: gcp
+    group: Networking
+    label: "Change DNS records in a managed zone"
+    description: "Create or update the DNS record sets a request names, in the Cloud DNS managed zones it names"
+    extra:
+      rest:
+        - service: dns
+          base: "https://dns.googleapis.com/dns/v1/projects/{project}"
+          write:
+            - method: POST
+              path: "managedZones/*/rrsets"
+              segment: &gcp_dns_segment '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}$'
+              about: "Create a record set in a managed zone: the zone's name in the path, and in the body the
+                record's full name with the dot at its end, its type, its TTL in seconds and its values."
+              body:
+                schema: &gcp_dns_rrset
+                  type: object
+                  required: [name, type, ttl, rrdatas]
+                  properties:
+                    name: {type: string, pattern: '^[A-Za-z0-9_*-]+(\.[A-Za-z0-9_*-]+)*\.$'}
+                    type: {enum: [A, AAAA, CNAME, TXT, MX, SRV, CAA, NS, PTR, SPF, NAPTR, DS, HTTPS, SVCB, TLSA, SSHFP]}
+                    ttl: {type: integer}
+                    rrdatas: {type: array, maxItems: 100, items: {type: string, maxLength: 4096}}
+              example:
+                path: "managedZones/my-zone/rrsets"
+                body: {name: "app.dev.example.com.", type: A, ttl: 300, rrdatas: ["192.0.2.10"]}
+            - method: PATCH
+              path: "managedZones/*/rrsets/*/*"
+              segment: *gcp_dns_segment
+              about: "Update a record set that is there: the zone, the record's full name and its type in the
+                path, and the whole record set in the body, its name and type the same as the path's."
+              body:
+                schema: *gcp_dns_rrset
+              example:
+                path: "managedZones/my-zone/rrsets/app.dev.example.com./A"
+                body: {name: "app.dev.example.com.", type: A, ttl: 300, rrdatas: ["192.0.2.11"]}
+      shape:
+        say: "Change DNS records in {managed_zone}: {record_type} records named {record_name}"
+        not:
+          - "Any other managed zone, and a record of another name or type in the zones named."
+          - "Deleting a record set, and creating or deleting a managed zone."
+          - "A zone's own settings: its name servers, DNSSEC, visibility and policies."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: managed_zone
+            about: "The Cloud DNS managed zones the agent may change records in, by the zone's name in the
+              project (not its DNS name)."
+            required: true
+            max: 2
+            absent: "every managed zone in the project"
+            values: listed
+            list:
+              through: gcp_dns_read
+              service: dns
+              path: "managedZones"
+              items: managedZones
+              value: name
+              label: dnsName
+              one:
+                path: "managedZones/*"
+            example: "my-zone"
+          - name: record_name
+            about: "The full names of the records the agent may change, in lower case with the dot at the end,
+              as app.dev.example.com. A * stands for any text, so *.dev.example.com. is every name under
+              dev.example.com."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^[a-z0-9_*-]+(\.[a-z0-9_*-]+)*\.$'}
+            under: managed_zone
+            inside: suffix
+            wildcard: flagged
+            absent: "anything"
+            example: "app.dev.example.com."
+          - name: record_type
+            about: "The types of record the agent may change."
+            required: true
+            max: 4
+            values: enum
+            enum: [A, AAAA, CNAME, TXT, MX, SRV, CAA, NS, PTR, SPF, NAPTR, DS, HTTPS, SVCB, TLSA, SSHFP]
+            absent: "all"
+            example: "A"
+        bind:
+          rest:
+            path: [managed_zone, record_name, record_type]
+            body: {name: record_name, type: record_type}
+  # A CUSTOM CHANGE on a vendor bab's own tools reach over REST (`bind.rest.custom`): a
+  # change no shape describes. The permission has no rule of its own. The request names
+  # the service (one the catalogue reads at one address, held to the project), the methods
+  # (POST, PUT, PATCH; never DELETE), the paths under that address and, when it can, the
+  # keys of the body; bab checks each one, the reviewer reads them as they will be held,
+  # and every such request says that it is custom. A path's `*` is one segment and is
+  # flagged. What the vendor's own tool never sends is never named: a call that reads
+  # data or hands back a credential, and a path with a segment that is never opened
+  # (bab/shapes.py `NEVER_OPENED`). Offered last. The two dimensions every custom change
+  # shares are written once, here.
+  - name: gcp_custom_change
+    tier: mutate
+    vendor: gcp
+    group: Custom
+    label: "Custom change"
+    description: "A change that no described change covers: the request names the Google Cloud service, the methods and
+      the paths of its API it needs, and the keys of the body, and a reviewer reads them as they will be held. Prefer
+      a described change whenever one fits, and ask for this only for a change the list does not have."
+    extra:
+      shape:
+        say: "Custom change on {service}: {method} {path} {body_key}"
+        not:
+          - "Any service, method and path the request does not name."
+          - "Deleting: no change made this way is sent as DELETE."
+          - "Secrets, keys, credentials, tokens and roles: a path that names one is never opened, and a call that reads data or hands back a credential is never sent."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Google Cloud service the change is on, by the short name the room reads it under, as dns, compute or run. One service a request."
+            required: true
+            max: 1
+            values: pattern
+            pattern: {regex: '^[a-z][a-z0-9]{1,39}$'}
+            absent: "no service"
+            example: "dns"
+          - &custom_method
+            name: method
+            about: "The methods the change is made with: POST, PUT, PATCH. DELETE is never one."
+            required: true
+            max: 3
+            values: enum
+            enum: [POST, PUT, PATCH]
+            absent: "no method"
+            example: "POST"
+          - name: path
+            about: "The paths the change is made on, each under the service's address for this project, as zones/us-central1-a/instances/web-1/reset. A * stands for one whole segment and is flagged: name each resource where the change is for known ones."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "no path"
+            example: "managedZones/my-zone/rrsets"
+          - &custom_body_key
+            name: body_key
+            about: "The keys of the body the change may set, a key inside another written with a dot, as
+              spec.replicas. Left out, the body is not held, which the reviewer is told."
+            required: false
+            max: 20
+            values: pattern
+            pattern: {regex: '^[A-Za-z_][A-Za-z0-9_.-]*$'}
+            absent: "with any body"
+            example: "ttl"
+        bind:
+          rest: {custom: true}
+
   # ---- azure: levels, as for aws and gcp. A level has no `roles` and no `rest` of its own: it
   # opens what the reads it covers open. ----
   - {name: azure_all_read, tier: read, vendor: azure, group: Access level, level: all, label: "Full read access",
@@ -1378,6 +1544,169 @@ actions:
           base: "https://management.azure.com/subscriptions/{subscription}"
           tools: [query]
           query: {api-version: "2022-10-01"}
+
+  # ---- azure: changes, as for gcp: a write shape whose `write` rules bab's own Azure tool
+  # holds to a scope in force, sent by `azure.change` with the `api-version` its entry sets.
+  # The token is the app registration's, which never leaves bab: what that app registration
+  # is assigned beside Reader is the outer wall. No rule deletes anything.
+  #
+  # Azure DNS record sets: a record set is made or replaced (PUT) or updated (PATCH) in the
+  # zones a request names, of the types and with the names it names. A name is the record's
+  # own, without the zone's: app, or @ for the zone itself.
+  - name: azure_dns_records_change
+    tier: mutate
+    vendor: azure
+    group: Networking
+    label: "Change DNS records in a zone"
+    description: "Create or update the DNS record sets a request names, in the Azure DNS zones it names"
+    extra:
+      rest:
+        - service: dns
+          base: "https://management.azure.com/subscriptions/{subscription}"
+          query: {api-version: "2018-05-01"}
+          write:
+            - method: PUT
+              path: "resourceGroups/*/providers/Microsoft.Network/dnsZones/*/*/*"
+              segment: &azure_dns_segment '^[A-Za-z0-9_@(][A-Za-z0-9_.()@-]{0,252}$'
+              about: "Create a record set, or replace the one that is there: the resource group, the zone, the
+                record type and the record's own name in the path, and in the body its TTL and its records."
+              body:
+                schema: &azure_dns_recordset
+                  type: object
+                  required: [properties]
+                  properties:
+                    properties:
+                      type: object
+                      properties:
+                        TTL: {type: integer}
+                        ARecords: {type: array, maxItems: 50, items: {type: object, required: [ipv4Address],
+                                   properties: {ipv4Address: {type: string, maxLength: 15}}}}
+                        AAAARecords: {type: array, maxItems: 50, items: {type: object, required: [ipv6Address],
+                                      properties: {ipv6Address: {type: string, maxLength: 45}}}}
+                        CNAMERecord: {type: object, required: [cname], properties: {cname: {type: string, maxLength: 255}}}
+                        TXTRecords: {type: array, maxItems: 50, items: {type: object, required: [value],
+                                     properties: {value: {type: array, maxItems: 20, items: {type: string, maxLength: 255}}}}}
+                        MXRecords: {type: array, maxItems: 50, items: {type: object, required: [preference, exchange],
+                                    properties: {preference: {type: integer}, exchange: {type: string, maxLength: 255}}}}
+                        SRVRecords: {type: array, maxItems: 50, items: {type: object, required: [priority, weight, port, target],
+                                     properties: {priority: {type: integer}, weight: {type: integer}, port: {type: integer},
+                                                  target: {type: string, maxLength: 255}}}}
+                        CAARecords: {type: array, maxItems: 50, items: {type: object, required: [flags, tag, value],
+                                     properties: {flags: {type: integer}, tag: {type: string, maxLength: 15},
+                                                  value: {type: string, maxLength: 1024}}}}
+                        NSRecords: {type: array, maxItems: 50, items: {type: object, required: [nsdname],
+                                    properties: {nsdname: {type: string, maxLength: 255}}}}
+                        PTRRecords: {type: array, maxItems: 50, items: {type: object, required: [ptrdname],
+                                     properties: {ptrdname: {type: string, maxLength: 255}}}}
+              example:
+                path: "resourceGroups/my-group/providers/Microsoft.Network/dnsZones/example.com/A/app"
+                body: {properties: {TTL: 300, ARecords: [{ipv4Address: "192.0.2.10"}]}}
+            - method: PATCH
+              path: "resourceGroups/*/providers/Microsoft.Network/dnsZones/*/*/*"
+              segment: *azure_dns_segment
+              about: "Update a record set that is there, leaving what the body does not name as it is."
+              body:
+                schema: *azure_dns_recordset
+      shape:
+        say: "Change DNS records in {zone} in {resource_group}: {record_type} records named {record_name}"
+        not:
+          - "Any other zone or resource group, and a record of another name or type in the zones named."
+          - "Deleting a record set, and creating or deleting a zone."
+          - "A zone's own settings, private DNS zones and anything else in the resource group."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: resource_group
+            about: "The resource group the zones are in, by its name. One resource group a request."
+            required: true
+            max: 1
+            absent: "every resource group in the subscription"
+            values: listed
+            list:
+              through: azure_resources_read
+              service: resources
+              path: "resourceGroups"
+              items: value
+              value: name
+              one:
+                path: "resourceGroups/*"
+            example: "my-group"
+          - name: zone
+            about: "The Azure DNS zones the agent may change records in, by name, in the resource group named."
+            required: true
+            max: 3
+            absent: "every DNS zone there"
+            values: listed
+            under: resource_group
+            list:
+              through: azure_dns_read
+              service: dns
+              path: "resourceGroups/{within}/providers/Microsoft.Network/dnsZones"
+              items: value
+              value: name
+              one:
+                path: "resourceGroups/{within}/providers/Microsoft.Network/dnsZones/*"
+            example: "example.com"
+          - name: record_type
+            about: "The types of record the agent may change."
+            required: true
+            max: 4
+            values: enum
+            enum: [A, AAAA, CNAME, TXT, MX, SRV, CAA, NS, PTR]
+            absent: "all"
+            example: "A"
+          - name: record_name
+            about: "The names of the records the agent may change, each the record's own name without the
+              zone's: app, or @ for the zone itself. A * stands for any text, so *.dev is every name under dev."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^(@|[A-Za-z0-9_*]([A-Za-z0-9_.*-]{0,251}))$'}
+            wildcard: flagged
+            absent: "anything"
+            example: "app"
+        bind:
+          rest:
+            path: [resource_group, zone, record_type, record_name]
+  # A custom change, as for gcp: on a service the catalogue reads, sent with that
+  # service's own `api-version`.
+  - name: azure_custom_change
+    tier: mutate
+    vendor: azure
+    group: Custom
+    label: "Custom change"
+    description: "A change that no described change covers: the request names the Azure service, the methods and
+      the paths of its API it needs, and the keys of the body, and a reviewer reads them as they will be held. Prefer
+      a described change whenever one fits, and ask for this only for a change the list does not have."
+    extra:
+      shape:
+        say: "Custom change on {service}: {method} {path} {body_key}"
+        not:
+          - "Any service, method and path the request does not name."
+          - "Deleting: no change made this way is sent as DELETE."
+          - "Secrets, keys, credentials, run commands, deployments and log tables: a path where a service keeps or hands back one is never opened."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Azure service the change is on, by the short name the room reads it under, as dns, network or compute: the change is sent with that service's api-version. One service a request."
+            required: true
+            max: 1
+            values: pattern
+            pattern: {regex: '^[a-z][a-z0-9]{1,39}$'}
+            absent: "no service"
+            example: "dns"
+          - *custom_method
+          - name: path
+            about: "The paths the change is made on, each what follows the subscription in an address, as resourceGroups/my-group/providers/Microsoft.Compute/virtualMachines/web-1/restart. A * stands for one whole segment and is flagged: name each resource where the change is for known ones."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "no path"
+            example: "resourceGroups/my-group/providers/Microsoft.Network/dnsZones/example.com/A/app"
+          - *custom_body_key
+        bind:
+          rest: {custom: true}
 
   # ---- datadog: one level over the twelve reads, which stay offered one by one. A lease for the
   # level is a key scoped to the union of their scopes. ----
@@ -1886,6 +2215,47 @@ actions:
           rest:
             path: [app]
             body: {id: person}
+  # A custom change, as for gcp (`bind.rest.custom`): on Okta's one service. What is never
+  # opened stays closed whatever a request names: tokens, credentials, factors, sessions,
+  # lifecycle, roles and grants, and in a body what a person signs in with.
+  - name: okta_custom_change
+    tier: mutate
+    vendor: okta
+    group: Custom
+    label: "Custom change"
+    description: "A change that no described change covers: the request names the Okta service, the methods and
+      the paths of its API it needs, and the keys of the body, and a reviewer reads them as they will be held. Prefer
+      a described change whenever one fits, and ask for this only for a change the list does not have."
+    extra:
+      shape:
+        say: "Custom change on {service}: {method} {path} {body_key}"
+        not:
+          - "Any service, method and path the request does not name."
+          - "Deleting: no change made this way is sent as DELETE."
+          - "Passwords, sign-in factors, sessions, API tokens, admin roles and an account's lifecycle: these are never read or changed, and what a person signs in with is never written."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Okta service the change is on: okta, the one there is, which is meant when it is left out."
+            required: true
+            max: 1
+            values: pattern
+            pattern: {regex: '^[a-z][a-z0-9]{1,39}$'}
+            absent: "no service"
+            example: "okta"
+          - *custom_method
+          - name: path
+            about: "The paths the change is made on, each under /api/v1, as groups/00g1abcdEFGH2ijkl3m4/users/00u1abcdEFGH2ijkl3m4. A * stands for one whole segment and is flagged: name each resource where the change is for known ones."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "no path"
+            example: "groups/00g1abcdEFGH2ijkl3m4/users/00u1abcdEFGH2ijkl3m4"
+          - *custom_body_key
+        bind:
+          rest: {custom: true}
 
   # ---- fastly: one level over five reads, and one permission that changes something. Each
   # says what it opens to bab's `fastly` toolset (`rest`), in the shape the okta permissions
@@ -2129,6 +2499,46 @@ actions:
           rest:
             path: [service]
             text: surrogate_key
+  # A custom change, as for gcp (`bind.rest.custom`): on Fastly's one service. The
+  # connection's token is still the outer wall, and API tokens and secret stores stay closed.
+  - name: fastly_custom_change
+    tier: mutate
+    vendor: fastly
+    group: Custom
+    label: "Custom change"
+    description: "A change that no described change covers: the request names the Fastly service, the methods and
+      the paths of its API it needs, and the keys of the body, and a reviewer reads them as they will be held. Prefer
+      a described change whenever one fits, and ask for this only for a change the list does not have."
+    extra:
+      shape:
+        say: "Custom change on {service}: {method} {path} {body_key}"
+        not:
+          - "Any service, method and path the request does not name."
+          - "Deleting: no change made this way is sent as DELETE."
+          - "API tokens and secret stores: a path that names one is never opened."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Fastly service the change is on: fastly, the one there is, which is meant when it is left out."
+            required: true
+            max: 1
+            values: pattern
+            pattern: {regex: '^[a-z][a-z0-9]{1,39}$'}
+            absent: "no service"
+            example: "fastly"
+          - *custom_method
+          - name: path
+            about: "The paths the change is made on, each under api.fastly.com, as service/SU1Z0isxPaozGVKXdv0eY/purge_all. A * stands for one whole segment and is flagged: name each resource where the change is for known ones."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "no path"
+            example: "service/SU1Z0isxPaozGVKXdv0eY/purge_all"
+          - *custom_body_key
+        bind:
+          rest: {custom: true}
 
   # ---- amplitude: one level. The room holds one service account (a client id and secret) and
   # each lease is a token Amplitude issues for it, read-only by Amplitude's own scope: Amplitude
@@ -2576,7 +2986,49 @@ actions:
             example: "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
         bind:
           rest:
-            body: {parents: folder}
+            body: {parents: folder}  # A custom change, as for gcp (`bind.rest.custom`): on Drive, Sheets or Docs, with the
+  # agent's own Google address. A lease for it carries the scopes that change files, so
+  # Google still decides which files by who each is shared with.
+  - name: gworkspace_custom_change
+    tier: mutate
+    vendor: gworkspace
+    group: Custom
+    label: "Custom change"
+    description: "A change that no described change covers: the request names the Google Workspace service, the methods and
+      the paths of its API it needs, and the keys of the body, and a reviewer reads them as they will be held. Prefer
+      a described change whenever one fits, and ask for this only for a change the list does not have."
+    extra:
+      scopes: ["drive.file", "documents", "spreadsheets", "presentations"]
+      shape:
+        say: "Custom change on {service}: {method} {path} {body_key}"
+        not:
+          - "Any service, method and path the request does not name."
+          - "Deleting: no change made this way is sent as DELETE."
+          - "A file that is not shared with the agent's own Google address as an editor: Google refuses it."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: service
+            about: "The Google Workspace service the change is on: drive, sheets or docs. One service a request."
+            required: true
+            max: 1
+            values: pattern
+            pattern: {regex: '^[a-z][a-z0-9]{1,39}$'}
+            absent: "no service"
+            example: "docs"
+          - *custom_method
+          - name: path
+            about: "The paths the change is made on, each under the service's address, as documents/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF:batchUpdate. A * stands for one whole segment and is flagged: name each resource where the change is for known ones."
+            required: true
+            max: 5
+            values: pattern
+            pattern: {regex: '^\S+$'}
+            wildcard: flagged
+            absent: "no path"
+            example: "documents/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF:batchUpdate"
+          - *custom_body_key
+        bind:
+          rest: {custom: true}
+
   # ---- mcp: any MCP server the room connects: its read tools, and a change that is asked
   # for the tools it is for. The same names on every server, granted per connection: holding
   # one on a server says nothing about the next. The server sees the connection's one token;

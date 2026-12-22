@@ -1502,7 +1502,8 @@ def test_every_gworkspace_permission_names_scopes_the_minter_takes():
     acts = catalogue.load("catalogues/room.yaml").for_vendor("gworkspace")
     assert [(a.name, a.tier) for a in acts] == [("gworkspace_files_read", "read"), ("gworkspace_files_write", "mutate"),
                                                 ("gworkspace_sheet_write", "mutate"), ("gworkspace_doc_write", "mutate"),
-                                                ("gworkspace_file_create", "mutate")]
+                                                ("gworkspace_file_create", "mutate"),
+                                                ("gworkspace_custom_change", "mutate")]
     for a in acts:
         assert a.extra["scopes"] and set(a.extra["scopes"]) <= GWORKSPACE_SCOPES, a.name
     assert all(s.endswith(".readonly") for s in acts[0].extra["scopes"])
@@ -1514,7 +1515,8 @@ def test_every_gworkspace_permission_names_scopes_the_minter_takes():
 def test_every_gcp_permission_names_its_roles_and_vertex_ai_is_the_one_user_role():
     cat = catalogue.load("catalogues/room.yaml")
     # A level names no role of its own: it stands for the roles of what it covers.
-    rows = {a.name: a for a in cat.for_vendor("gcp") if not a.level}
+    # A change names no role either: it runs as the connection's identity for changes (tests/test_rest_changes.py).
+    rows = {a.name: a for a in cat.for_vendor("gcp") if not a.level and a.shape is None}
     roles = {n: a.extra.get("roles") for n, a in rows.items()}
     assert all(roles.values()), roles
     assert len(rows) == 26

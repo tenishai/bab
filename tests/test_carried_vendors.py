@@ -13,6 +13,7 @@ from datetime import timedelta
 import httpx
 import pytest
 
+from bab import catalogue
 from bab.service.minters import GitHubMinter
 from tests.test_service import ADMIN, OWNER, connections_room, grant
 
@@ -258,6 +259,23 @@ def test_an_agent_that_holds_only_a_scoped_change_reaches_the_server_with_the_to
     assert gh.tokens() == [{"permissions": OPEN_TOKEN, "repositories": ["acme-web"]}]
     assert gh.call("github/write", "push_files", owner="acme", repo="acme-infra", branch="fix", files=[], message="m")[0].startswith(
         "ledger may not call push_files on github with owner/repo acme/acme-infra")
+    # A tool no change names is not sent on for an agent that holds only changes: one the server lists
+    # tomorrow is closed until a change names it, on the lane that writes.
+    for tool in ("merge_pull_request", "a_tool_added_later", "get_file_contents"):
+        assert gh.call("github/write", tool, owner="acme", repo="acme-web")[0] == (
+            f"ledger may not call {tool} on github: it holds only approved changes there, and no change names this tool")
+    # A tool the connection lists as reading only is still carried, with the token made for the scope.
+    listed = gh.c.put("/integrations/github/rules", json={"tools": {"read": ["get_file_contents", {"name": "list_commits"}]}},
+                      headers=ADMIN)
+    assert listed.status_code == 200, listed.text
+    said, sent = gh.call("github/write", "Get_File_Contents", owner="acme", repo="acme-web", path="README.md")
+    assert said is None and sent.headers["authorization"] == "Bearer ghs-1"
+    assert gh.call("github/write", "list_commits", owner="acme", repo="acme-web")[0] is None
+    assert gh.call("github/write", "merge_pull_request", owner="acme", repo="acme-web")[0].endswith("no change names this tool")
+    assert gh.tokens() == [{"permissions": OPEN_TOKEN, "repositories": ["acme-web"]}]
+    # The lane that reads only is as it was: the server is asked to change nothing there.
+    said, sent = gh.call("github", "a_tool_added_later", owner="acme", repo="acme-web")
+    assert said is None and sent.headers["x-mcp-readonly"] == "true"
     # The repository leaves the agent's set: the scope names nothing the set has, so no token is made and nothing is carried.
     gh.put("github-ledger", vendor="github", parent="github", ceiling=["github_repos_read"],
            spec={"name": "ledger's repositories", "repositories": [INFRA]})
@@ -475,6 +493,73 @@ def test_a_servers_tools_are_asked_for_by_name_and_every_request_says_their_argu
         r = pay.c.put("/integrations/bare", json={"vendor": "mcp", "ceiling": [MCP_READ], "spec": {"url": "https://x.example", "tools": bad}},
                       headers=ADMIN)
         assert r.status_code == 422 and says in r.json()["detail"], bad
+
+
+def test_what_a_listing_says_a_change_opens_and_that_it_is_custom_is_a_contract_the_room_reads(pay):
+    """The room renders a request and a grant from these keys: `opens[].tool` (with `*` for
+    every tool of a named-tools change left open) and `custom` on the row of a custom change."""
+    def rows():
+        return ({r["id"]: r for r in pay.c.get("/requests?status=all", headers=ADMIN).json()["requests"]},
+                {g["request_id"]: g for g in pay.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"]})
+
+    def ask(integration, shape, scope, **more):
+        filed = pay.c.post("/requests", json={"agent": "ledger", "integration": integration, "permissions": [shape],
+                                              "scope": scope, "reason": WHY, **more}, headers=OWNER)
+        assert filed.status_code == 201, filed.text
+        return filed.json()
+
+    one = ask("pay", CALL, {"tool": ["create_thing", "update_thing"]})
+    every = ask("pay", CALL, {}, widened_because="Ledger runs the whole of the pay runbook.")
+    named = [{"tool": "create_thing", "arguments": [], "line": "create_thing, with any arguments"},
+             {"tool": "update_thing", "arguments": [], "line": "update_thing, with any arguments"}]
+    whole = [{"tool": "*", "arguments": [], "line": "every tool, with any arguments"}]
+    # The answer to filing, the queue and, once approved, the grant: the same entries, a tool by its name.
+    assert (one["opens"], every["opens"]) == (named, whole) and "custom" not in one
+    requests, _ = rows()
+    assert (requests[one["id"]]["opens"], requests[every["id"]]["opens"]) == (named, whole)
+    # A custom change says so on its own row, whichever family holds it.
+    pay.put("aws-prod", vendor="aws", ceiling=["aws_inventory_read"], spec={"role_arn": "arn:aws:iam::123456789012:role/Room"})
+    custom = ask("aws-prod", "aws_custom_change", {"action": ["route53:ChangeResourceRecordSets"],
+                                                   "resource": ["arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ"]})
+    assert custom["custom"] is True and rows()[0][custom["id"]]["custom"] is True
+    decided = pay.c.post("/requests/decide", json={"ids": [one["id"], every["id"], custom["id"]], "verdict": "approve"},
+                         headers=ADMIN).json()["results"]
+    assert [d["status"] for d in decided] == ["approved"] * 3
+    requests, grants = rows()
+    assert (grants[one["id"]]["opens"], grants[every["id"]]["opens"]) == (named, whole)
+    assert grants[custom["id"]]["custom"] is True and requests[custom["id"]]["custom"] is True
+    assert "custom" not in grants[one["id"]] and "custom" not in requests[every["id"]]
+
+
+def test_the_shapes_route_says_each_shapes_family_its_tools_and_where_an_agent_asks(gh):
+    cat = catalogue.load("catalogues/room.yaml")
+    found = gh.c.get("/integrations/github-ledger/shapes", headers=OWNER).json()
+    assert "ask_on" not in found
+    assert [(s["shape"], s["family"], s["tools"]) for s in found["shapes"]] == [
+        (name, "carried", list(cat.action(name).shape.bind["tools"])) for name in (REVIEW, OPEN)]
+    assert all(s["tools"] and "tools_named_by" not in s and "ask_on" not in s for s in found["shapes"])
+    # A change whose tools are the scope's own values names the dimension, and lists none.
+    gh.put("pay", vendor="mcp", ceiling=["mcp_tools_read"], credential={"token": "tok-pay"}, spec={"url": "https://mcp.pay.example"})
+    (named,) = gh.c.get("/integrations/pay/shapes", headers=OWNER).json()["shapes"]
+    assert (named["family"], named["tools"], named["tools_named_by"]) == ("carried", [], "tool")
+    # The other families say theirs.
+    gh.put("aws-prod", vendor="aws", ceiling=["aws_inventory_read"], spec={"role_arn": "arn:aws:iam::123456789012:role/Room"})
+    assert [(s["family"], "tools" in s) for s in gh.c.get("/integrations/aws-prod/shapes", headers=OWNER).json()["shapes"]] == [
+        ("aws", False), ("aws", False)]
+    # The connection keeps no set. With an agent named, the answer says which set that agent asks on.
+    lead = "github keeps no set of repositories for a change to be within"
+    plain = gh.c.get("/integrations/github/shapes", headers=OWNER).json()
+    assert "ask_on" not in plain and {s["why_not"] for s in plain["shapes"]} == {f"{lead}: it is asked for on an agent's own set"}
+    mine = gh.c.get("/integrations/github/shapes?agent=ledger", headers=OWNER).json()
+    assert mine["ask_on"] == "github-ledger"
+    assert [(s["offered"], s["why_not"], s["ask_on"]) for s in mine["shapes"]] == [
+        (False, f"{lead}: for ledger it is asked for on github-ledger", "github-ledger")] * 2
+    # An agent with no set there yet is told so, and a row that is asked on itself names no other.
+    none = gh.c.get("/integrations/github/shapes?agent=watson", headers=OWNER).json()
+    assert none["ask_on"] is None and {s["why_not"] for s in none["shapes"]} == {
+        f"{lead}: watson has no set of its own under github yet"}
+    own = gh.c.get("/integrations/github-ledger/shapes?agent=ledger", headers=OWNER).json()
+    assert own["ask_on"] is None and all(s["offered"] and "ask_on" not in s for s in own["shapes"])
 
 
 def test_a_named_tool_is_called_under_its_grant_and_every_other_tool_is_as_it_was(pay):

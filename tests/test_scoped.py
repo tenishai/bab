@@ -31,6 +31,7 @@ from tests.test_tools_gworkspace import (
 )
 from tests.test_tools_gworkspace import DOC as DOC_WRITE
 
+CUSTOM = "gworkspace_custom_change"
 BUDGET, FORECAST = FILE, "1ForecastForecastForecastForecastForecast01"
 VIEWED, DOC, GONE = ("1ViewOnlyViewOnlyViewOnlyViewOnlyViewOnly02", "1DocDocDocDocDocDocDocDocDocDocDocDocDoc003",
                      "1GoneGoneGoneGoneGoneGoneGoneGoneGoneGone04")
@@ -110,10 +111,12 @@ def opened(out) -> list[dict]:
 def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_each_is(r):
     # Connected with the read level alone: the shape rides with any ceiling, and a reviewer is the control.
     row = next(i for i in r.c.get("/integrations", headers=ADMIN).json()["integrations"] if i["integration"] == "workspace")
-    assert row["ceiling"] == [READ, SHEET, DOC_WRITE, CREATE]
+    assert row["ceiling"] == [READ, SHEET, DOC_WRITE, CREATE, CUSTOM]
     out = r.c.get("/integrations/workspace/shapes", headers=OWNER).json()
     assert (out["integration"], out["vendor"], out["why_not"]) == ("workspace", "gworkspace", None)
-    assert [s["shape"] for s in out["shapes"]] == [SHEET, DOC_WRITE, CREATE]
+    # The custom change comes last, and says that it is one.
+    assert [(s["shape"], s.get("custom", False)) for s in out["shapes"]] == [
+        (SHEET, False), (DOC_WRITE, False), (CREATE, False), (CUSTOM, True)]
     shape = out["shapes"][0]
     assert (shape["shape"], shape["label"], shape["say"], shape["offered"], shape["why_not"]) == (
         SHEET, "Change cells in a Sheet", "Change cells of {range} in {spreadsheet}", True, None)
@@ -128,7 +131,8 @@ def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_ea
     # The catalogue marks it, so a picker of permissions leaves it out; no other row carries the key.
     rows = [p for g in r.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]]
     assert [(p["name"], p["hidden"], p.get("shape")) for p in rows] == [
-        (READ, False, None), (WRITE, True, None), (SHEET, False, True), (DOC_WRITE, False, True), (CREATE, False, True)]
+        (READ, False, None), (WRITE, True, None), (SHEET, False, True), (DOC_WRITE, False, True), (CREATE, False, True),
+        (CUSTOM, False, True)]
     # Nothing was asked of Google to say it, and it is the console's to read, not an agent's.
     assert r.google.sent == [] and r.c.get("/integrations/workspace/shapes").status_code == 401
     assert r.c.get("/integrations/nope/shapes", headers=OWNER).status_code == 404
@@ -743,12 +747,32 @@ def test_a_connection_made_before_a_shape_gains_it_when_the_service_starts():
     c = TestClient(app)
     listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]}
     # The shape rides with a ceiling that reads; a change of any other kind is still not added to one.
-    assert listed == {"workspace": [READ, SHEET, DOC_WRITE, CREATE], "idle": [],
-                      "okta": ["okta_directory_read", "okta_logs_read", "okta_group_member_add", "okta_app_assign"]}
+    assert listed == {"workspace": [READ, SHEET, DOC_WRITE, CREATE, CUSTOM], "idle": [],
+                      "okta": ["okta_directory_read", "okta_logs_read", "okta_group_member_add", "okta_app_assign",
+                               "okta_custom_change"]}
     assert Tuple("team:sre", f"ceiling_{SHEET}", "integration:workspace") in store.tuples
     assert not [t for t in store.tuples if t.relation in (f"ceiling_{WRITE}", "ceiling_okta_access_write")]
     caught = [e["detail"] for e in c.get("/events?kind=integration.ceiling_caught_up", headers=ADMIN).json()["events"]]
-    assert {"integration": "workspace", "added": [SHEET, DOC_WRITE, CREATE]} in caught and len(caught) == 2
+    assert {"integration": "workspace", "added": [SHEET, DOC_WRITE, CREATE, CUSTOM]} in caught and len(caught) == 2
+
+
+def test_a_scoped_request_that_is_taken_back_keeps_its_line_and_grants_nothing(r):
+    filed = ask(r, {"spreadsheet": [BUDGET], "range": "Totals!A1:D50"}).json()
+    out = r.c.post(f"/requests/{filed['id']}/withdraw", headers=OWNER)
+    assert out.status_code == 200, out.text
+    row = out.json()
+    # What was asked is still said as it was asked, under a status that is not a reviewer's verdict.
+    assert (row["status"], row["kind"], row["said"], row["term"]) == (
+        "withdrawn", "scoped", "Change cells of Totals!A1:D50 in Budget 2027", "no end date")
+    assert row["opens"] == filed["opens"] and row["scope"] == filed["scope"]
+    assert r.c.get("/requests", headers=ADMIN).json()["requests"] == []
+    assert r.c.get("/requests?status=all", headers=ADMIN).json()["requests"][-1]["status"] == "withdrawn"
+    # A reviewer's approval afterwards is skipped: no grant, and the change is still closed to the agent.
+    assert decide(r, filed["id"]).json()["results"] == [{"id": filed["id"], "status": "skipped", "reason": "not a pending request"}]
+    assert [g for g in r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"] if g["permission"] == SHEET] == []
+    assert r.events("request.withdrawn") == [{
+        "request": filed["id"], "agent": "ledger", "integration": "workspace", "request_kind": "scoped", "permissions": 1,
+        "requested_by": OWNER["X-Bab-Actor"], "own": True, "shape": SHEET}]
 
 
 def test_nothing_secret_is_in_an_answer_an_event_a_ledger_row_or_a_log_line(r, caplog):

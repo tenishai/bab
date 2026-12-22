@@ -21,6 +21,13 @@ project a call is for, Google's own words for a refusal, and the toolset with it
 tools that read inside a window (`logs`, `metrics`). A name that rest.py now has and
 this module had before is still here, with Google Cloud's profile already in it.
 
+A change is `change`: one POST, PUT or PATCH that a write shape of the catalogue allows
+(`extra.rest` `write` rules, each held to a scope a reviewer approved) or that a custom
+change approved for the agent names. It is sent by rest.py `change` and is put on record
+as `tool.wrote`. It runs on a lease of its own, for the one permission it is made under:
+that token is for the connection's identity for changes (`change_service_account`), which
+no read is ever sent with, and the token reads are sent with can change nothing.
+
 Settled, in this order, each as a sentence:
 
 - the project: a row the agent holds, by its project id or the room's name for it;
@@ -81,6 +88,7 @@ from bab.service.tools import (
 NAME = "gcp"
 VENDOR = "gcp"
 READ_SCOPE = "gcp:read"
+WRITE_SCOPE = "gcp:write"
 # The project an example is checked with when the catalogue is read.
 SAMPLE_PROJECT = "my-project-1234"
 
@@ -89,6 +97,11 @@ DATA_VERBS = (":access", ":decrypt", ":pull", ":export")
 # and a call whose answer is a credential, or that signs as someone.
 CREDENTIAL_VERBS = (":signBlob", ":signJwt", ":generateAccessToken", ":generateIdToken")
 CREDENTIAL_ENDS = ("/authString",)
+# Never changed, whatever a catalogue or a request says: what decides who may do what. A
+# call that sets a resource's IAM policy, on any service, and every change on the services
+# whose whole purpose is identity. Reads of them are the read permissions' to open.
+GRANT_ENDS = (":setIamPolicy",)
+GRANT_SERVICES = ("iam", "iamcredentials")
 # The reads Google spells as a POST. One is sent only where the catalogue writes it as a
 # `post` rule, with the body written there. Nothing else is ever a POST from `read`.
 POST_VERBS = (":getIamPolicy",)
@@ -151,6 +164,7 @@ GCP = rest.Profile(
     auth="Bearer", token_field="gcp_access_token", tie_field="gcp_project", user_agent="bab-tools",
     never_data=DATA_VERBS, never_credential=CREDENTIAL_VERBS, never_credential_ends=CREDENTIAL_ENDS,
     never_query=NEVER_QUERY, form_key="alt", form_value="json", post_verbs=POST_VERBS,
+    writes=True, change_apart=True, never_grant_ends=GRANT_ENDS, never_grant_services=GRANT_SERVICES,
     page_token="nextPageToken", error_text=("error", "message"),
     service_example="compute", query_examples="fields, pageToken, filter",
     narrow=NARROW, shorten="trim it with fields=, or ask for a smaller page",
@@ -427,11 +441,14 @@ def projects(call: Call) -> dict[str, Any]:
             # follows with what it opens, as a permission held by its own name does.
             "permissions": [{"permission": levels[name].label or name, "covers": list(levels[name].covers)}
                             if name in levels else
-                            {"permission": name, "opens": _opens(found.get(name, ()), project)}
+                            {"permission": name, "opens": _opens(found.get(name, ()), project),
+                             **rest.approved(cat, name, row.get("scopes"))}
                             for name in row["expanded"]],
             **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
             "note": "pass a service and a path under it to gcp.read; * in a path is one name, ** is the rest. "
-                    "A permission that opens nothing here has no tool in this toolset"}
+                    "A permission that opens nothing here has no tool in this toolset"
+                    + (". A permission that lists approved_for allows its changes, with gcp.change, for those and "
+                       "nothing else" if any(getattr(cat.action(name), "shape", None) for name in row["expanded"]) else "")}
 
 
 def read(call: Call) -> str:
@@ -465,6 +482,17 @@ def read(call: Call) -> str:
         return redacted(data, now.rest.redact) if now.rest.redact else data
 
     return fitted(lease.ask(once))
+
+
+def change(call: Call) -> dict[str, Any]:
+    """One change on one of the project's APIs: a method, a path and a body that a change
+    approved for the agent there allows (rest.py `change`)."""
+    arguments = call.arguments
+    method, body = rest.changed(GCP, arguments)
+    service, path = _service(arguments), _path(arguments)
+    call.operation = service
+    row = project_row(call)
+    return rest.change(GCP, call, _rules(call), row, project_id(row), service, method, path, body)
 
 
 def _log_text(entry: dict, cap: int) -> str:
@@ -625,6 +653,21 @@ TOOLSET = Toolset(
                                                             "\"pageToken\": \"...\"}."},
              }, "required": ["service", "path"]},
              run=_named("read", read)),
+        Tool(name="change",
+             description="Make one change on one of a project's Google Cloud APIs: a POST, PUT or PATCH on a path, "
+                         "with a body, that a change approved for you on that project allows and nothing else "
+                         "(gcp.projects lists what is approved, under approved_for). It is sent as the project's "
+                         "identity for changes and put on record under your name. Nothing is ever deleted.",
+             input_schema={"type": "object", "properties": {
+                 "project": _PROJECT,
+                 "service": {"type": "string", "description": "The service's short name, as gcp.projects lists it."},
+                 "method": {"type": "string", "enum": list(rest.WRITE_METHODS)},
+                 "path": {"type": "string", "description": "The path under the service, as the approved change names "
+                                                           "it, e.g. managedZones/my-zone/rrsets."},
+                 "body": {"type": "object", "description": "The body, as the change takes it. Left out for a change "
+                                                           "that takes none."},
+             }, "required": ["service", "method", "path"]},
+             run=_named("change", change), risk="write", scope=WRITE_SCOPE),
         Tool(name="logs",
              description=f"Cloud Logging entries in a project, newest first, inside a window: the last minutes asked "
                          f"for, or a from/to window up to a day wide and up to {LOG_BACK_DAYS} days back. Each entry "

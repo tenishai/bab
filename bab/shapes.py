@@ -25,6 +25,8 @@ A shape says:
 - `bind`: how a scope holds the permission's own rules, under the name of the family that
   enforces it. One family is here, `rest` (`RestFamily`): which dimension pins each `*`
   of a write rule's path, which holds its `{text}`, which narrows a value of its body.
+  A custom change of that family (`bind.rest.custom`) has no rule of its own: the
+  request names the service, the methods, the paths and the keys of the body.
 
 A scoped grant has no end unless one is asked for or a reviewer sets one: `days`, from
 `DAYS`.
@@ -59,6 +61,8 @@ EVERYTHING = ("*", "all", "any", "every", "everything")
 DAYS = (1, 365)
 NO_END = "no end date"
 SCOPE_VERSION = 1
+# What every request for a custom change tells its reviewer, whichever family holds it.
+CUSTOM_FLAG = "custom change: not one of the room's described changes"
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _PLACE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 _BAD_TEXT = re.compile(r"[\x00-\x1f\x7f]")
@@ -67,6 +71,8 @@ _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}(\.[A-Za-z_][A-Za-z0-9_-]{0,63}
 SEARCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$")
 # What a listed value may be when it is put into an address: one plain segment.
 SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,199}$")
+# Where the value of the dimension a listed one is under goes in its list's path.
+WITHIN = "{within}"
 
 # ---- what no catalogue may open, whatever it says -----------------------------------
 # A catalogue is data, and these are not its to change. Path segments that are never
@@ -85,6 +91,19 @@ ALWAYS_REDACTED = ("password", "secret", "client_secret", "private_key", "access
 # matched at the end of the key's path from the top of the body.
 NEVER_WRITTEN = (*ALWAYS_REDACTED, "credentials", "profile.login", "profile.email", "profile.secondEmail",
                  "profile.mobilePhone", "profile.primaryPhone")
+
+
+# What no change may name because it decides who may do what, for a vendor whose toolset is
+# data alone (bab/service/rest.py `profile_for`; a toolset with code of its own keeps its
+# list beside its other ones). Each is a whole path segment, or with a `/` or a `*` in it a
+# glob over the whole path, in any case. Okta: anything under `iam`, and the admin roles of
+# a person or a group. A read of the same path is the read permissions' to open or not.
+NEVER_GRANTED = {"okta": ("iam/**", "users/*/roles", "users/*/roles/**", "groups/*/roles", "groups/*/roles/**")}
+# What a custom change may name and its reviewer is told of, by vendor: a glob as above,
+# and what a change there does. Sharing a file is ordinary work in Google Workspace, so it
+# is said and not refused.
+CHANGE_FLAGS = {"gworkspace": (("files/*/permissions", "shares files with other people or accounts, or changes who can open them"),
+                               ("files/*/permissions/**", "shares files with other people or accounts, or changes who can open them"))}
 
 
 class ShapeError(ValueError):
@@ -308,6 +327,19 @@ def _rule_key(method: Any, path: Any) -> str:
     return f"{method} {path}"
 
 
+_CUSTOM_PATH = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9._:@/*-]{0,199}$")
+
+
+def _leaves(body: Any, path: str = "") -> set[str]:
+    """The dotted path of every key a body sets, from its top. A list is read through: its
+    items are at the path of the key that holds it. A key that holds nothing is itself one."""
+    if isinstance(body, dict) and body:
+        return {leaf for key, inner in body.items() for leaf in _leaves(inner, f"{path}.{key}" if path else str(key))}
+    if isinstance(body, list) and body:
+        return {leaf for inner in body for leaf in _leaves(inner, path)}
+    return {path} if path else set()
+
+
 class RestFamily:
     """A shape enforced by the REST engine (bab/service/rest.py): the permission's
     `extra.rest` holds write rules and nothing else, and `bind.rest` says how a scope
@@ -319,6 +351,20 @@ class RestFamily:
     key that holds a list the dimension every item of it must be one of. `table`
     names the key of a rule's body that holds the rows written at the `{text}`: the table
     is then held to the value too, and not only the range that says where it starts.
+
+    A `*` is pinned by one of a dimension's values as it is written, or for a `pattern`
+    dimension by a value that holds it (a value with a `*` of its own stands for any text
+    there); so is a bound value of a body. A rule with fewer `*` than `path` names is
+    pinned by the first of them.
+
+    A custom change (`custom: true`, and nothing else) is on a permission with no
+    `extra.rest`: the rules are the request's own. Its dimensions are `service` (one of
+    the vendor's services the catalogue names a base for), `method` (among `METHODS`),
+    `path` (paths under that base, a `*` for one segment) and `body_key` (the dotted keys
+    a body may set; left out, any). `custom_fits` holds a call to one such scope, and
+    `custom_problem` and `key_problem` say why a path or a key is not one a request may
+    name. What only the service knows (which services there are, what the vendor's own
+    tool never sends) is added to a check by bab/service/rest.py `vet`.
 
     A `listed` dimension's `list` is a read of the same vendor: `through` (the read
     permission whose access reads it), `service`, `path` and `query` for many values with
@@ -334,6 +380,12 @@ class RestFamily:
     # by the engine: no other caller is leased a credential for such a permission.
     tools_alone = True
     BIND_KEYS = ("path", "text", "unbounded", "body", "table")
+    # A custom change: its dimensions, in order, the methods a change may be (DELETE is the
+    # destroy tier's, and no shape is of it), and what a request with no body key is told.
+    CUSTOM = ("service", "method", "path", "body_key")
+    PLURALS = (("services", "service"), ("methods", "method"), ("paths", "path"), ("body_keys", "body_key"))
+    METHODS = ("POST", "PUT", "PATCH")
+    BODY_FREE = "no body_key named: a call may send any body, less the keys that are never written"
     LIST_KEYS = ("through", "service", "path", "query", "search", "items", "value", "label", "keep", "one")
     ONE_KEYS = ("path", "query", "keep")
 
@@ -346,6 +398,8 @@ class RestFamily:
 
     def bind(self, extra: dict, dimensions: tuple[Dimension, ...], raw: Any) -> dict:
         names = {d.name: d for d in dimensions}
+        if isinstance(raw, dict) and "custom" in raw:
+            return self._bind_custom(extra, dimensions, raw)
         if not isinstance(raw, dict) or set(map(str, raw)) - set(self.BIND_KEYS):
             raise ShapeError(f"bind.rest takes {', '.join(self.BIND_KEYS)} and nothing else")
         entries = extra.get("rest")
@@ -360,20 +414,23 @@ class RestFamily:
         if not isinstance(path, list) or not all(isinstance(name, str) and name in names for name in path):
             raise ShapeError("bind.rest.path names a dimension for each * of a rule's path, in order")
         for name in path:
-            if names[name].values == "pattern":
-                raise ShapeError(f"bind.rest.path names {name}, which must not be a pattern: a * is one of the "
-                                 "values asked for")
+            if names[name].pattern is not None and names[name].pattern.form:
+                raise ShapeError(f"bind.rest.path names {name}, whose values are a {names[name].pattern.form} form: "
+                                 "a * is one of a dimension's values as they are written")
         if not isinstance(text, str) or (text and (text not in names or names[text].values != "pattern")):
             raise ShapeError("bind.rest.text names the pattern dimension a rule's {text} must lie within")
         keys = [_rule_key(rule.get("method"), rule.get("path")) for _, rule in rules]
         for (_, rule), key in zip(rules, keys, strict=True):
             glob = rule.get("path") if isinstance(rule.get("path"), str) else ""
-            if "**" in glob or glob.count("*") != len(path):
+            if "**" in glob or glob.count("*") > len(path):
                 raise ShapeError(f"rule {key!r} has {glob.count('*')} * in its path and bind.rest.path names "
                                  f"{len(path)}: every * is pinned by a dimension")
             if text and "{text}" not in glob:
                 raise ShapeError(f"rule {key!r} has no {{text}} for {text} to hold: every rule of a shape whose "
                                  "bind names text takes one")
+        if path and not any(str(rule.get("path") or "").count("*") == len(path) for _, rule in rules):
+            raise ShapeError(f"bind.rest.path names {len(path)} dimensions and no rule has that many * in its path: "
+                             "a dimension pins a * of some rule")
         if not isinstance(unbounded, list) or not all(isinstance(key, str) and key in keys for key in unbounded) \
                 or (unbounded and not text):
             raise ShapeError("bind.rest.unbounded lists rules of this permission, each as METHOD path, and needs "
@@ -396,6 +453,113 @@ class RestFamily:
         if idle is not None:
             raise ShapeError(f"dimension {idle} narrows nothing: bind.rest says what each dimension holds")
         return {"path": list(path), "text": text, "unbounded": list(unbounded), "body": dict(body), "table": table}
+
+    def _bind_custom(self, extra: dict, dimensions: tuple[Dimension, ...], raw: dict) -> dict:
+        if raw.get("custom") is not True or set(raw) != {"custom"}:
+            raise ShapeError("bind.rest.custom is true, and says nothing else: the request names what it is for")
+        if extra.get("rest"):
+            raise ShapeError("is a custom change on a permission that lists rules of its own (extra.rest): a custom "
+                             "change's rules are the request's")
+        if tuple(d.name for d in dimensions) != self.CUSTOM:
+            raise ShapeError(f"a custom change takes the dimensions {', '.join(self.CUSTOM)}, in that order")
+        service, method, path, key = dimensions
+        if method.values != "enum" or set(method.enum) - set(self.METHODS) \
+                or any(d.values != "pattern" or d.pattern.form for d in (service, path, key)) \
+                or path.wildcard != "flagged" or service.wildcard or key.wildcard:
+            raise ShapeError(f"a custom change's method is an enum among {', '.join(self.METHODS)}; its service, path "
+                             "and body_key are patterns, and only its path takes a wildcard, as flagged")
+        return {"custom": True, "path": [], "text": "", "unbounded": [], "body": {}, "table": ""}
+
+    @staticmethod
+    def custom_problem(path: str) -> str | None:
+        """Why `path` is not one a custom change may name, as the end of a sentence, or
+        None: plain characters under the service's base, a `*` for one whole segment (or
+        the name before a `:verb`), never `**`, and no segment that is never opened."""
+        if not _CUSTOM_PATH.match(path) or "//" in path or path.endswith("/") or ".." in path:
+            return ("is not a path under the service's base: letters, digits and . _ - : @ /, with * for one "
+                    "segment, and no / at either end")
+        if "**" in path:
+            return "holds **: a change names every segment of its path, and a * stands for one"
+        for segment in path.split("/"):
+            name, _, verb = segment.partition(":")
+            if "*" in verb or ("*" in name and name != "*"):
+                return "holds a * beside other text: a * stands for one whole segment, or the name before a :verb"
+        closed = never_opened(path)
+        return f"names {closed}, which is never opened" if closed else None
+
+    @staticmethod
+    def key_problem(key: str) -> str | None:
+        """Why `key` is not a key of a body a custom change may name, or None."""
+        if not _KEY.match(key):
+            return "is not a key of a body: a plain name, or names joined by dots for a key inside another"
+        return "is never written: a credential, or what a person signs in with" if never_written(key) else None
+
+    @staticmethod
+    def custom_match(glob: str, path: str, loose: bool = False) -> bool:
+        """Whether a call's path is one a custom change's path names: a `*` is one segment
+        with no `:` in it, so a `:verb` is opened only where the path writes it out.
+        `loose` is for a vendor that reads a path in any case."""
+        pattern = "[^/:]+".join(re.escape(part) for part in glob.split("*"))
+        return re.fullmatch(pattern, path, re.IGNORECASE if loose else 0) is not None
+
+    def custom_fits(self, shape: Shape, doc: Any, *, service: str, method: str, path: str, body: Any,
+                    loose: bool = False) -> str | None:
+        """Whether one change fits one scope of a custom change: the scope's path that
+        names the call's, or None. The call is on the scope's service, by one of its
+        methods, on a path one of its paths names, and every key its body sets is one the
+        scope names or lies under one. A scope that names no key holds no body, and a
+        call that sends no body sets no key."""
+        where = doc.get("where") if isinstance(doc, dict) else None
+        if not shape.bind.get("custom") or not isinstance(where, dict) \
+                or not all(isinstance(values, list) for values in where.values()):
+            return None
+        if service not in (where.get("service") or []) or method not in (where.get("method") or []):
+            return None
+        keys = [key for key in where.get("body_key") or [] if isinstance(key, str)]
+        if keys and not all(any(leaf == key or leaf.startswith(key + ".") for key in keys) for leaf in _leaves(body)):
+            return None
+        return next((glob for glob in where.get("path") or [] if isinstance(glob, str)
+                     and self.custom_problem(glob) is None and self.custom_match(glob, path, loose)), None)
+
+    def written(self, shape: Shape, scope: Any) -> Any:
+        """A custom change's scope as `check` reads it: each plural under its own name, a
+        method in upper case, a path without the `/` it may start with. Any other shape's
+        scope, and anything that cannot be read, is left as it came."""
+        if not shape.bind.get("custom") or not isinstance(scope, dict):
+            return scope
+        out = dict(scope)
+        for plural, name in self.PLURALS:
+            if plural in out and name not in out:
+                out[name] = out.pop(plural)
+        for name, tidy in (("method", lambda v: v.strip().upper()), ("path", lambda v: v.strip().lstrip("/"))):
+            given = [out[name]] if isinstance(out.get(name), str) else out.get(name)
+            if isinstance(given, list) and all(isinstance(v, str) for v in given):
+                out[name] = [tidy(v) for v in given]
+        return out
+
+    def said(self, shape: Shape, doc: dict) -> str | None:
+        """The line of a custom change, made from what it names; None for a described
+        change, whose line is its own `say`."""
+        if not shape.bind.get("custom"):
+            return None
+        where = _mapping(doc.get("where"))
+        service, methods, paths, keys = (list(where.get(name) or []) for name in self.CUSTOM)
+        named = ", ".join(p if len(p) <= 80 else p[:80] + "..." for p in paths[:2]) \
+            + (f" and {len(paths) - 2} more" if len(paths) > 2 else "")
+        body = f", body keys {_and(keys)}" if keys else ""
+        return f"Custom change on {_and(service) if service else 'no service'}: " \
+               f"{_and(methods) if methods else 'no method'} {named or 'no path'}{body}"
+
+    def marks(self, action: Any) -> dict:
+        """What a listing of shapes says of this one besides."""
+        return {"custom": True} if action.shape.bind.get("custom") else {}
+
+    def notes(self, extra: dict, shape: Shape, where: dict) -> tuple[str, ...]:
+        """What every request for a custom change tells its reviewer: that it is custom,
+        and, when it names no key of the body, that the body is not held."""
+        if not shape.bind.get("custom"):
+            return ()
+        return (CUSTOM_FLAG,) if where.get("body_key") else (CUSTOM_FLAG, self.BODY_FREE)
 
     def listing(self, dimension: str, raw: Any) -> dict:
         at = f"dimension {dimension} list"
@@ -452,7 +616,8 @@ class RestFamily:
             opened = [glob for entry in (rest if isinstance(rest, list) else []) if isinstance(entry, dict)
                       and entry.get("service") == said["service"] for glob in entry.get("allow") or []]
             for glob in (said["path"], said["one"]["path"]):
-                if glob not in opened:
+                # The value of the dimension this one is under stands where the read writes a *.
+                if glob.replace(WITHIN, "*") not in opened:
                     raise ShapeError(f"dimension {dim.name} list reads {glob!r} on {said['service']}, which "
                                      f"{said['through']} does not open: write it as that permission's allow does")
 
@@ -474,6 +639,15 @@ class RestFamily:
         be, the method, the path with the value in it, what its `{text}` is held to, the
         body it takes and what a value of that body is held to."""
         where = _mapping(doc.get("where"))
+        if shape.bind.get("custom"):
+            # As it will be held: one entry for each method on each path, the keys a body
+            # may set, and the address the service is at when the check knew it.
+            service = str((where.get("service") or [""])[0])
+            keys = list(where.get("body_key") or [])
+            base = str(_mapping(doc.get("on")).get("base") or "")
+            return [{"service": service, "method": method, "path": path, "body": {"keys": keys} if keys else "any",
+                     "custom": True, **({"base": base} if base else {})}
+                    for method in where.get("method") or [] for path in where.get("path") or []]
         out = []
         for entry, rule in self.rules(extra):
             key = _rule_key(rule.get("method"), rule.get("path"))
@@ -501,8 +675,8 @@ class RestFamily:
         if not isinstance(where, dict) or not all(isinstance(values, list) for values in where.values()):
             return False
         names = shape.bind.get("path", ())
-        if len(stars) != len(names) or any(where.get(name) and star not in where[name]
-                                           for star, name in zip(stars, names, strict=True)):
+        if len(stars) > len(names) or any(where.get(name) and not self._held(shape, name, where[name], star)
+                                          for star, name in zip(stars, names, strict=False)):
             return False
         texts = self._texts(shape, where, rule)
         if texts is not None:
@@ -521,9 +695,18 @@ class RestFamily:
             # A key that holds a list is held whole: something is in it, and each is a value.
             sent = _dig(body, key)
             sent = sent if isinstance(sent, list) else [sent]
-            if not sent or any(_scalar(item) not in values for item in sent):
+            if not sent or any(not self._held(shape, name, values, _scalar(item)) for item in sent):
                 return False
         return True
+
+    @staticmethod
+    def _held(shape: Shape, name: str, values: list, asked: Any) -> bool:
+        """Whether `asked`, a `*` of a path or a value of a body, is one of a dimension's
+        `values`: the value itself, or for a `pattern` dimension text one of them holds."""
+        d = shape.dimension(name)
+        if d is not None and d.pattern is not None:
+            return any(isinstance(value, str) and d.pattern.holds(value, asked) for value in values)
+        return asked in values
 
 
     def unread(self, shape: Shape, docs: list, *, rule: str, text: Any) -> str | None:
@@ -982,6 +1165,24 @@ def shown(action: Any, doc: Any) -> dict:
         return {"said": "", "opens": [], "does_not_open": []}
     return {"said": said(shape, doc), "opens": family_of(shape).opens(action.extra, shape, doc),
             "does_not_open": list(shape.nots)}
+
+
+def settle(checked: Checked, action: Any) -> None:
+    """Make a checked request say what its scope now is, after a family's reader added to
+    it: whether it may be filed, the flag for a wider scope given with no reason, the flags
+    the scope keeps, the line and what it opens."""
+    doc = checked.scope
+    asks = "no reason given for the wider scope"
+    checked.flags = [f for f in checked.flags if f.get("sentence") != asks]
+    checked.suggestions = [s for s in checked.suggestions if not str(s.get("sentence")).startswith("say in widened_because")]
+    if any(f.get("dimension") for f in checked.flags) and not doc.get("widened_because"):
+        checked.flags.append({"dimension": None, "sentence": asks})
+        checked.suggestions.append({"dimension": None, "sentence": "say in widened_because why the wider scope is "
+                                                                   "needed, or make the request narrower"})
+    doc["flags"] = list(checked.flags)
+    checked.said = said(action.shape, doc)
+    checked.opens = family_of(action.shape).opens(action.extra, action.shape, doc)
+    checked.ok = not checked.problems
 
 
 # Families that live in a module of their own name themselves in `FAMILIES` when they are
