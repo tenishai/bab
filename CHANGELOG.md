@@ -6,6 +6,73 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Azure is a cloud bab serves itself, in the shape Google Cloud has.** Name `azure` in
+  `BAB_TOOLS` and bab serves it at `/tools/azure`. Every call is a read.
+  - **The connection keeps no secret.** An admin registers an app in Microsoft Entra, adds
+    a federated credential that trusts bab's own Google identity (`GET /identity/azure`
+    answers the issuer, the subject and the audience to type), and assigns it Reader on a
+    management group or on one subscription. A lease is one exchange: bab shows Entra its
+    Google identity token, made for Entra's exchange audience and for nothing else, and
+    Entra answers with an access token for Azure Resource Manager. A token made for any
+    other audience is sent to nobody. A federated credential that was just added is tried
+    again briefly before bab gives up in a sentence.
+  - **A connection is a management group with subscriptions under it, or one
+    subscription.** A management group is an organization row (`spec.parent_resource`),
+    and `GET /integrations/{id}/accounts` and `POST /integrations/{id}/discover` list the
+    subscriptions under it, the whole tree down. A subscription row names
+    `spec.subscription`. The app registration (`spec.tenant_id`, `spec.client_id`) is the
+    connection's own, or its organization's. `POST /probe/azure` takes `tenant_id`,
+    `client_id` and a `subscription`, or a `parent` (a management group's ID, up to 90
+    characters), or neither to list the subscriptions the app registration sees.
+  - **The token is used by bab's own tools alone.** It carries Reader whatever an agent
+    was granted, so `POST /leases` and `POST /leases/for-agent` answer 409 for an Azure
+    connection, and the tools hold each call to the grant.
+  - **Five tools.** `subscriptions` lists what the agent may read. `read` is one GET on a
+    service and path a permission the agent holds opens; a resource's id is a path, a path
+    is read in any case, and an answer with more pages says what to pass for the next one.
+    `query` runs one Azure Resource Graph query. `metrics` reads Azure Monitor metrics of
+    a resource and `activity` the subscription's activity log, each inside a window.
+  - **What is never read, whatever is granted.** No path where a service keeps or hands
+    back credentials or stored values: Key Vault secrets and keys, Cosmos DB read-only
+    keys, a VPN connection's shared key, a deployment's parameters and outputs, an
+    Automation account's variables, connections, runbook text and job output, run
+    commands, App Configuration key-values, API Management named values, Log Analytics and
+    Application Insights tables, and container logs. `$expand` is never sent. Passwords,
+    secrets, keys, connection strings, user data and environment values are left out of
+    every answer. An activity log event is shown without what its request or its answer
+    held.
+  - **A Resource Graph query** is one statement that starts with a table the agent's
+    permissions read and reads no other table but one they read. It names no key whose
+    value is never shown, and writes a key with dots, not in brackets. Resources whose
+    properties are stored values (container groups, container apps and jobs, run commands,
+    deployment scripts, Logic Apps workflows, Batch pools) are left out of `resources`. At
+    most 500 rows a call.
+  - **The catalogue.** Sixteen reads, one for each service, each hidden, each saying what
+    it opens with its own `api-version`: virtual machines and scale sets, AKS, virtual
+    networks with subnets, network security groups, load balancers and public IP
+    addresses, DNS zones, storage accounts, SQL servers and databases, Cosmos DB accounts,
+    Key Vault vaults, role assignments and role definitions, Azure Policy and the resource
+    inventory through Resource Graph, Azure Monitor, the activity log, budgets and Azure
+    Advisor, resource groups and resources, and the subscription with the management
+    groups above it. Seven areas (Compute, Networking, Data platforms, Security,
+    Observability, Cost, Account) and Full read access cover them. There is no write.
+
+### Changed
+
+- **The catalogue's Azure permissions changed.** `azure_resources_read`,
+  `azure_monitor_read`, `azure_keyvault_read`, `azure_aks_read`, `azure_network_read` and
+  `azure_cost_read` stay, and now say what they open. `azure_loganalytics_read` and
+  `azure_security_read` are gone: Log Analytics tables and Defender for Cloud are opened
+  by no permission. No Azure permission names a role assigned for a lease any more. The
+  Cost Management query is not opened; Cost is budgets and Azure Advisor.
+- **rest.py: a profile may turn on six switches**, each off for every vendor there was: a
+  query key that starts with `$`, a next page named by an address in the answer (only that
+  address's query is used, and only when it is the call's own address), hosts named whole
+  beside a key for the connection, paths read in any case, keys left out of every answer,
+  and what is never opened looked for in the whole path of an address.
+
 ## [0.4.52] - 2026-12-22
 
 ### Added

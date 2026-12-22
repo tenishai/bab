@@ -31,6 +31,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -1881,6 +1882,345 @@ class WorkspaceMinter:
         self.gcp._own_token()
         return {"ok": True, "subject": pattern}
 
+
+# ---- Azure: a token for an app registration that trusts bab's own Google identity ------
+
+AZURE_LOGIN_URL = "https://login.microsoftonline.com"
+AZURE_MANAGEMENT_URL = "https://management.azure.com"
+# The audience Microsoft Entra asks of a federated credential's token, and the one scope a
+# lease's token is for: Azure Resource Manager.
+AZURE_AUDIENCE = "api://AzureADTokenExchange"
+AZURE_SCOPE = "https://management.azure.com/.default"
+AZURE_MAX_SECONDS = 3600  # the lease is an hour; Entra's own token runs a little longer
+# A federated credential that was just added is refused for a few minutes (AADSTS70021):
+# the exchange is tried again after each of these, then given up with Entra's sentence.
+AZURE_NOT_YET = "AADSTS70021"
+AZURE_RETRY_PAUSES_SEC = (2.0, 4.0)
+AZURE_SUBSCRIPTIONS_VERSION = "2022-12-01"
+AZURE_DESCENDANTS_VERSION = "2020-05-01"
+AZURE_PARENT_MAX = 90  # a management group's id is at most this long
+AZURE_PAGES_MAX = 50
+AZURE_RECHECK_SEC = 300
+AZURE_GROUPS = "/providers/microsoft.management/managementgroups"
+AZURE_NARROWING_NOTE = "narrowing is bab's check only, the token carries the roles the app registration is assigned"
+AZURE_NO_IDENTITY = ("the permission service has no Google identity here to sign in to Azure with: Azure is connected "
+                     "by a federated credential that trusts that identity")
+_AZ_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_AZ_GROUP = re.compile(r"^[A-Za-z0-9_()-]([A-Za-z0-9_().-]{0,88}[A-Za-z0-9_()-])?$")
+_AZ_ID_EXAMPLE = "00000000-0000-0000-0000-000000000000"
+
+
+class AzureMinter:
+    """Azure has no session policy either: a token carries whatever roles its identity is
+    assigned. An admin registers an app in Microsoft Entra, adds a federated credential to
+    it that trusts bab's own Google identity (`identity()` says the issuer, the subject and
+    the audience to type), and assigns it Reader on a management group or on one
+    subscription. A lease is then one exchange: bab shows Entra its own Google identity
+    token, made for Entra's exchange audience and for nothing else, and Entra answers with
+    an access token for the app registration, for Azure Resource Manager.
+
+    Nothing is handed over and nothing is kept: no client secret, no certificate. The
+    identity token is asked of the metadata server for each exchange, its audience is read
+    before it is shown to anyone, and it is in no sentence. The token Entra answers with
+    can read everything Reader can, whatever an agent was granted, so it never leaves this
+    process (`tools_only`): a lease on an Azure connection is minted for bab's own tools
+    and for no other caller, and the tools are what hold a call to the grant.
+
+    A connection is a management group (`spec.parent_resource`, an organization row, with
+    the subscriptions under it as its accounts) or one subscription (`spec.subscription`).
+    The app registration (`spec.tenant_id`, `spec.client_id`) is the connection's own, or
+    its organization's."""
+
+    name = "azure"
+    tools_only = True
+    parent_max = AZURE_PARENT_MAX
+
+    def __init__(self, token_source=web_identity_token, http=None, now=time.time,
+                 transport: httpx.BaseTransport | None = None):
+        self.token_source = token_source
+        self.transport = transport
+        self.http = http or self._http
+        self.now = now
+        self.sleep = time.sleep
+        self._can: tuple[bool, float] | None = None
+
+    def _http(self, method: str, url: str, headers: dict, form: dict | None) -> tuple[int, dict]:
+        """One request: no redirect followed, nothing read from the environment."""
+        try:
+            with httpx.Client(transport=self.transport, follow_redirects=False, trust_env=False, timeout=10.0) as client:
+                resp = client.request(method, url, headers=headers, data=form)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise MintError(f"Azure did not answer: {exc.__class__.__name__}") from exc
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {}
+        return resp.status_code, data if isinstance(data, dict) else {}
+
+    def _assertion(self) -> tuple[str, dict]:
+        """bab's own Google identity token for Entra's exchange, and its claims. A token
+        made for any other audience is shown to nobody."""
+        try:
+            token = self.token_source(AZURE_AUDIENCE)
+        except (MintError, OSError) as exc:
+            raise NotConfigured(AZURE_NO_IDENTITY) from exc
+        claims = jwt_claims(token)
+        if AZURE_AUDIENCE not in _audiences(claims):
+            raise MintError("the permission service's identity token is not made for Azure's token exchange "
+                            f"(its audience is {', '.join(_audiences(claims))[:200] or 'missing'}), so it was not sent")
+        return token, claims
+
+    @staticmethod
+    def _id(value: object, what: str) -> str:
+        text = str(value or "")
+        if not _AZ_ID.match(text):
+            raise MintError(f"{what} is an id such as {_AZ_ID_EXAMPLE}" + ("" if text else ": it is missing"))
+        return text
+
+    def _app(self, spec: dict | None) -> tuple[str, str]:
+        """The app registration a connection signs in as: its tenant and its client id."""
+        spec = spec or {}
+        return (self._id(spec.get("tenant_id"), "tenant_id, the directory (tenant) ID,"),
+                self._id(spec.get("client_id"), "client_id, the application (client) ID,"))
+
+    @staticmethod
+    def _said(status: int, data: dict, hidden: tuple[str, ...] = ()) -> str:
+        """Azure's own words (`error.message`, or Entra's `error` and the first line of its
+        `error_description`), never what bab signed in with."""
+        err = data.get("error")
+        if isinstance(err, dict):
+            parts = [str(err.get(k)) for k in ("code", "message") if err.get(k)]
+        else:
+            first = re.split(r"[\r\n]| Trace ID:", str(data.get("error_description") or ""), maxsplit=1)[0].strip()
+            parts = [text for text in (str(err or ""), first) if text]
+        said = f"HTTP {status}" + (f" {': '.join(parts)}" if parts else "")
+        for value in hidden:
+            said = said.replace(value, "[hidden]") if value else said
+        return said[:400]
+
+    def _exchange(self, tenant_id: str, client_id: str) -> tuple[str, float]:
+        """One exchange with Microsoft Entra: an access token for the app registration, for
+        Azure Resource Manager, and how many seconds it lives."""
+        assertion, claims = self._assertion()
+        form = {"client_id": client_id, "client_assertion_type": CLIENT_ASSERTION_TYPE, "client_assertion": assertion,
+                "scope": AZURE_SCOPE, "grant_type": "client_credentials"}
+        url = f"{AZURE_LOGIN_URL}/{tenant_id}/oauth2/v2.0/token"
+        pauses = iter(AZURE_RETRY_PAUSES_SEC)
+        while True:
+            status, data = self.http("POST", url, {"Accept": "application/json"}, form)
+            token = str(data.get("access_token") or "")
+            if status == 200 and token:
+                break
+            not_yet = AZURE_NOT_YET in str(data.get("error_description") or "") or 70021 in (data.get("error_codes") or [])
+            pause = next(pauses, None) if not_yet else None
+            if pause is None:
+                hint = (f". The app registration's federated credential must name issuer {claims.get('iss')}, subject "
+                        f"{claims.get('sub')} and audience {AZURE_AUDIENCE}; a new one can take a few minutes to be "
+                        "accepted") if not_yet else ""
+                raise MintError(f"Microsoft Entra refused the permission service as app registration {client_id} in "
+                                f"tenant {tenant_id}: {self._said(status, data, (assertion,))}{hint}")
+            self.sleep(pause)
+        try:
+            lives = float(data.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            lives = 0.0
+        return token, lives if lives > 0 else float(AZURE_MAX_SECONDS)
+
+    def check_spec(self, spec: dict | None) -> None:
+        """What a connection says of Azure is the right shape before it is saved: a field
+        that is written is an id, and a connection is a management group or one
+        subscription, not both."""
+        spec = spec or {}
+        for key, what in (("tenant_id", "tenant_id, the directory (tenant) ID,"),
+                          ("client_id", "client_id, the application (client) ID,"),
+                          ("subscription", "subscription, the subscription ID,")):
+            if spec.get(key) not in (None, ""):
+                self._id(spec.get(key), what)
+        group = spec.get("parent_resource")
+        if group not in (None, ""):
+            self._group(group)
+            if spec.get("subscription") not in (None, ""):
+                raise MintError("an Azure connection is a management group (parent_resource) or one subscription, not both")
+
+    @staticmethod
+    def _group(value: object) -> str:
+        text = str(value or "")
+        if not _AZ_GROUP.match(text):
+            raise MintError(f"parent is a management group's ID: at most {AZURE_PARENT_MAX} letters, digits and - _ ( ) . "
+                            "and no / in it")
+        return text
+
+    def remade(self, old: dict | None, new: dict | None) -> bool:
+        """Did a save change which app registration or which subscription a token is for?
+        Then the leases in hand were made for the old one."""
+        return any((old or {}).get(key) != (new or {}).get(key) for key in ("tenant_id", "client_id", "subscription"))
+
+    def settled(self, integration_id: str, spec: dict | None) -> None:
+        """Such a save is on the books. Nothing is kept, so there is nothing to drop."""
+        return
+
+    def mint(self, agent, integration_id, spec, permissions, seconds):
+        spec = spec or {}
+        subscription = str(spec.get("subscription") or "")
+        if not _AZ_ID.match(subscription):
+            raise MintError(f"integration {integration_id!r} names no Azure subscription")
+        try:
+            tenant, client = self._app(spec)
+        except MintError as exc:
+            raise MintError(f"integration {integration_id!r} names no app registration to sign in as: {exc}") from None
+        token, lives = self._exchange(tenant, client)
+        seconds = max(1, min(int(seconds), AZURE_MAX_SECONDS))
+        return Minted(credential={"azure_access_token": token, "azure_subscription": subscription},
+                      expires_at=self.now() + min(lives, seconds), handle={},
+                      note=f"access token for app registration {client}, used by the permission service's own tools "
+                           f"alone; {AZURE_NARROWING_NOTE}")
+
+    def end(self, handle):
+        """Nothing to end: Entra cannot recall an access token before it expires, and bab
+        keeps no copy. The lease length is the revocation."""
+        return
+
+    def can_lease(self) -> bool:
+        """Is there an identity to sign in to Azure with? Asked of the metadata server
+        once, then remembered: this is read each time bab's own tools are listed. A no is
+        asked again after a few minutes. Entra is not asked: a lease it then refuses says
+        so in its own sentence."""
+        now = self.now()
+        if self._can is None or (not self._can[0] and now >= self._can[1]):
+            try:
+                self._assertion()
+                self._can = (True, now)
+            except MintError:
+                self._can = (False, now + AZURE_RECHECK_SEC)
+        return self._can[0]
+
+    def identity(self) -> dict:
+        """Who bab is to Azure: what an admin types into the app registration's federated
+        credential. The issuer and the subject are read from bab's own Google identity
+        token (the subject is its service account's unique id, the same one Google Cloud's
+        identity answers); the audience is the one Entra asks for."""
+        _, claims = self._assertion()
+        return {"issuer": str(claims.get("iss") or ""), "subject": str(claims.get("sub") or ""),
+                "audience": AZURE_AUDIENCE, "email": claims.get("email"), "kind": "federated_credential"}
+
+    @staticmethod
+    def _bearer(token: str) -> dict:
+        return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+    def _pages(self, token: str, url: str) -> tuple[int, dict, list[dict]]:
+        """Every page of one Azure Resource Manager list: `(status, the last answer, the
+        rows)`. A next page is asked for at the same address with the one token that names
+        it; an answer that names one anywhere else is not followed."""
+        rows: list[dict] = []
+        ask = url
+        for _ in range(AZURE_PAGES_MAX):
+            status, data = self.http("GET", ask, self._bearer(token), None)
+            if status != 200:
+                return status, data, rows
+            rows += [r for r in (data.get("value") or []) if isinstance(r, dict)]
+            link = str(data.get("nextLink") or "")
+            if not link:
+                return status, data, rows
+            there, here = urllib.parse.urlsplit(link), urllib.parse.urlsplit(url)
+            asked = {k.lower(): v for k, v in urllib.parse.parse_qsl(there.query)}
+            if (there.scheme, there.netloc.lower(), there.path.lower()) != ("https", here.netloc, here.path.lower()) \
+                    or not asked.get("$skiptoken"):
+                raise MintError("Azure named the next page of a list at another address, which is not followed")
+            ask = f"{url}&$skiptoken={urllib.parse.quote(asked['$skiptoken'], safe='')}"
+        raise MintError(f"Azure's list is more than {AZURE_PAGES_MAX} pages long, and was not read to its end")
+
+    def _accounts(self, token: str, who: str, parent: str | None = None) -> list[dict]:
+        """The subscriptions the app registration can see: all of them, or with `parent`
+        the ones under that management group, the whole tree down. Each names its state
+        (`ACTIVE` for one that is enabled) and, under a management group, the groups
+        between the parent and itself (`folder_path`, display names, the parent excluded).
+        A subscription under the group that the app registration cannot see is left out:
+        nothing can be read in it anyway."""
+        status, data, seen = self._pages(token, f"{AZURE_MANAGEMENT_URL}/subscriptions?api-version={AZURE_SUBSCRIPTIONS_VERSION}")
+        if status != 200:
+            raise MintError(f"Azure did not list the subscriptions {who} can see: {self._said(status, data)}")
+        visible = {str(sub.get("subscriptionId") or "").lower(): sub for sub in seen if sub.get("subscriptionId")}
+
+        def row(sub: dict, folder: str | None, path: list[str]) -> dict:
+            state = str(sub.get("state") or "")
+            return {"id": str(sub["subscriptionId"]), "name": str(sub.get("displayName") or sub["subscriptionId"]),
+                    "status": "ACTIVE" if state in ("", "Enabled") else state, "folder": folder, "folder_path": path}
+
+        if not parent:
+            return sorted((row(sub, None, []) for sub in visible.values()), key=lambda r: (r["name"], r["id"]))
+        parent = self._group(parent)
+        url = (f"{AZURE_MANAGEMENT_URL}/providers/Microsoft.Management/managementGroups/{parent}/descendants"
+               f"?api-version={AZURE_DESCENDANTS_VERSION}")
+        status, data, found = self._pages(token, url)
+        if status in (403, 404):
+            raise MintError(f"{who} cannot read management group {parent} (or there is no such group): assign it "
+                            "Reader on the management group")
+        if status != 200:
+            raise MintError(f"Azure did not list what is under management group {parent}: {self._said(status, data)}")
+
+        def above(item: dict) -> str:
+            under = ((item.get("properties") or {}).get("parent") or {}).get("id")
+            return str(under or "").rstrip("/").rsplit("/", 1)[-1].lower()
+
+        groups = {str(g.get("name") or "").lower(): g for g in found
+                  if str(g.get("type") or "").lower().endswith("/managementgroups")}
+        out = []
+        for item in found:
+            sub = visible.get(str(item.get("name") or "").lower())
+            if sub is None or not str(item.get("type") or "").lower().endswith("/subscriptions"):
+                continue
+            names, node, steps = [], above(item), 0
+            while node != parent.lower() and node in groups and steps < 64:
+                names.append(str((groups[node].get("properties") or {}).get("displayName") or groups[node].get("name")))
+                node, steps = above(groups[node]), steps + 1
+            if node != parent.lower():
+                continue
+            out.append(row(sub, above(item), names[::-1]))
+        return sorted(out, key=lambda r: (r["folder_path"], r["name"], r["id"]))
+
+    def list_accounts(self, tenant_id: str, client_id: str, parent: str | None = None) -> list[dict]:
+        """A management group's subscriptions, the whole tree down, as the app registration
+        can see them; with no `parent`, every subscription it can see."""
+        tenant, client = self._app({"tenant_id": tenant_id, "client_id": client_id})
+        parent = self._group(parent) if parent else None
+        token, _ = self._exchange(tenant, client)
+        return self._accounts(token, f"app registration {client}", parent)
+
+    def probe(self, tenant_id: str, client_id: str, subscription: str | None = None, parent: str | None = None) -> dict:
+        """Sign in once and look: does Entra take bab's identity for the app registration,
+        and is the app registration assigned anything? With `subscription`, that one is
+        read. With `parent`, a management group, the subscriptions under it are counted.
+        With neither, the subscriptions the app registration can see are listed, for a
+        person to pick from. Azure answers 403 or 404 for a subscription that does not
+        exist too, so the sentence covers both."""
+        tenant, client = self._app({"tenant_id": tenant_id, "client_id": client_id})
+        if subscription and parent:
+            raise MintError("an Azure probe names a management group or one subscription, not both")
+        # What is named is held to its shape before anyone is signed in to: each goes into an address.
+        sub = self._id(subscription, "subscription, the subscription ID,") if subscription else ""
+        parent = self._group(parent) if parent else None
+        token, _ = self._exchange(tenant, client)
+        who = f"app registration {client}"
+        base = {"tenant": tenant, "subject": client, "hops": 1}
+        if sub:
+            status, data = self.http("GET", f"{AZURE_MANAGEMENT_URL}/subscriptions/{sub}"
+                                            f"?api-version={AZURE_SUBSCRIPTIONS_VERSION}", self._bearer(token), None)
+            if status in (403, 404):
+                raise MintError(f"{who} has no access on subscription {sub} (or there is no such subscription): assign "
+                                "it Reader there, or on a management group above it")
+            if status != 200:
+                raise MintError(f"Azure did not show subscription {sub}: {self._said(status, data)}")
+            return {"subscription": str(data.get("subscriptionId") or sub), "name": str(data.get("displayName") or ""),
+                    "state": str(data.get("state") or ""), **base}
+        found = self._accounts(token, who, parent)
+        out = {**({"parent": parent} if parent else {"accounts": found}), "subscriptions": len(found), **base}
+        if not found:
+            where = f"can read management group {parent} and sees no subscriptions under it" if parent \
+                else "signs in and sees no subscriptions"
+            out["warnings"] = [(f"{who} {where}, so there is nothing for an agent to be granted. Assign it Reader on "
+                                "the subscriptions, or on a management group that holds them.")]
+        return out
+
 # ---- connections made with a credential of their own: an MCP server, Amplitude, Atlassian ----
 
 CONNECTIONS_NOT_CONFIGURED = (
@@ -2763,7 +3103,7 @@ def kept_token_minters(cat: Catalogue | None, connections: Connections | None = 
 def default_minters(cat: Catalogue | None = None) -> dict[str, Minter]:
     """Datadog and GitHub are always registered; whether each can mint is decided per call
     from its mounted Secret (`BAB_DATADOG_DIR` /etc/bab/datadog, `BAB_GITHUB_DIR`
-    /etc/bab/github) or, failing that, the environment. AWS and Google Cloud mint with bab's
+    /etc/bab/github) or, failing that, the environment. AWS, Google Cloud and Azure mint with bab's
     own identity from the metadata server and need nothing mounted; `BAB_GCP_AGENT_ACCOUNT`
     names each agent's own service account for the Google Cloud chain, and a Google Workspace
     lease is a token for that account. Datadog keeps one key
@@ -2783,6 +3123,7 @@ def default_minters(cat: Catalogue | None = None) -> dict[str, Minter]:
     coded = {"aws": AwsMinter(),
              "gcp": gcp,
              "gworkspace": WorkspaceMinter(gcp),
+             "azure": AzureMinter(),
              "datadog": DatadogMinter.from_dir(os.environ.get(DD_DIR_ENV, "").strip() or DD_DEFAULT_DIR, keys=dd_keys),
              "github": GitHubMinter.from_dir(os.environ.get(GH_DIR_ENV, "").strip() or GH_DEFAULT_DIR),
              "mcp": McpMinter(connections),

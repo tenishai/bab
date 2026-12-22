@@ -41,6 +41,13 @@ Settled here, each as a sentence:
   the shape the rule says, an answer as text where its entry does not say the path
   answers as text;
 - the same question again on the lease, since the lease is what the token is for.
+
+A profile can also say how its vendor differs in the wire's own details, each off unless
+said: a query key that starts with `$` (`dollar_query`), a next page named by an address
+in the answer (`page_next`), hosts named whole for a vendor whose connections still have a
+key (`exact_hosts`), paths read in any case (`loose_paths`), keys left out of every answer
+by the end of their dotted path (`redact`), and what is never opened looked for in the
+whole path of an address (`never_whole`).
 """
 
 from __future__ import annotations
@@ -90,6 +97,8 @@ SAID_MAX = 400
 BODY_MAX = 256 * 1024
 # The value of a cursor lifted from a `Link` header: this long at most, these characters.
 CURSOR_MAX = 512
+# The address an answer names its next page by (`page_next`) is read up to this length.
+LINK_MAX = 8192
 KEEP_MAX = 40
 SCHEMA_DEPTH = 6
 # A segment of a path that an agent fills with free text, as a catalogue and a call both
@@ -140,6 +149,9 @@ _SUFFIX_RE = re.compile(r"^(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 _PLACEHOLDER_RE = re.compile(r"^\{[a-z][a-z0-9_]*\}$")
 _BASE_PATH_RE = re.compile(r"^(/[A-Za-z0-9._{}-]+)*$")
 _QUERY_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+# The same, for a vendor whose API spells some of its own parameters with a `$` in front
+# (`$filter`, `$top`): a profile says so (`dollar_query`).
+_DOLLAR_KEY_RE = re.compile(r"^\$?[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 # A query parameter of a vendor that is data may end with one name in square brackets, the
 # way some APIs spell a page or a filter (`page[size]`, `filter[state]`). A call of such a
 # vendor carries only the parameters its entry lists, so this is as wide as a catalogue writes.
@@ -242,6 +254,13 @@ class Profile:
     # credential that names that ("": a sentence does not say who).
     fixed_hosts: tuple[str, ...] = ()
     who_field: str = ""
+    # A vendor whose API is on hosts named whole and whose connections still have a key:
+    # a base is on one of `exact_hosts` exactly, the placeholder stands in its path, its
+    # globs and its query values as it does under `hosts`, and a lease is tied to its
+    # connection by `tie_field`. `hosts` is then empty. For a vendor that also serves its
+    # customers under names of their own on the same domain, where a suffix would let a
+    # base sit on one of those.
+    exact_hosts: tuple[str, ...] = ()
     # The token is one a room handed over and bab keeps, not one made for the lease: a
     # vendor that does not take it is not asked again with a new lease.
     kept_token: bool = False
@@ -268,8 +287,21 @@ class Profile:
     # word: each of `never_open` is a whole path segment (`tokens`), or with a `/` or a `*`
     # in it a glob over the whole path (`users/*/factors`), in any case.
     never_open: tuple[str, ...] = ()
+    # What is never sent is looked for in the whole path of the address a call would go
+    # to, the base's own path included, and not only in the part of it a call names: for a
+    # vendor whose base can be written at any depth of one tree of paths.
+    never_whole: bool = False
     # Keys whose values are never in an answer, by the key's own name (`ALWAYS_REDACTED`).
     always_redact: tuple[str, ...] = ()
+    # Keys whose values are never in an answer whichever entry opened the call, each the
+    # end of a dotted key path as an entry's `redact` is (`redacted`), in lower case. For
+    # a key that is a plain word everywhere but under one parent: `env.value`.
+    redact: tuple[str, ...] = ()
+    # A query key may start with `$`, the way the vendor's API spells its own parameters.
+    dollar_query: bool = False
+    # The vendor reads a path in any case, so a path is opened whatever case it is
+    # written in. A `deny` and what is never sent are matched in any case for every vendor.
+    loose_paths: bool = False
     # The reads the vendor spells as a POST. One is sent only where the catalogue writes
     # it as a `post` rule, with the body written there.
     post_verbs: tuple[str, ...] = ()
@@ -279,6 +311,10 @@ class Profile:
     # parameters lifted from the header's `rel="next"` address, and nothing else of it.
     page_token: str = ""
     page_link: tuple[str, ...] = ()
+    # A vendor that names the next page by an address in the body of an answer has
+    # `page_next`: the key that holds it. Only the query parameters of that address are
+    # used, and only when it is the call's own address (`next_query`, `paged`).
+    page_next: str = ""
     error_text: tuple[str, ...]
     # Words: an example service and example query keys for a sentence, how an answer too
     # large to read is made smaller (`narrow`), and how one too long for a turn is (`shorten`).
@@ -302,10 +338,15 @@ class Profile:
         # letters; a placeholder that is not `{name}` could not be told from a path; a
         # query key written in upper case would never match the one a call is held to.
         if self.fixed_hosts:
-            if self.hosts or self.tie_field or self.host_field or not all(
+            if self.hosts or self.tie_field or self.host_field or self.exact_hosts or not all(
                     _HOST_RE.match(host) and "." in host for host in self.fixed_hosts):
                 raise ValueError(f"profile {self.vendor}: fixed_hosts are whole host names, e.g. api.example.com, and "
                                  "such a profile has no hosts, tie_field or host_field")
+        elif self.exact_hosts:
+            if self.hosts or self.host_field or not self.tie_field or not all(
+                    _HOST_RE.match(host) and "." in host for host in self.exact_hosts):
+                raise ValueError(f"profile {self.vendor}: exact_hosts are whole host names, e.g. api.example.com, and "
+                                 "such a profile has a tie_field and no hosts or host_field")
         elif not self.hosts or not all(_SUFFIX_RE.match(host) for host in self.hosts):
             raise ValueError(f"profile {self.vendor}: hosts must each be a suffix with its leading dot, e.g. .example.com")
         if not _PLACEHOLDER_RE.match(self.placeholder):
@@ -318,6 +359,9 @@ class Profile:
         if any(text != text.lower() for text in lowered) or bool(self.form_key) != bool(self.form_value):
             raise ValueError(f"profile {self.vendor}: never_query, form_key and form_value are written in lower "
                              "case, and form_key and form_value are set together")
+        if not all(_REDACT_RE.match(key) and key == key.lower() for key in self.redact):
+            raise ValueError(f"profile {self.vendor}: redact lists key names, or the dotted end of a key path, in "
+                             "lower case")
 
 
 # ---- what the catalogue says a permission opens ------------------------------------
@@ -434,9 +478,21 @@ def _matches(profile: Profile, glob: str, key: str, path: str, loose: bool = Fal
     return _compiled(glob, profile.placeholder, key, loose, profile.data).fullmatch(path) is not None
 
 
-def _never_kind(profile: Profile, path: str) -> str | None:
+def _whole(profile: Profile, path: str, base: str = "") -> str:
+    """The path what is never sent is looked for in: the path a call names, or for a
+    profile that says so (`never_whole`) the whole path of its address, the base's own
+    path before it."""
+    if not (profile.never_whole and base):
+        return path
+    under = urllib.parse.urlsplit(base).path.strip("/")
+    return f"{under}/{path}" if under else path
+
+
+def _never_kind(profile: Profile, path: str, base: str = "") -> str | None:
     """Why a path is never sent, or None: `data`, `credential`, or `closed` for one of the
-    profile's `never_open`."""
+    profile's `never_open`. `base` is the base of the entry the path is under, for a
+    profile that looks in the whole path of an address (`_whole`)."""
+    path = _whole(profile, path, base)
     low = path.lower()
     if any(verb.lower() in low for verb in profile.never_data):
         return "data"
@@ -467,7 +523,7 @@ def _texts(raw: Any, what: str) -> tuple[str, ...]:
     return tuple(raw)
 
 
-def _glob(profile: Profile, glob: str, what: str, sent: bool) -> str:
+def _glob(profile: Profile, glob: str, what: str, sent: bool, base: str = "") -> str:
     # A vendor with fixed hosts has no key to stand in a path, so its globs hold no placeholder.
     bare = glob if profile.fixed_hosts else glob.replace(profile.placeholder, "")
     if profile.data and TEXT in bare:
@@ -480,7 +536,7 @@ def _glob(profile: Profile, glob: str, what: str, sent: bool) -> str:
                    + ("** for anything" if profile.fixed_hosts else
                       f"** for anything, {profile.placeholder} for the {profile.noun}")
                    + (f", {TEXT} for a segment of free text" if profile.data else ""))
-    if sent and _never_kind(profile, glob):
+    if sent and _never_kind(profile, glob, base):
         raise _Bad(f"{what} {glob!r} names a call that is never sent")
     return glob
 
@@ -493,12 +549,19 @@ def _scalar(value: Any) -> str | None:
     return None
 
 
+def _key_re(profile: Profile) -> re.Pattern:
+    """What a query key is, for a vendor that is not data alone."""
+    return _DOLLAR_KEY_RE if profile.dollar_query else _QUERY_KEY_RE
+
+
 def _hosted(profile: Profile, netloc: str) -> bool:
     """Whether a base's host is a plain name under one of the profile's suffixes: no
     user, no port, and at least one name before the suffix. For a profile with fixed
-    hosts, whether it is one of them."""
+    hosts, or with hosts named whole, whether it is one of them."""
     if profile.fixed_hosts:
         return netloc in profile.fixed_hosts
+    if profile.exact_hosts:
+        return netloc in profile.exact_hosts
     return bool(_HOST_RE.match(netloc)) and netloc.endswith(profile.hosts)
 
 
@@ -527,9 +590,12 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
     elif profile.fixed_hosts:
         if not plain or here in base or not _hosted(profile, parts.netloc):
             raise _Bad(f"base must be https on {_or(profile.fixed_hosts)}, with a plain path and no query")
+    elif profile.exact_hosts:
+        if not plain or not _hosted(profile, parts.netloc):
+            raise _Bad(f"base must be https on {_or(profile.exact_hosts)}, with a plain path and no query")
     elif not plain or not _hosted(profile, parts.netloc):
         raise _Bad(f"base must be https on a host ending {_or(profile.hosts)}, with a plain path and no query")
-    allow = tuple(_glob(profile, g, "allow", sent=True) for g in _texts(raw.get("allow"), "allow"))
+    allow = tuple(_glob(profile, g, "allow", sent=True, base=base) for g in _texts(raw.get("allow"), "allow"))
     if any(_fixed(profile, g) for g in allow):
         raise _Bad(f"allow names a call {profile.api} takes as a POST ({', '.join(profile.post_verbs)}): "
                    "write it as a post rule")
@@ -538,7 +604,7 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
     if not all(_REDACT_RE.match(key) for key in redact):
         raise _Bad("redact must list key names, or the dotted end of a key path, e.g. metadata.items")
     query = raw.get("query") or {}
-    if not isinstance(query, dict) or not all(isinstance(k, str) and _QUERY_KEY_RE.match(k)
+    if not isinstance(query, dict) or not all(isinstance(k, str) and _key_re(profile).match(k)
                                               and not (profile.form_key and k.lower() == profile.form_key)
                                               and k.lower() not in profile.never_query and _scalar(v) is not None
                                               for k, v in query.items()):
@@ -551,7 +617,7 @@ def _entry(profile: Profile, raw: Any, tier: str = "read") -> Rest:
                                               for p in posts):
         raise _Bad("post must be a list of {path, body}: the path glob and the one body it is sent with")
     for rule in posts:
-        _glob(profile, rule["path"], "post", sent=True)
+        _glob(profile, rule["path"], "post", sent=True, base=base)
         if not rule["path"].endswith(profile.post_verbs):
             raise _Bad(f"post {rule['path']!r} is not a read {profile.api} spells as a POST "
                        f"({', '.join(profile.post_verbs)})")
@@ -875,10 +941,11 @@ def _example(profile: Profile, raw: Any, rest: Rest) -> dict:
     path = raw["path"].replace(profile.placeholder, profile.sample)
     query = raw.get("query") or {}
     fields, about = raw.get("fields"), raw.get("about")
-    if (not isinstance(query, dict) or not all(isinstance(k, str) and _QUERY_KEY_RE.match(k) for k in query)
+    if (not isinstance(query, dict) or not all(isinstance(k, str) and _key_re(profile).match(k) for k in query)
             or not isinstance(fields or "", str) or not isinstance(about or "", str)):
         raise _Bad(f"example {raw['path']!r} must have text for about and fields, and a mapping for query")
-    if not _well_formed(path) or _never_kind(profile, path) or _opened_by(profile, rest, path, profile.sample) is None:
+    if not _well_formed(path) or _never_kind(profile, path, rest.base) \
+            or _opened_by(profile, rest, path, profile.sample) is None:
         raise _Bad(f"example {raw['path']!r} is not a path its own entry opens")
     return {**({"about": about} if about else {}), "path": raw["path"],
             "query": {**query, **({"fields": fields} if fields else {})}}
@@ -958,10 +1025,11 @@ def _opened_by(profile: Profile, rest: Rest, path: str, key: str) -> tuple[str, 
     whatever `allow` says. A read the vendor spells as a POST is opened by a `post` rule alone."""
     if any(_matches(profile, glob, key, path, loose=True) for glob in rest.deny):
         return None
+    loose = profile.loose_paths
     if _fixed(profile, path):
         return next((("POST", body, glob) for glob, body in rest.post
-                     if path.endswith(profile.post_verbs) and _matches(profile, glob, key, path)), None)
-    return next((("GET", None, glob) for glob in rest.allow if _matches(profile, glob, key, path)), None)
+                     if path.endswith(profile.post_verbs) and _matches(profile, glob, key, path, loose)), None)
+    return next((("GET", None, glob) for glob in rest.allow if _matches(profile, glob, key, path, loose)), None)
 
 
 def opened(profile: Profile, found: dict[str, tuple[Rest, ...]], permissions, service: str, path: str,
@@ -1012,9 +1080,11 @@ def _lacking(cat: Catalogue | None, what: str, openers, where: str) -> Refused:
     return Refused(f"{what} is opened by {_or(ways)}, and you hold none of them on {where}; {ASK}")
 
 
-def never(profile: Profile, service: str, path: str) -> None:
-    """What is not sent to the vendor at all, whatever the catalogue says."""
-    kind = _never_kind(profile, path)
+def never(profile: Profile, service: str, path: str, base: str = "") -> None:
+    """What is not sent to the vendor at all, whatever the catalogue says. `base` is the
+    base of the entry that opens the path, for a profile that looks in the whole path of
+    an address (`never_whole`)."""
+    kind = _never_kind(profile, path, base)
     if kind == "data":
         raise Refused(f"{service} {_shown(path)} reads data, not configuration; no permission in the room allows it")
     if kind == "credential":
@@ -1044,6 +1114,11 @@ def not_opened(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str,
     try:
         shaped(path, profile, found)
         never(profile, service, path)
+        if profile.never_whole:
+            # Under each base the service has: a path that is closed is said to be closed,
+            # whichever entry it would have been under.
+            for base in dict.fromkeys(rest.base for rests in found.values() for rest in rests if rest.service == service):
+                never(profile, service, path, base)
     except ToolError as exc:
         return exc
     other = opened(profile, found, [name for name in openers if name not in mine], service, path, key)
@@ -1171,7 +1246,7 @@ def _asked(profile: Profile, arguments: dict[str, Any]) -> list[tuple[str, str]]
         raise Invalid(f"query must be an object: the call's query parameters, as the {profile.api} API names them")
     pairs: list[tuple[str, str]] = []
     for key, value in query.items():
-        if not isinstance(key, str) or not (_PARAM_RE if profile.data else _QUERY_KEY_RE).match(key):
+        if not isinstance(key, str) or not (_PARAM_RE if profile.data else _key_re(profile)).match(key):
             raise Invalid(f"a query key is a parameter name as the {profile.api} API spells it, e.g. "
                           f"{profile.query_examples}")
         if value is None:
@@ -1514,6 +1589,64 @@ def redacted(value: Any, keys: tuple[str, ...], path: str = "") -> Any:
     return value
 
 
+def veiled(profile: Profile, rest: Rest, data: Any) -> Any:
+    """An answer with the values under its entry's `redact` keys and under the profile's
+    own (`Profile.redact`) replaced: what an entry forgot to name is still left out."""
+    keys = (*rest.redact, *profile.redact)
+    return redacted(data, keys) if keys else data
+
+
+def next_query(profile: Profile, link: Any, url: str, skip: tuple[str, ...] = ()) -> dict[str, str] | None:
+    """What names the next page, from the address an answer gives for it: that address's
+    query parameters, to be sent on the next call like any an agent writes, or None for an
+    address that is not used. The address itself is never called: the next call is built
+    from the service's base like any other, so an answer cannot send a token to another
+    host or to another path. It is used only when it is https on the call's own host with
+    the call's own path (in any case, for a profile whose paths are), and when every
+    parameter of it is one a call may carry. `skip` names the parameters the room sets on
+    the call itself, in lower case: they are left out, since the next call sets them again."""
+    if not isinstance(link, str) or not link or len(link) > LINK_MAX:
+        return None
+    try:
+        there, here = urllib.parse.urlsplit(link), urllib.parse.urlsplit(url)
+        asked = urllib.parse.parse_qsl(there.query, keep_blank_values=True, strict_parsing=bool(there.query))
+    except ValueError:
+        return None
+
+    def said(path: str) -> str:
+        return path.lower() if profile.loose_paths else path
+
+    if there.scheme != "https" or there.netloc.lower() != here.netloc.lower() or there.fragment \
+            or said(there.path) != said(here.path):
+        return None
+    out: dict[str, str] = {}
+    for name, value in asked:
+        if not _key_re(profile).match(name) or name.lower() in profile.never_query or name in out \
+                or (profile.form_key and name.lower() == profile.form_key) or len(value) > QUERY_VALUE_MAX:
+            return None
+        if name.lower() not in skip:
+            out[name] = value
+    return out if out and len(out) <= QUERY_KEYS_MAX else None
+
+
+def paged(profile: Profile, data: Any, url: str, skip: tuple[str, ...] = ()) -> Any:
+    """An answer whose next page the vendor names by an address (`page_next`), as an agent
+    reads it: the address is taken out, and `next` holds the query parameters that ask for
+    the page after (`next_query`), first, so an answer cut for length still has them. An
+    address that is not the call's own is not used, and the answer says there is more."""
+    if not profile.page_next or not isinstance(data, dict) or profile.page_next not in data:
+        return data
+    rest_of = {key: value for key, value in data.items() if key != profile.page_next}
+    link = data[profile.page_next]
+    if not link:
+        return rest_of
+    more = next_query(profile, link, url, skip)
+    if more is None:
+        return {"more": f"{profile.api} names a next page at another address than this call's, so it is not read; "
+                        f"{profile.shorten}", **rest_of}
+    return {"next": more, **rest_of}
+
+
 def fitted(profile: Profile, answer: Any) -> str:
     """An answer as the text an agent reads. One that is too long for a turn is cut here,
     not on the wire, so the token for the next page is lifted out first and survives."""
@@ -1610,8 +1743,7 @@ def cleaned(profile: Profile, rest: Rest, data: Any) -> Any:
     and the profile's `always_redact` keys with their values replaced."""
     if rest.omit:
         data = omitted(data, rest.omit)
-    if rest.redact:
-        data = redacted(data, rest.redact)
+    data = veiled(profile, rest, data)
     return hidden(data, profile.always_redact)
 
 
@@ -1833,7 +1965,8 @@ def _address(profile: Profile, rest: Rest, lease: Lease, path: str, filled: str 
     if profile.host_field and profile.host_of(lease.key) is None:
         raise Failed(f"the lease on {lease.where} names a host that is not {_a(profile.label)} host, so nothing is "
                      "sent there; an admin can save the connection again")
-    if profile.fixed_hosts and urllib.parse.urlsplit(rest.base).netloc not in profile.fixed_hosts:
+    whole = profile.fixed_hosts or profile.exact_hosts
+    if whole and urllib.parse.urlsplit(rest.base).netloc not in whole:
         raise Failed(f"the catalogue names a base for {rest.service} that is not on {_a(profile.label)} host, so "
                      "nothing is sent there")
     if (TEXT in path) != bool(filled):

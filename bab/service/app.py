@@ -104,15 +104,17 @@ def accepted(fn: Callable, given: dict, what: str) -> dict:
 
 def org_scope(spec: dict) -> dict:
     """What an organization row hands its minter to list the accounts under it: AWS's hub role
-    (and audience), Google Cloud's folder or organization. The minter takes the ones it knows."""
+    (and audience), Google Cloud's folder or organization, Azure's management group and the
+    app registration that reads it. The minter takes the ones it knows."""
     return {"hub_role_arn": spec.get("hub_role_arn"), "audience": spec.get("audience"),
-            "parent": spec.get("parent_resource")}
+            "parent": spec.get("parent_resource"), "tenant_id": spec.get("tenant_id"),
+            "client_id": spec.get("client_id")}
 
 
 def child_key(spec: dict) -> str:
     """What names a cloud account row among its organization's accounts: the AWS account id,
-    the Google Cloud project id."""
-    return str(spec.get("account_id") or spec.get("project") or "")
+    the Google Cloud project id, the Azure subscription id."""
+    return str(spec.get("account_id") or spec.get("project") or spec.get("subscription") or "")
 
 
 @dataclass
@@ -201,6 +203,9 @@ class IntegrationBody(BaseModel):
     credential: dict[str, str] | None = Field(default=None, repr=False)
 
 
+PARENT_MAX = 64
+
+
 class ProbeBody(BaseModel):
     """Every vendor's probe fields together; the route hands each minter the ones its `probe` accepts."""
 
@@ -216,7 +221,14 @@ class ProbeBody(BaseModel):
     # list its projects.
     project: str | None = Field(default=None, min_length=1, max_length=64)
     service_account: str | None = Field(default=None, min_length=1, max_length=256)
-    parent: str | None = Field(default=None, min_length=1, max_length=64)
+    # `parent` is read up to PARENT_MAX for every vendor but one whose minter says its own
+    # is longer (`parent_max`): the route holds each to its own.
+    parent: str | None = Field(default=None, min_length=1, max_length=256)
+    # Azure: the app registration to sign in as (`tenant_id` and the `client_id` below), then
+    # one `subscription` to read, or `parent` (a management group's ID) to count the
+    # subscriptions under it, or neither to list the subscriptions the app registration sees.
+    tenant_id: str | None = Field(default=None, min_length=1, max_length=64)
+    subscription: str | None = Field(default=None, min_length=1, max_length=64)
     # Google Cloud, a project that serves models: after the project answers, list Vertex AI's
     # publisher models in this location with the same token. `vertex_url` is accepted so a
     # console that sends it validates, and never fetched: the probe presents a token for bab's
@@ -1596,11 +1608,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         trust admit bab?), Google Cloud reads the project with bab's identity (is it granted
         there?), a service vendor confirms its own configuration, an MCP server whose app issues
         its own tokens is asked for one (`token_url`, `resource`, `sign_in`; `scope=read`, no agent).
+        Azure signs in to Microsoft Entra as the app registration (`tenant_id`, `client_id`) and
+        reads one `subscription`, or counts the subscriptions under a management group (`parent`),
+        or lists the ones the app registration sees.
         The body carries every vendor's fields; the minter is handed the ones its probe accepts."""
         reviewer(caller)
         minter = minters.get(vendor)
         if minter is None or not hasattr(minter, "probe"):
             raise HTTPException(501, f"bab cannot mint for {vendor!r} yet")
+        longest = getattr(minter, "parent_max", PARENT_MAX)
+        if body.parent is not None and len(body.parent) > longest:
+            raise HTTPException(422, f"parent is at most {longest} characters")
         try:
             out = minter.probe(**accepted(minter.probe, body.model_dump(), f"a probe for {vendor!r}"))
         except Unreachable as exc:  # the connection admits bab; a surface behind it did not answer
@@ -1796,6 +1814,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                                   # A Google Cloud project row names its project; an organization row its
                                   # folder or organization, which a console shows next to the grant to make.
                                   "project": (r.spec or {}).get("project"),
+                                  # An Azure row names its subscription, and the app registration it
+                                  # signs in as when it names one: neither is a secret.
+                                  **({"subscription": (r.spec or {}).get("subscription"),
+                                      "tenant_id": (r.spec or {}).get("tenant_id"),
+                                      "client_id": (r.spec or {}).get("client_id")} if r.vendor == "azure" else {}),
                                   "parent_resource": (r.spec or {}).get("parent_resource") if r.kind == "org" else None,
                                   # A service child's repository set, so a console can show what it narrows to.
                                   "repositories": list((r.spec or {}).get("repositories") or []) or None,
@@ -2171,8 +2194,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 if parent is not None and parent.kind == "org":
                     # The organization's external id is every spoke's unless the account was
                     # connected with one of its own (the per-account shape, kept working).
+                    # An Azure subscription under a management group signs in as its
+                    # organization's app registration, unless it names one of its own.
                     mint_spec = {"hub_role_arn": parent.spec.get("hub_role_arn"), "audience": parent.spec.get("audience"),
                                  "external_id": parent.spec.get("external_id"),
+                                 **{k: parent.spec[k] for k in ("tenant_id", "client_id") if parent.spec.get(k)},
                                  **{k: v for k, v in mint_spec.items() if v is not None}}
                 elif parent is not None:
                     # A child of a service connection: the connection's spec, narrowed by the child's own
