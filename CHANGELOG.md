@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.49] - 2026-12-22
+
 ### Changed
 
 - **A carried call by an agent that holds nothing on a connection leaves no lease event.**

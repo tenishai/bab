@@ -1442,7 +1442,7 @@ wheels = [
 
 [[package]]
 name = "tenish-bab"
-version = "0.4.48"
+version = "0.4.49"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
