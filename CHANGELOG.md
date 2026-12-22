@@ -8,6 +8,14 @@ All notable changes to bab are documented here. The format follows
 
 ### Added
 
+- **A waiting request can be taken back.** `POST /requests/{id}/withdraw`, with an
+  optional `reason`, ends a request that is still pending: it then reads `withdrawn`
+  wherever requests are listed, with who took it back and when, and never `denied`.
+  Whoever may file a request may take one back: the person who filed it, or anyone else
+  the room lets ask for that agent. Nothing is granted or revoked, and a reviewer who
+  decides it afterwards decides nothing. A request that was already decided or taken
+  back answers 409, one that is not there 404. It works for scoped and for ordinary
+  requests, and leaves a `request.withdrawn` event that says who had filed it.
 - **A change on AWS can be asked for one scope at a time.** A third family of write shapes,
   `aws`, is enforced by AWS itself: the scope a reviewer approves is the policy of the
   session a change runs on.

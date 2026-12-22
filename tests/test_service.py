@@ -126,6 +126,51 @@ def test_ask_decide_hold_lease_revoke_sweep(world):
     assert len(minter.ended) == 2
 
 
+def test_a_waiting_request_is_taken_back_by_whoever_may_file_and_reads_as_withdrawn(world):
+    c, store, _, _ = world
+    connect(c, ["aws_inventory_read", "aws_logs_read"])
+    ask = {"agent": "sherlock", "integration": "aws-prod", "permissions": ["aws_inventory_read"]}
+    rid = c.post("/requests", json=ask, headers=OWNER).json()["id"]
+    before = set(store.tuples)
+    # The person who filed it takes it back: no reviewer is asked, and nothing is granted or revoked.
+    out = c.post(f"/requests/{rid}/withdraw", json={"reason": "asked on the wrong account"}, headers=OWNER)
+    assert out.status_code == 200, out.text
+    assert {k: out.json()[k] for k in ("id", "status", "decided_by", "reason", "outcome", "decided_at")} == {
+        "id": rid, "status": "withdrawn", "decided_by": "owner@example.com", "reason": "asked on the wrong account",
+        "outcome": {}, "decided_at": T0.isoformat()}
+    assert set(store.tuples) == before and c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"] == []
+    # It reads as withdrawn wherever a request is listed, never as denied, and no longer waits.
+    assert c.get("/requests", headers=ADMIN).json()["requests"] == []
+    assert [r["status"] for r in c.get("/requests?status=all", headers=ADMIN).json()["requests"]] == ["withdrawn"]
+    assert [r["id"] for r in c.get("/requests?status=withdrawn&agent=sherlock", headers=ADMIN).json()["requests"]] == [rid]
+    assert c.get("/requests?status=denied", headers=ADMIN).json()["requests"] == []
+    # A reviewer who decides it afterwards decides nothing; taking it back twice is said, not done.
+    decided = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"]
+    assert decided == [{"id": rid, "status": "skipped", "reason": "not a pending request"}]
+    again = c.post(f"/requests/{rid}/withdraw", headers=OWNER)
+    assert again.status_code == 409 and again.json()["detail"] == (
+        f"request {rid} is withdrawn: only a request that is still waiting can be taken back")
+    # Anyone the room lets ask for the agent may take one back, with no reason; the event says who had filed it.
+    other = c.post("/requests", json=ask, headers=OWNER).json()["id"]
+    out = c.post(f"/requests/{other}/withdraw", headers=ADMIN).json()
+    assert (out["status"], out["decided_by"], out["reason"]) == ("withdrawn", "kyle@example.com", "taken back before it was decided")
+    events = [e["detail"] for e in c.get("/events?kind=request.withdrawn", headers=ADMIN).json()["events"]]
+    assert sorted(events, key=lambda e: e["request"]) == [
+        {"request": rid, "agent": "sherlock", "integration": "aws-prod", "request_kind": "standing", "permissions": 1,
+         "requested_by": "owner@example.com", "own": True},
+        {"request": other, "agent": "sherlock", "integration": "aws-prod", "request_kind": "standing", "permissions": 1,
+         "requested_by": "owner@example.com", "own": False}]
+    # A request that was decided stays decided, and its grant stands; one that is not there, and a caller
+    # that is not the console, are answered as that.
+    third = c.post("/requests", json=ask, headers=OWNER).json()["id"]
+    assert c.post("/requests/decide", json={"ids": [third], "verdict": "approve"}, headers=ADMIN).status_code == 200
+    late = c.post(f"/requests/{third}/withdraw", headers=OWNER)
+    assert late.status_code == 409 and "is approved" in late.json()["detail"]
+    assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_inventory_read"]
+    assert c.post("/requests/9999/withdraw", headers=OWNER).status_code == 404
+    assert c.post(f"/requests/{rid}/withdraw", headers=AGENT).status_code == 401
+
+
 def test_destroy_tier_needs_the_security_team_and_a_denial_needs_a_reason(world):
     c, _store, _, _ = world
     connect(c, ["aws_ec2_stop_instances", "aws_inventory_read"])

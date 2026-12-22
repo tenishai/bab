@@ -450,6 +450,18 @@ dimension it left open held to values, and `days`. A reviewer never adds a
 value to a dimension the request named. What was asked is kept beside what
 was granted (`outcome.narrowed_from`).
 
+**Taking a request back.** A request that still waits can be taken back by
+whoever may file one: `POST /requests/{id}/withdraw`, with an optional
+`reason`. bab keeps no list of owners. The room settles who may ask for an
+agent before it files, and the same door takes a request back, so the person
+who filed it and anyone else the room lets ask for that agent may. The
+request then reads `withdrawn` wherever requests are listed, with who took it
+back and when, and is never shown as denied. Nothing is granted and nothing
+is revoked. A request that was already decided or taken back answers 409
+with what it is, and the ledger keeps a `request.withdrawn` event that says
+who had filed it and whether the same person took it back. It works for a
+request of any kind.
+
 **Term.** A scoped grant has no end unless one is asked for or a reviewer
 sets one: it was reviewed, and every credential made under it is short
 lived. `days` is 1 to 365 on the request, and a reviewer may set, change or
@@ -681,6 +693,7 @@ and no longer offered. Datadog, Amplitude and Wiz have no shape.
 | POST | `/requests/check` | console | what a scoped request would be: `ok`, `problems`, `suggestions`, `flags`, `said`, `opens`, `does_not_open`, `days`, `expires`, `term`. Writes nothing |
 | POST | `/requests` with `scope` | console (owner) | file one scoped request: `permissions` names one shape; `reason`, `days`, `widened_because` |
 | POST | `/requests/decide` with `scope`, `days` | console (reviewer) | approve one scoped request as filed or narrower, with or without an end |
+| POST | `/requests/{id}/withdraw` | console (whoever may file) | take a waiting request back, scoped or not |
 | DELETE | `/grants/{id}` | console (reviewer, or the room as itself) | end one scoped grant; the others of its shape keep working |
 
 ## Runtime
@@ -973,6 +986,7 @@ asked or answered (see "Every tool call is on record").
 | POST | `/requests` | console (owner) | ask for permissions for an agent |
 | GET | `/requests?status=pending` | console (reviewer) | the review queue |
 | POST | `/requests/decide` | console (reviewer) | bulk approve or deny, with a reason |
+| POST | `/requests/{id}/withdraw` | console (whoever may file) | take a waiting request back: it reads `withdrawn`, never `denied`; nothing is granted or revoked |
 | GET | `/agents/{agent}/grants` | console | what the agent holds, with expiries |
 | DELETE | `/grants/{id}` | console (reviewer, or the room as itself) | revoke now; optionally invalidate open AWS sessions. The room may end a grant for an agent's owner, who needs no review to give access back; `?on_behalf_of=<address>` names that person in the `grant.revoked` event |
 | GET | `/catalogue/{integration}` | console | the permission tree for the picker |

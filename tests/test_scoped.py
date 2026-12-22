@@ -751,6 +751,25 @@ def test_a_connection_made_before_a_shape_gains_it_when_the_service_starts():
     assert {"integration": "workspace", "added": [SHEET, DOC_WRITE, CREATE]} in caught and len(caught) == 2
 
 
+def test_a_scoped_request_that_is_taken_back_keeps_its_line_and_grants_nothing(r):
+    filed = ask(r, {"spreadsheet": [BUDGET], "range": "Totals!A1:D50"}).json()
+    out = r.c.post(f"/requests/{filed['id']}/withdraw", headers=OWNER)
+    assert out.status_code == 200, out.text
+    row = out.json()
+    # What was asked is still said as it was asked, under a status that is not a reviewer's verdict.
+    assert (row["status"], row["kind"], row["said"], row["term"]) == (
+        "withdrawn", "scoped", "Change cells of Totals!A1:D50 in Budget 2027", "no end date")
+    assert row["opens"] == filed["opens"] and row["scope"] == filed["scope"]
+    assert r.c.get("/requests", headers=ADMIN).json()["requests"] == []
+    assert r.c.get("/requests?status=all", headers=ADMIN).json()["requests"][-1]["status"] == "withdrawn"
+    # A reviewer's approval afterwards is skipped: no grant, and the change is still closed to the agent.
+    assert decide(r, filed["id"]).json()["results"] == [{"id": filed["id"], "status": "skipped", "reason": "not a pending request"}]
+    assert [g for g in r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"] if g["permission"] == SHEET] == []
+    assert r.events("request.withdrawn") == [{
+        "request": filed["id"], "agent": "ledger", "integration": "workspace", "request_kind": "scoped", "permissions": 1,
+        "requested_by": OWNER["X-Bab-Actor"], "own": True, "shape": SHEET}]
+
+
 def test_nothing_secret_is_in_an_answer_an_event_a_ledger_row_or_a_log_line(r, caplog):
     caplog.set_level("DEBUG")
     answers = [r.c.get("/integrations/workspace/shapes", headers=OWNER).text,

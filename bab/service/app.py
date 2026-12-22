@@ -194,6 +194,12 @@ class DecideBody(BaseModel):
     days: Any = None
 
 
+class WithdrawBody(BaseModel):
+    """Why a waiting request is taken back, when its requester says."""
+
+    reason: str | None = Field(default=None, max_length=2000)
+
+
 class ScopeValuesBody(BaseModel):
     """Which real values to read: a `listed` dimension of a write shape, for one agent."""
 
@@ -2475,6 +2481,42 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             if agent:
                 q = q.where(Request.agent == agent)
             return {"requests": [request_summary(r) for r in s.scalars(q.order_by(Request.id))]}
+
+    @app.post("/requests/{request_id}/withdraw")
+    def withdraw_request(request_id: int, caller: Console, body: WithdrawBody | None = None):
+        """Take a waiting request back: 200 and the request, now `withdrawn`. It is the
+        requester's own end for a request, where a denial is a reviewer's: nothing is
+        granted, nothing is revoked, and no reviewer is asked. Any kind of request can be
+        taken back (ordinary, scoped, a pick of repositories, an hour's lease), and only
+        while it is pending: one already decided or taken back is 409 with what it is,
+        one that is not there 404.
+
+        Whoever may file may take back. A request is filed through the console, which has
+        settled that its caller may ask for that agent before it calls (this service keeps
+        no list of owners), so the same door takes one back: the person who filed it, or
+        anyone else the room lets ask for that agent. The `request.withdrawn` event says
+        who did, who had filed it, and whether the two are the same (`own`). `reason`, when
+        the body says one, is kept as the request's reason."""
+        now = settings.now()
+        said = ((body.reason if body is not None else None) or "").strip()
+        with ledger.session() as s:
+            req = s.get(Request, request_id, with_for_update=True)
+            if req is None:
+                raise HTTPException(404, f"no request {request_id}")
+            if req.status != "pending":
+                raise HTTPException(409, f"request {request_id} is {req.status}: only a request that is still waiting "
+                                         "can be taken back")
+            if req.kind == "repositories":
+                req.permissions = levels_on(s, req.integration)  # frozen, as when a pick is decided
+            req.status, req.decided_at, req.decided_by = "withdrawn", now, caller.actor
+            req.reason = said or "taken back before it was decided"
+            own = (req.requested_by or "").strip().lower() == caller.actor
+            ledger.event(s, now, "request.withdrawn", caller.actor, request=req.id, agent=req.agent,
+                         integration=req.integration, request_kind=req.kind, permissions=len(req.permissions or []),
+                         requested_by=req.requested_by, own=own,
+                         **({"shape": (req.permissions or [None])[0]} if req.kind == "scoped" else {}))
+            s.commit()
+            return request_summary(req)
 
     @app.post("/requests/decide")
     def decide(body: DecideBody, caller: Console):
