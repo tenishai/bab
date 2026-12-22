@@ -211,7 +211,7 @@ principal the vendor trusts.
 
 | family | how bab mints | scoped to the granted set by | max life |
 |---|---|---|---|
-| AWS | `AssumeRoleWithWebIdentity` into the account's `KoboAccess-Role`, trust = bab's own cloud identity, `RoleSessionName=bab-<agent>` (that API takes no SourceIdentity) | a session policy built from the granted permissions. With a level held, AWS's own `ReadOnlyAccess` is named on the call (`PolicyArns`) beside a short inline policy: the Deny on reading data always, a Deny of every service outside the areas when the levels held are areas alone, and an Allow only for a write or a read still held by its own name. The inline policy then does not grow with what a level covers; one longer than STS takes (2,048 characters) is refused before STS is asked, in a sentence | 1 h (role max) |
+| AWS | `AssumeRoleWithWebIdentity` into the account's `KoboAccess-Role`, trust = bab's own cloud identity, `RoleSessionName=bab-<agent>` (that API takes no SourceIdentity) | a session policy built from the granted permissions; no session is made without one. A change is a session of its own, fifteen minutes long, whose policy is the scopes in force and nothing else (see Scoped grants). With a level held, AWS's own `ReadOnlyAccess` is named on the call (`PolicyArns`) beside a short inline policy: the Deny on reading data always, a Deny of every service outside the areas when the levels held are areas alone, and an Allow only for a write or a read still held by its own name. The inline policy then does not grow with what a level covers; one longer than STS takes (2,048 characters) is refused before STS is asked, in a sentence | 1 h (role max) |
 | Google Cloud (built, 0.4.15) | an access token for bab's own service account from the metadata server (the admin grants it the role pack on the project, folder or organization: no federation step), or `generateAccessToken` on the connection's `service_account` when one is named. With `BAB_GCP_AGENT_ACCOUNT` set, that request goes through the agent's own service account (`delegates`), so Cloud Audit Logs name the agent on every call; see below | bab's check only; the token carries the identity's roles (no session policy on this cloud), and the lease note says so | 1 h, or the metadata token's own expiry when shorter |
 | Azure (built) | one exchange with Microsoft Entra: bab shows its own Google identity token, made for Entra's exchange audience (`api://AzureADTokenExchange`), as the client assertion of the connection's app registration, and Entra answers with an access token for Azure Resource Manager. The app registration trusts that identity by a federated credential (issuer, subject and audience from `GET /identity/azure`) and is assigned Reader on a management group or on one subscription. No secret is sent or kept | bab's check only; the token carries the app registration's role, so it is leased to bab's own tools alone (`BAB_TOOLS=azure`) and to no other caller | 1 h |
 | GitHub | App installation token | `permissions` and `repositories` narrowing on the token request | 1 h |
@@ -481,6 +481,131 @@ scope is held by bab's own tools and by nothing in the credential, a
 credential for the shape is leased to those tools alone. Each change is on
 record as `tool.wrote` with the id of the grant it was made under.
 
+### AWS: the scope is the session
+
+On AWS a change is enforced by AWS. A shape's `bind.aws` says the IAM
+`actions` the change is, the dimension whose values become the statement's
+ARNs (`resource`), and for each other dimension the condition key its
+values are held to (`conditions`). An approved scope is then one statement:
+
+```
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+ "Action":["route53:ChangeResourceRecordSets"],
+ "Resource":["arn:aws:route53:::hostedzone/Z0AAAAAAAAAAAAAAAAAA"],
+ "Condition":{"ForAllValues:StringEquals":{
+  "route53:ChangeResourceRecordSetsNormalizedRecordNames":["app.example.com"],
+  "route53:ChangeResourceRecordSetsRecordTypes":["A","CNAME"],
+  "route53:ChangeResourceRecordSetsActions":["CREATE","UPSERT"]}}}]}
+```
+
+**A change is a session of its own.** The session reads run on is AWS's
+own `ReadOnlyAccess` beside an inline policy that already uses most of the
+2,048 characters STS takes, so a change does not ride in it. When bab's
+`aws.call` tool is asked for an action that is not a read, it reads the
+agent's scoped grants on that account from the ledger, finds the shape the
+action belongs to, and takes a lease that names that one shape. The
+session made for it carries one statement for each grant in force and
+nothing else: no read, no managed policy named beside it. It lasts fifteen
+minutes, the shortest STS makes a session for. A grant that is revoked or
+runs out is gone from the next session, and a session made from other
+grants than the ledger has now is not used again. A call for a hosted
+zone no scope names is refused before AWS, in a sentence that says what is
+approved. The record names, types and actions are AWS's to hold.
+
+**The budget.** All the grants of one shape an agent holds on one account
+share one session policy. The check refuses a request that would take it
+past 2,048 characters, with the numbers, and the minter refuses a session
+that would, before STS is asked, on a flat connection and on the second
+hop of an organization's account.
+
+**A custom change.** A change no shape describes is asked for as
+`aws_custom_change`. Its scope is the request's own: `action` (IAM action
+names), `resource` (ARNs) and `condition` (`{operator, key, values}`). bab
+checks each one. An action is written `service:Action`, is never a whole
+service, and is never one that is refused (below). An ARN is in the
+connection's account and partition, or names no account, as a hosted zone,
+an S3 bucket and an API Gateway API do. A condition uses one of AWS's
+operators. A request with no resource, or with `*`, may be filed and is
+flagged: every resource the action reaches in the account. Every custom
+request carries the flag `custom change: not one of the room's described
+changes`, and what it opens is shown to the reviewer as the statement that
+will be sent. This build carries no copy of AWS's own list of actions, so
+an action is checked for how it is written and not for whether AWS has
+one of that name; `aws_scopes.REFERENCE` is where such a list is read from
+when a build carries one.
+
+**What no change may name.** No shape in a catalogue and no custom request
+may name an action that reads data (`DATA_PLANE_DENY`, `READ_ONLY_DATA`),
+one whose answer is a credential (`READ_ONLY_CREDENTIALS`,
+`CREDENTIAL_READS`), or any action of these services: `iam`, `sts`, `sso`,
+`sso-admin`, `sso-directory`, `sso-oauth`, `identitystore`, `signin`
+(identity); `organizations`, `account` (the organization and the account's
+own standing); `billing`, `billingconductor`, `payments`, `aws-portal`,
+`budgets`, `ce`, `cur`, `tax`, `invoicing`, `purchase-orders`,
+`consolidatedbilling`, `freetier`, `savingsplans` (billing).
+
+**The policy for changes: guidance for whoever attaches it.** A session
+policy can only take away from what the role's own policies allow, so a
+change works in an account once its role allows it. That is one managed
+policy, attached once to the role the room is connected with (the member
+account's role under an organization). No IAM change is made for an
+approval, a revoke or an end.
+
+- Name it what `BAB_AWS_CHANGE_POLICY` says: `bab-changes` unless the
+  service is told another name. bab reads the role's attached policies
+  (`iam:ListAttachedRolePolicies` on the role itself, which
+  `ReadOnlyAccess` already allows) and looks for that name. A request on
+  an account whose role does not carry it is flagged for its reviewer and
+  may still be filed. Where the role may not read its own attachments, bab
+  says nothing.
+- Allow by service family, for the services the room's agents are meant
+  to change, and no more than that: for example `route53:*`, `ecs:*`,
+  `ec2:*`, `elasticloadbalancing:*`, `autoscaling:*`, `lambda:*`,
+  `cloudwatch:*`, `logs:*`, `events:*`, `sns:*`, `sqs:*`, `s3:*`. Do not
+  attach `AdministratorAccess` or `PowerUserAccess`: the policy is the
+  outer wall for every change that will ever be approved there.
+- Deny outright, in the same policy, whatever the Allow says. A Deny on
+  the role holds for every session made on it, the read session too, so
+  deny what changes these services and leave their reads to the read
+  access (`Action`, never `NotAction`: a Deny with `NotAction` denies
+  everything it does not list):
+  - identity: for `iam`, the verbs that change it (`iam:Create*`,
+    `iam:Delete*`, `iam:Update*`, `iam:Put*`, `iam:Attach*`,
+    `iam:Detach*`, `iam:Add*`, `iam:Remove*`, `iam:Set*`, `iam:Pass*`,
+    `iam:Tag*`, `iam:Untag*`, `iam:Upload*`, `iam:Enable*`,
+    `iam:Deactivate*`, `iam:Change*`, `iam:Reset*`); `sts:AssumeRole*`,
+    `sts:GetFederationToken`, `sts:GetSessionToken` (the role is assumed,
+    and assumes nothing); the same verbs for `sso`, `sso-admin`,
+    `sso-directory` and `identitystore`;
+  - credentials: `secretsmanager:GetSecretValue`,
+    `secretsmanager:BatchGetSecretValue`, `ssm:GetParameter`,
+    `ssm:GetParameters`, `ssm:GetParametersByPath`,
+    `ssm:GetParameterHistory`, `kms:Decrypt`, `kms:GenerateDataKey*`,
+    `kms:CreateGrant`, `ec2:CreateKeyPair`, `ec2:ImportKeyPair`,
+    `ec2:GetPasswordData`, `ecr:GetAuthorizationToken`,
+    `lightsail:DownloadDefaultKeyPair`;
+  - the organization and the account: the verbs that change
+    `organizations` (`Create*`, `Delete*`, `Update*`, `Attach*`,
+    `Detach*`, `Move*`, `Invite*`, `Accept*`, `Leave*`, `Remove*`,
+    `Close*`, `Enable*`, `Disable*`, `Register*`, `Deregister*`, `Tag*`,
+    `Untag*`) and `account` (`Put*`, `Delete*`, `Enable*`, `Disable*`,
+    `Start*`, `Accept*`);
+  - billing: `billing:Update*`, `billing:Put*`, `payments:*`,
+    `aws-portal:Modify*`, `budgets:Modify*`, `budgets:Create*`,
+    `budgets:Update*`, `budgets:Delete*`, `budgets:Execute*`,
+    `ce:Create*`, `ce:Update*`, `ce:Delete*`, `ce:Provide*`, `cur:Put*`,
+    `cur:Modify*`, `cur:Delete*`, `tax:*`, `invoicing:*`,
+    `purchase-orders:*`, `savingsplans:Create*`, `savingsplans:Delete*`,
+    `savingsplans:Return*`.
+- A managed policy holds 6,144 characters. If the Allow and the Deny do
+  not fit one, attach the Deny as a second policy under any name: bab
+  looks for the first by name and reads nothing in it.
+- Where a service lets a resource hand access to another principal (a
+  bucket policy, a key policy, a Lambda permission), deny those actions
+  too unless a change is meant to make them.
+- Keep the role's `MaxSessionDuration` at an hour or more. A session for a
+  change asks for fifteen minutes.
+
 | Method | Path | Who | Purpose |
 |---|---|---|---|
 | GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its dimensions, `offered` and `why_not` |
@@ -519,6 +644,7 @@ agent's own token and says which agent sees which tool.
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 | `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
+| `BAB_AWS_CHANGE_POLICY` | the name of the managed policy an AWS account's role carries when it can make changes. Default `bab-changes`. A scoped request on an account whose role is known not to carry it is flagged for its reviewer. Empty asks no account |
 
 Each toolset is an MCP server at `POST /tools/<name>` (`/tools/aws`), one
 JSON-RPC message a POST, with no session. `GET /tools/cards` lists the

@@ -203,8 +203,10 @@ def test_a_connection_made_under_an_older_catalogue_catches_up_and_the_new_permi
     c = start()
     listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=OWNER).json()["integrations"]}
     reads = sorted(a.name for a in cat.for_vendor("aws") if a.tier == "read")
-    assert sorted(listed["aws-prod"]) == reads and listed["aws-org"] == []
-    assert not [n for n in listed["aws-prod"] if cat.action(n).tier != "read"]   # read-only stays read-only
+    # Beside the reads, the vendor's write shapes: each is granted only for a scope a reviewer approves.
+    changes = [a.name for a in cat.shapes_for("aws")]
+    assert sorted(n for n in listed["aws-prod"] if n not in changes) == reads and listed["aws-org"] == []
+    assert [n for n in listed["aws-prod"] if cat.action(n).tier != "read"] == changes   # read-only stays read-only
     assert Tuple("team:sre", "ceiling_aws_logs_read", "integration:aws-prod") in store.tuples
     grant(c, "sherlock", "aws-prod", ["aws_logs_read"])
     assert [g["permission"] for g in c.get("/agents/sherlock/grants", headers=OWNER).json()["grants"]] == ["aws_logs_read"]
@@ -246,7 +248,7 @@ def test_the_catalogue_says_which_permissions_are_levels_and_which_are_no_longer
     rows = {p["name"]: p for g in tree["groups"] for p in g["permissions"]}
     assert (rows["aws_ecs_update_service"]["covers"], rows["aws_ecs_update_service"]["level"],
             rows["aws_ecs_update_service"]["hidden"]) == ([], None, False)
-    assert all(set(p) == {"name", "tier", "label", "description", "room_default", "covers", "level", "hidden"}
+    assert all(set(p) - {"shape"} == {"name", "tier", "label", "description", "room_default", "covers", "level", "hidden"}
                for p in rows.values())
     # Datadog: one level, and the reads it covers stay offered.
     datadog = {p["name"]: p for g in c.get("/catalogue/datadog", headers=OWNER).json()["groups"] for p in g["permissions"]}
@@ -281,8 +283,9 @@ def test_a_ceiling_made_before_the_levels_gains_them_at_start():
     c = start(cat)
     listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=OWNER).json()["integrations"]}
     levels = [a.name for a in cat.for_vendor("aws") if a.level]
-    assert len(levels) == 8 and listed["aws-prod"] == [*reads, *levels]
-    assert listed["aws-writes"] == ["aws_ecs_update_service"]  # a ceiling with no read gains no level
+    changes = [a.name for a in cat.shapes_for("aws")]  # a write shape rides with any ceiling, from the day it is saved
+    assert len(levels) == 8 and listed["aws-prod"] == [*reads, *changes, *levels]
+    assert listed["aws-writes"] == ["aws_ecs_update_service", *changes]  # a ceiling with no read gains no level
     assert all(Tuple("team:sre", f"ceiling_{name}", "integration:aws-prod") in store.tuples for name in levels)
     (event,) = [e for e in c.get("/events?kind=integration.ceiling_caught_up", headers=ADMIN).json()["events"]]
     assert event["detail"] == {"integration": "aws-prod", "added": levels}
@@ -511,7 +514,8 @@ def test_topology_push_names_the_agent_behind_a_pod_identity(pods):
     # Connect first, with no team in the store yet: the ceiling has nobody to land on.
     connect(c, ["aws_inventory_read"])
     (integ,) = c.get("/integrations", headers=OWNER).json()["integrations"]
-    assert (integ["integration"], integ["vendor"], integ["ceiling"]) == ("aws-prod", "aws", ["aws_inventory_read"])
+    changes = [a.name for a in catalogue.load("catalogues/room.yaml").shapes_for("aws")]
+    assert (integ["integration"], integ["vendor"], integ["ceiling"]) == ("aws-prod", "aws", ["aws_inventory_read", *changes])
     assert integ["created_at"].startswith("2026-10-27T12:00:00")
 
     body = {"agents": [{"name": "ledger", "team": "sre", "namespace": "ledger", "service_account": "agent-ledger"}],
@@ -519,7 +523,7 @@ def test_topology_push_names_the_agent_behind_a_pod_identity(pods):
     # The console pushes as the room itself: the token is the authority, the actor is recorded.
     out = c.put("/topology", json=body, headers={**OWNER, "X-Bab-Actor": "room@console"}).json()
     # team + owner, plus the connected integration's ceiling extended to the new team.
-    assert out == {"agents": 1, "removed": 0, "tuples_written": 3, "tuples_deleted": 0}
+    assert out == {"agents": 1, "removed": 0, "tuples_written": 3 + len(changes), "tuples_deleted": 0}
     assert Tuple("team:sre", "team", "agent:ledger") in store.tuples
     assert Tuple("team:admins", "owner", "room:acme") in store.tuples
     assert Tuple("team:sre", "ceiling_aws_inventory_read", "integration:aws-prod") in store.tuples

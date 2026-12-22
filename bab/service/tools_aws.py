@@ -12,14 +12,23 @@ AccessDenied:
 
 - reading data (an object's bytes, a secret's value, a table's rows) is not sent:
   the minter's own deny lists, `DATA_PLANE_DENY` and `READ_ONLY_DATA`;
-- an action that returns a credential is not sent (`CREDENTIAL_READS` here and the
-  minter's `READ_ONLY_CREDENTIALS`);
+- an action that returns a credential is not sent (the minter's `CREDENTIAL_READS` and
+  `READ_ONLY_CREDENTIALS`);
 - an action that is not a read is sent only when the lease holds a permission above
-  the read tier;
+  the read tier, or an approved change covers it (below);
 - a lease is used only when its permissions carry IAM actions, or one of them is a level,
   so every session a tool uses is one a session policy narrows;
 - with areas held and not the account's full read access, a service outside them is not
   sent: the session's own Deny would refuse it (`area_scope`, the minter's one copy).
+
+A change is a session of its own (`change`). An action that is not a read is looked up
+among the scoped grants the agent holds on the account, read from the ledger for that
+call: the write shapes AWS enforces (bab/aws_scopes.py) whose actions it is. The call then
+runs on a lease that names that one shape, a fifteen-minute session whose policy is the
+scopes in force and nothing else, so no read rides with it and the read session is as
+short as it was. A call for a resource no scope names is refused here, in a sentence that
+says what is approved; AWS holds the rest (the conditions). Every action that is not a
+read and was sent leaves a `tool.wrote` event, with the grant it was made under.
 """
 
 from __future__ import annotations
@@ -32,7 +41,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from bab import aws_scopes, shapes
 from bab.service.minters import (
+    CREDENTIAL_READS,
     DATA_PLANE_DENY,
     READ_ONLY_CREDENTIALS,
     READ_ONLY_DATA,
@@ -70,15 +81,6 @@ _ACTION_RE = re.compile(r"^[A-Z][A-Za-z0-9]{2,80}$")
 _REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-[0-9]$")
 _ASSUMED_RE = re.compile(r"^arn:aws[a-z-]*:sts::([0-9]{12}):assumed-role/([^/]+)/(.+)$")
 
-# Actions whose answer is a credential. A lease is the only credential an agent's call runs on.
-CREDENTIAL_READS = (
-    "sts:Assume*", "sts:Get*Token", "ecr:GetAuthorizationToken", "ecr-public:GetAuthorizationToken",
-    "codeartifact:GetAuthorizationToken", "redshift:GetClusterCredentials*",
-    "redshift-serverless:GetCredentials", "sso:GetRoleCredentials",
-    "cognito-identity:GetCredentialsForIdentity", "cognito-identity:GetOpenIdToken*",
-    "iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:CreateServiceSpecificCredential",
-    "lightsail:DownloadDefaultKeyPair", "lightsail:GetInstanceAccessDetails",
-)
 # What a read is called. Checked as a prefix of the API operation name.
 READ_VERBS = (
     "Describe", "List", "Get", "BatchGet", "BatchDescribe", "Lookup", "Search", "Check", "Estimate",
@@ -253,13 +255,19 @@ def outside_areas(service: str, action: str, account: str, limits: Areas) -> Ref
                    f"its owner can ask for {home}, or {full}")
 
 
-def gate(service: str, action: str, account: str, changes: bool, limits: Areas | None = None) -> None:
-    """Settle here what is not sent to AWS at all. `limits` is what `areas` answered for
-    the lease: with areas held, a service outside them stops here."""
+def never_sent(service: str, action: str) -> None:
+    """What no session is asked, whatever is held: a read of data, and an action whose
+    answer is a credential."""
     if _matches(service, action, (*DATA_PLANE_DENY, *READ_ONLY_DATA)):
         raise Refused(f"{service}:{action} reads data, not configuration; no permission in the room allows it")
     if _matches(service, action, (*CREDENTIAL_READS, *READ_ONLY_CREDENTIALS)):
         raise Refused(f"{service}:{action} hands back a credential; no permission in the room allows it")
+
+
+def gate(service: str, action: str, account: str, changes: bool, limits: Areas | None = None) -> None:
+    """Settle here what is not sent to AWS at all. `limits` is what `areas` answered for
+    the lease: with areas held, a service outside them stops here."""
+    never_sent(service, action)
     if not is_read(service, action) and not changes:
         raise Refused(f"{service}:{action} is not a read, and you hold only read permissions on {account}; "
                       f"{ASK}")
@@ -318,8 +326,13 @@ class Session:
         self.row = account_row(call)
         self.account = self.row["id"]
         call.integration = self.account
-        if self.row["permissions"] and not narrowed(call, self.row["permissions"]):
-            raise self._not_narrowed(self.row["permissions"])
+        # A change AWS holds to its scope is a session of its own (`change`): it is no part of this one.
+        held = [name for name in self.row["permissions"] if not is_change(call, name)]
+        if self.row["permissions"] and not held:
+            raise Refused(f"{call.agent} holds approved changes on {self.account} and nothing that reads there, so "
+                          "nothing can be read; its owner can ask for read access. aws.whoami says what is approved")
+        if held and not narrowed(call, held):
+            raise self._not_narrowed(held)
         self.lease: dict = {}
         self.take()
 
@@ -357,17 +370,17 @@ class Session:
         """What the lease granted, as it is said to the agent: a level by its label."""
         return shown(self.call.catalogue, self.granted)
 
-    def invoke(self, service: str, action: str, params: dict[str, Any], region: str) -> Any:
+    def invoke(self, service: str, action: str, params: dict[str, Any], region: str, sent: dict | None = None) -> Any:
         """One AWS call on the lease's session. A session AWS says has ended is dropped and
-        asked for once more."""
+        asked for once more. `sent` is the record of a change, given AWS's status."""
         self.call.operation = f"{service}:{action}"
         try:
             return _invoke(self.lease["credential"], self.account, self.shown, service, action, params, region,
-                           self.areas)
+                           self.areas, sent=sent)
         except Expired:
             self.take(fresh=True)
             return _invoke(self.lease["credential"], self.account, self.shown, service, action, params, region,
-                           self.areas)
+                           self.areas, sent=sent)
 
 
 # ---- AWS (botocore) ---------------------------------------------------------------
@@ -441,25 +454,69 @@ def _describe_client_error(service: str, action: str, account: str, granted: lis
     return Failed(f"{service}:{action} failed: {code} {message[:400]}".strip())
 
 
+def _status(response: Any) -> int | None:
+    """The HTTP status AWS answered with, from what the SDK keeps of an answer."""
+    meta = response.get("ResponseMetadata") if isinstance(response, dict) else None
+    status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
 def _invoke(credential: dict, account: str, granted: list[str], service: str, action: str,
-            params: dict[str, Any], region: str, limits: Areas | None = None) -> Any:
+            params: dict[str, Any], region: str, limits: Areas | None = None, *, sent: dict | None = None,
+            approved: str | None = None) -> Any:
+    """One call to AWS. `sent` is the record of a change (`Call.wrote`): it is marked
+    `reached` once the request is on its way, and given the status AWS answered with
+    (None when AWS did not answer). `approved` is what the scopes of a change's session
+    open, for the sentence when AWS refuses it."""
     from botocore import xform_name
     from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
     client = _client(credential, service, region)
     if action not in client.meta.service_model.operation_names:
         raise Invalid(f"{service} has no action {action}; aws.operations lists the ones it has")
+    if sent is not None:
+        sent["reached"] = True
     try:
         out = getattr(client, xform_name(action))(**params)
     except ClientError as exc:
+        if sent is not None:
+            sent["status"] = _status(getattr(exc, "response", None))
+        if approved is not None:
+            raise _describe_change_refusal(service, action, account, exc, approved) from exc
         raise _describe_client_error(service, action, account, granted, exc, limits) from exc
     except ParamValidationError as exc:
+        if sent is not None:
+            sent["reached"] = False  # the SDK refused the parameters: nothing reached AWS
         raise Invalid(f"{service}:{action} does not take those params: {str(exc)[:600]}") from exc
     except (BotoCoreError, TypeError) as exc:
         raise Failed(f"{service}:{action} failed: {str(exc)[:400]}") from exc
+    if sent is not None:
+        sent["status"] = _status(out) or 200
     if isinstance(out, dict):
         out.pop("ResponseMetadata", None)
     return out
+
+
+def _describe_change_refusal(service: str, action: str, account: str, exc: Any, approved: str) -> Failed:
+    """AWS's refusal of a change as one sentence that says whose move it is: the session's
+    policy (what was approved), the role's own policy (the account does not take changes
+    yet), or an explicit deny (the account's own rule, or the organization's)."""
+    err = (getattr(exc, "response", None) or {}).get("Error", {}) or {}
+    code, message = str(err.get("Code") or "error"), str(err.get("Message") or "")
+    if code in _EXPIRED_CODES:
+        return Expired(f"the session for this change on {account} ended mid-call; try again")
+    if code in _DENIED_CODES or code.endswith(("AccessDenied", "UnauthorizedOperation")):
+        what = f"AWS refused {service}:{action} on {account}"
+        if "no identity-based policy allows" in message:
+            return Failed(f"{what}: the change is approved, and the role the room uses in that account does not "
+                          "carry it. Someone who manages the AWS account has to attach the policy for changes to the "
+                          "role; tell your owner", "denied")
+        if "explicit deny" in message and "session policy" not in message:
+            return Failed(f"{what}: it is denied outright there (a rule of the account's own policy for changes, or "
+                          "of the AWS organization), and no approval in the room changes that", "denied")
+        return Failed(f"{what}: it is outside what was approved there. This agent may {approved} only; its owner "
+                      "can ask for more", "denied")
+    return Failed(f"{service}:{action} failed: {code} {message[:400]}".strip())
 
 
 def _plain(value: Any) -> Any:
@@ -496,9 +553,17 @@ def whoami(call: Call) -> dict[str, Any]:
         return {"accounts": [{"account": row["id"], "name": row["name"], "account_id": row["key"] or None,
                               "permissions": shown(call.catalogue, row["permissions"]),
                               **({"waiting_for_approval": shown(call.catalogue, row["waiting"])} if row["waiting"] else {}),
-                              "can_change_things": holds_more_than_reads(call, row["permissions"])}
+                              "can_change_things": holds_more_than_reads(call, row["permissions"]),
+                              **approved_changes(call, row.get("scopes") or {})}
                              for row in held],
                 **({} if held else {"note": f"{call.agent} holds no AWS account; {ASK}"})}
+    row = account_row(call)
+    live = call.scopes(row["id"])
+    if row["permissions"] and all(is_change(call, name) for name in row["permissions"]):
+        # Approved changes and nothing that reads: there is no session to say more about.
+        call.integration = row["id"]
+        return {"account": row["id"], "name": row["name"], "account_id": row["key"] or None, "permissions": [],
+                "can_change_things": bool(approved_changes(call, live)), **approved_changes(call, live)}
     session = Session(call)
     out: dict[str, Any] = {"account": session.account, "name": session.row["name"], "permissions": session.shown}
     hit = _ASSUMED_RE.match(str(session.lease["credential"].get("assumed_role_arn") or ""))
@@ -507,17 +572,150 @@ def whoami(call: Call) -> dict[str, Any]:
     elif session.row["key"]:
         out["account_id"] = session.row["key"]
     out["expires_at"] = session.lease.get("expires_at")
-    out["can_change_things"] = session.changes
-    return out
+    out["can_change_things"] = session.changes or bool(approved_changes(call, live))
+    return out | approved_changes(call, live)
+
+
+# ---- a change: a session of its own ---------------------------------------------------
+
+def is_change(call: Call, name: str) -> bool:
+    """Whether a permission is a write shape AWS holds to its scope: one that is leased by
+    itself, for a change, and is no part of the session reads run on."""
+    shape = getattr(call.catalogue.action(name), "shape", None)
+    return shape is not None and shape.family == aws_scopes.NAME
+
+
+def changes_held(call: Call, live: dict[str, list[dict]]) -> list[tuple[Any, list[dict]]]:
+    """The AWS changes in force among an account's scoped grants (`Call.scopes`): each
+    shape with its grants, `{grant, scope, expires_at}`, in the catalogue's order."""
+    return [(a, live[a.name]) for a in call.catalogue.shapes_for(NAME) if is_change(call, a.name) and live.get(a.name)]
+
+
+def approved_changes(call: Call, live: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """What an agent is told of the changes approved for it on an account: each one's line
+    and when it ends. Nothing when there is none."""
+    lines = [{"change": shapes.said(a.shape, row["scope"]), "ends": row.get("expires_at") or shapes.NO_END}
+             for a, rows in changes_held(call, live) for row in rows]
+    return {"approved_changes": lines} if lines else {}
+
+
+def _open(shape: Any, rows: list[dict]) -> str:
+    """What one shape's scopes open, as the end of a sentence: "change DNS records in ...",
+    "make a custom change in ...". A custom change's line is a name, not a verb."""
+    said = shapes.may(shape.shape, [row["scope"] for row in rows])
+    return f"make a {said}" if shape.shape.bind.get("custom") else said
+
+
+def _may(held: list[tuple[Any, list[dict]]]) -> str:
+    """What changes open, as the end of a sentence."""
+    return ", or ".join(_open(a, rows) for a, rows in held)
+
+
+def change(call: Call, row: dict, service: str, action: str, params: dict[str, Any], region: str) -> dict | None:
+    """One action that is not a read, on the session of the approved change it is, or None
+    when no approved change is for that action and the call is the read session's to settle.
+
+    The scoped grants are read from the ledger now, whatever lease is in hand. Of the
+    shapes in force on the account, the ones whose actions the call is are candidates;
+    one whose every scope names another resource than the call does is refused here, in
+    a sentence that says what is approved. The call then runs on a lease that names that
+    one shape: a session whose policy is its scopes in force. A lease made from other
+    grants than the ledger has now is not used: it is asked for again."""
+    account = row["id"]
+    family = aws_scopes.FAMILY
+    live = call.scopes(account)
+    held = changes_held(call, live)
+    names = {f"{name}:{action}" for name in iam_services(service)}
+    for_it = [(a, rows) for a, rows in held if any(family.covers(a.shape, r["scope"], names) for r in rows)]
+    if not for_it:
+        others = [name for name in row["permissions"] if not is_change(call, name)]
+        if held and not holds_more_than_reads(call, others):
+            raise Refused(f"{service}:{action} is not a change that was approved on {account}: this agent may "
+                          f"{_may(held)} only; its owner can ask for more")
+        if not others:
+            raise Refused(f"{call.agent} holds no change that is in force on {account}, so {service}:{action} is not "
+                          f"sent; {ASK}")
+        return None
+    fitting = [(a, rows, [r for r in rows if family.covers(a.shape, r["scope"], names) and family.fits(a.shape, r["scope"], params)])
+               for a, rows in for_it]
+    fitting = [(a, rows, fits) for a, rows, fits in fitting if fits]
+    if not fitting:
+        raise Refused(f"{service}:{action} is outside what was approved on {account}: this agent may {_may(for_it)} "
+                      "only; its owner can ask for more")
+    refusal: Failed | None = None
+    for a, rows, fits in fitting:
+        ids = sorted(r["grant"] for r in rows)
+        approved = _open(a, rows)
+        try:
+            return jsonable(_change(call, account, a, ids, fits[0]["grant"], approved, service, action, params, region))
+        except Failed as exc:
+            if exc.outcome != "denied":
+                raise
+            refusal = exc  # AWS refused it under this change: another approved change may be the one it is for
+    raise refusal
+
+
+def _change_lease(call: Call, account: str, name: str, ids: list[int], task: str, fresh: bool = False) -> dict:
+    lease = call.lease(account, fresh=fresh, permissions=[name], task=task)
+    if sorted((lease.get("scopes") or {}).get(name) or []) != ids and not fresh:
+        # Made from other grants than are in force now (one was approved, revoked or ran
+        # out since): it is dropped and asked for again, so the session says what the ledger does.
+        lease = call.lease(account, fresh=True, permissions=[name], task=task)
+    credential = lease.get("credential") or {}
+    if not credential.get("aws_access_key_id") or not credential.get("aws_secret_access_key"):
+        raise Failed(f"the lease on {account} carries no AWS session")
+    return lease
+
+
+def _change(call: Call, account: str, shape: Any, ids: list[int], grant: int, approved: str, service: str,
+            action: str, params: dict[str, Any], region: str) -> Any:
+    """Send one change on the session of one shape, and put it on record: the shape, the
+    action, the status AWS answered with, the grant the call could be for and, when the
+    session was made from more than one, all of them."""
+    operation = f"{service}:{action}"
+
+    def send(lease: dict) -> Any:
+        sent = {"integration": account, "permission": shape.name, "method": operation, "glob": None, "status": None,
+                "grant": grant, **({"grants": ids} if len(ids) > 1 else {})}
+        try:
+            return _invoke(lease["credential"], account, [shape.label or shape.name], service, action, params, region,
+                           sent=sent, approved=approved)
+        finally:
+            if sent.pop("reached", False):
+                call.wrote.append(sent)
+
+    try:
+        return send(_change_lease(call, account, shape.name, ids, operation))
+    except Expired:
+        return send(_change_lease(call, account, shape.name, ids, operation, fresh=True))
 
 
 def call_action(call: Call) -> dict[str, Any]:
     arguments = call.arguments
     service, action, region, params = _service(arguments), _action(arguments), _region(arguments), _params(arguments)
     call.operation = f"{service}:{action}"
+    wrote: dict | None = None
+    if not is_read(service, action):
+        row = account_row(call)
+        call.integration = row["id"]
+        never_sent(service, action)
+        done = change(call, row, service, action, params, region)
+        if done is not None:
+            return done
+        # A change that is granted whole rides the read session, as it always has. It is on record too.
+        wrote = {"integration": row["id"], "permission": None, "method": f"{service}:{action}", "glob": None, "status": None}
     session = Session(call)
     gate(service, action, session.account, session.changes, session.areas)
-    return jsonable(session.invoke(service, action, params, region))
+    if wrote is None:
+        return jsonable(session.invoke(service, action, params, region))
+    wrote["permission"] = next((a.name for a in _actions(call, session.granted) if a.tier != "read" and any(
+        fnmatch.fnmatchcase(f"{name}:{action}".lower(), str(pattern).lower())
+        for name in iam_services(service) for pattern in a.extra.get("iam") or [])), None)
+    try:
+        return jsonable(session.invoke(service, action, params, region, sent=wrote))
+    finally:
+        if wrote.pop("reached", False):
+            call.wrote.append(wrote)
 
 
 def _shape(shape: Any, depth: int = 0) -> Any:
@@ -624,14 +822,16 @@ TOOLSET = Toolset(
     tools=(
         Tool(name="whoami",
              description="What you hold on AWS. With an account: its id, the role and session your calls show up as, "
-                         "and the permissions the room has granted you there. With none: every account you hold, "
-                         "with its id, name and permissions. No AWS call is made.",
+                         "the permissions the room has granted you there and the changes approved for you. With "
+                         "none: every account you hold, with its id, name, permissions and approved changes. No AWS "
+                         "call is made.",
              input_schema={"type": "object", "properties": {"account": _ACCOUNT}},
              run=_named("whoami", whoami)),
         Tool(name="call",
              description="Run one AWS API action on an account and return its answer as JSON. Any service, any action "
                          "your permissions on that account cover: Describe*, List*, Get* and the like for a read "
-                         "permission, and a change only when you hold a permission for it. Data is never read "
+                         "permission, and a change only when one was approved for you there (aws.whoami lists "
+                         "them): it runs on a short session of its own, held to what was approved. Data is never read "
                          "(object contents, secret values, table rows). Page with the token the action returns "
                          "(NextToken, Marker).",
              input_schema={"type": "object", "properties": {
