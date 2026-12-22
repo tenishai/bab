@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.51] - 2026-12-22
+
 ### Added
 
 - **Fastly is a toolset made from the catalogue, with no code of its own.** Name `fastly`
