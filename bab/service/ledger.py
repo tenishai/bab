@@ -22,6 +22,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     delete,
+    false,
     func,
     select,
     update,
@@ -77,6 +78,8 @@ class AgentRow(Base):
     team: Mapped[str] = mapped_column(String(100), nullable=False)
     namespace: Mapped[str | None] = mapped_column(String(63), nullable=True, index=True)
     service_account: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    # The agent runs its own code: the room does not build it (from the topology push).
+    own_code: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
@@ -179,6 +182,10 @@ class Ledger:
         if "proposal" not in have:
             with self.engine.begin() as conn:
                 conn.execute(text("ALTER TABLE requests ADD COLUMN proposal JSON"))
+        have = {c["name"] for c in inspect(self.engine).get_columns("agents")}
+        if "own_code" not in have:
+            with self.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE agents ADD COLUMN own_code BOOLEAN NOT NULL DEFAULT FALSE"))
         have = {c["name"] for c in inspect(self.engine).get_columns("events")}
         if "agent" not in have:
             # The rows already there say their agent in `detail` alone: each is given its

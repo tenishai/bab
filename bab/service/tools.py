@@ -2,6 +2,7 @@
 
 bab mints every credential, so a tool that runs here takes its lease in process and
 the credential stays in this process: the tool calls the vendor and answers the agent.
+(One tool's answer is a credential, a token to clone with: tools_github_clone.py.)
 A gateway in front forwards the agent's own token, as it does for a carried call, and
 says which agent may see which tool.
 
@@ -49,7 +50,11 @@ log = logging.getLogger(__name__)
 # The toolsets bab has, by the name `BAB_TOOLS` turns one on with, and the module each lives
 # in. A module is imported only when its toolset is on, so what it needs (botocore for aws)
 # is needed only then.
-OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp", "k8s": "bab.service.tools_k8s"}
+OWN = {"aws": "bab.service.tools_aws", "gcp": "bab.service.tools_gcp", "k8s": "bab.service.tools_k8s",
+       "github-clone": "bab.service.tools_github_clone"}
+# The one audience a toolset can name (`Toolset.audience`): an agent that runs its own
+# code, as the room's topology says it (`own_code`).
+OWN_CODE = "own-code"
 # The MCP versions this server speaks, newest first. `initialize` echoes the caller's when
 # it is one of these and answers the newest otherwise.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -100,8 +105,10 @@ class ToolsetError(ValueError):
 
 @dataclass
 class Call:
-    """What a tool's `run` is handed. `lease(integration, fresh=False)` is the agent's own
-    lease, taken in process, and `held(vendor)` the vendor's rows the agent holds a grant on.
+    """What a tool's `run` is handed. `lease(integration, fresh=False, permissions=None,
+    task=None)` is the agent's own lease, taken in process: on everything it holds there,
+    or with `permissions` on those alone, and `task` is what the lease's ledger row says it
+    was for. `held(vendor)` is the vendor's rows the agent holds a grant on.
     A row's `permissions` are the ones granted, by the names the grants carry; its
     `expanded` adds what a level among them covers (`Catalogue.expanded`), and is what a
     tool decides on. A lease's `granted` carries the granted names too: `expanded(call,
@@ -148,6 +155,10 @@ class Toolset:
     # for each lease. Until then its card is not listed and a call to it is refused in a
     # sentence (`mount`).
     needs_connection: bool = False
+    # Who the toolset is for, when it is not for every agent. `"own-code"`: an agent that
+    # runs its own code. The card says it as a label, so the room knows whom to show the
+    # toolset to, and `mount` holds every call to it.
+    audience: str | None = None
 
     def tool(self, name: str) -> Tool | None:
         return next((t for t in self.tools if t.name == name), None)
@@ -160,7 +171,7 @@ class Toolset:
         """What the room reads to know the toolset: its tools, what opens each, how much
         each can change."""
         return {"handler": self.name, "description": self.description, "required_scope": self.scope,
-                "labels": {"vendor": self.vendor},
+                "labels": {"vendor": self.vendor, **({"audience": self.audience} if self.audience else {})},
                 "tools": [{"name": t.name, "description": t.description, "permissions": list(t.permissions),
                            "risk": t.risk,
                            **({"required_scope": t.scope} if t.scope and t.scope != self.scope else {})}
@@ -264,7 +275,8 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
           console: Callable[..., Caller], lease_for: Callable[..., dict], forget_live: Callable[[Any], None],
           ledger: Ledger, cat: Catalogue, now: Callable[[], Any], workers: int = DEFAULT_WORKERS,
           called: Callable[[str, str, list[dict]], None] | None = None,
-          connected: Callable[[str], bool] | None = None) -> Callable[[Any], None]:
+          connected: Callable[[str], bool] | None = None,
+          own_code: Callable[[str], bool] | None = None) -> Callable[[Any], None]:
     """Serve `toolsets` on `app`. `proxied_agent` is how a forwarded token becomes an agent
     (None: no audience is set for such tokens, and every call answers 501); `lease_for` and
     `forget_live` are the service's own, so a tool's lease is the lease any other caller
@@ -273,7 +285,9 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     None records nothing. `connected(vendor)` says whether bab can lease for a connection
     of that vendor (a credential is kept for one, or its minter can make a token for one),
     which a toolset that `needs_connection` is held to (None: no such toolset can work).
-    Returns what drops the leases held here for the
+    `own_code(agent)` says whether the room's topology names the agent as one that runs
+    its own code, which a toolset whose `audience` is `own-code` is held to (None: no agent
+    is one). Returns what drops the leases held here for the
     (agent, integration) pairs it is given, for a save that changes what a lease is made from."""
     on = {t.name: t for t in toolsets}
     if on and proxied_agent is None:
@@ -284,7 +298,7 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
     # counts the calls in flight; with none free a call is answered at once, not queued.
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bab-tools")
     slots = threading.BoundedSemaphore(workers)
-    recent: dict[tuple[str, str], tuple[float, dict]] = {}
+    recent: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict]] = {}
     recent_lock = threading.Lock()
 
     def held(agent: str, vendor: str) -> list[dict]:
@@ -310,11 +324,14 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                              "expanded": list(cat.expanded(names[iid][0])), "waiting": names[iid][1]})
         return rows
 
-    def lease(call: Call, integration: str, fresh: bool = False) -> dict:
-        """The agent's lease on `integration`, everything it holds there. `fresh` is for a
-        credential the vendor said has ended: what is cached for it is dropped, here and in
-        the service, and the lease is asked for again."""
-        key = (call.agent, integration)
+    def lease(call: Call, integration: str, fresh: bool = False, permissions=None, task: str | None = None) -> dict:
+        """The agent's lease on `integration`: everything it holds there, or with
+        `permissions` those alone. The two are kept apart here, so a lease on everything is
+        never the answer to a call that named its permissions, nor the other way round.
+        `fresh` is for a credential the vendor said has ended: what is cached for it is
+        dropped, here and in the service, and the lease is asked for again."""
+        asked = tuple(sorted(permissions or ()))
+        key = (call.agent, integration, asked)
         call.integration = integration
         at = time.monotonic()
         with recent_lock:
@@ -322,11 +339,12 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                 recent.pop(old, None)
             hit = recent.pop(key, None) if fresh else recent.get(key)
         if fresh:
-            forget_live([key])
+            forget_live([(call.agent, integration)])
         elif hit is not None:
             return hit[1]
         try:
-            got = lease_for(call.agent, LeaseBody(integration=integration), "tools")
+            body = LeaseBody(integration=integration, permissions=list(asked) or None, task=task)
+            got = lease_for(call.agent, body, "tools")
         except HTTPException as exc:
             said = lease_refusal(call.agent, integration, exc)
             raise (Failed if exc.status_code >= 500 else Refused)(said) from None
@@ -336,13 +354,23 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         return got
 
     def forget(pairs) -> None:
-        """Drop the lease held here for each (agent, integration): the next call asks again."""
+        """Drop every lease held here for each (agent, integration), whichever permissions
+        it named: the next call asks again."""
+        pairs = set(pairs)
         with recent_lock:
-            for key in set(pairs):
+            for key in [k for k in recent if (k[0], k[1]) in pairs]:
                 recent.pop(key, None)
 
     def can_work(toolset: Toolset) -> bool:
         return not toolset.needs_connection or (connected is not None and connected(toolset.vendor))
+
+    def meant_for(toolset: Toolset, agent: str) -> bool:
+        """Is `agent` one the toolset is for? A toolset that names no audience is for every
+        agent; `own-code` is for an agent the topology says runs its own code; an audience
+        this service does not know is for no agent."""
+        if toolset.audience is None:
+            return True
+        return toolset.audience == OWN_CODE and own_code is not None and bool(own_code(agent))
 
     def on_wrote(toolset: Toolset, agent: str, call: Call) -> None:
         """One `tool.wrote` event for each request a tool sent that changes something: who,
@@ -378,13 +406,19 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         a tool that broke, whose exception the log line names."""
         started = time.monotonic()
         call = Call(agent=agent, arguments=arguments, catalogue=cat,
-                    lease=lambda integration, fresh=False: lease(call, integration, fresh),
+                    lease=lambda integration, fresh=False, permissions=None, task=None: lease(
+                        call, integration, fresh, permissions, task),
                     held=lambda vendor: held(agent, vendor))
         try:
+            if not meant_for(toolset, agent):
+                label = cat.vendor(toolset.vendor).label or toolset.vendor
+                raise Refused(f"{toolset.name}.{tool.name} is for an agent that runs its own code; {agent} is an "
+                              f"agent the room builds, and reads {label} through its tools")
             if not can_work(toolset):
                 vendor = cat.vendor(toolset.vendor)
                 label = vendor.label or toolset.vendor
-                if vendor.api is not None and vendor.api.leased:
+                # A vendor the catalogue gives no API block is leased by its own minter too.
+                if vendor.api is None or vendor.api.leased:
                     raise Refused(f"{label} cannot be leased here yet: it needs a {label} connection and what its "
                                   f"leases are made with, so {toolset.name}.{tool.name} cannot run; an admin connects "
                                   "it under Admin > Integrations")
@@ -507,7 +541,10 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
             if method == "ping":
                 return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {}})
             if method == "tools/list":
-                return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": {"tools": served.listed()}})
+                # A toolset that is for another kind of agent lists nothing to this one.
+                mine = served.audience is None or await run_in_threadpool(meant_for, served, agent)
+                return JSONResponse({"jsonrpc": "2.0", "id": request_id,
+                                     "result": {"tools": served.listed() if mine else []}})
             if method == "tools/call":
                 answer, after = await call_tool(served, agent, request_id, params)
                 return JSONResponse(answer, background=after)

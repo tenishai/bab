@@ -1300,6 +1300,16 @@ class GitHubMinter:
         key = key.replace("\\n", "\n")
         return GitHubConfig(app_id, inst, (api or GH_DEFAULT_API_URL).rstrip("/"), key)
 
+    def can_lease(self) -> bool:
+        """Is there anything to make a lease with? The app's id, its installation id and
+        its key can all be read. GitHub is not asked: this is read each time bab's own
+        tools are listed, and a lease that GitHub then refuses says so in its own sentence."""
+        try:
+            self.config()
+        except MintError:
+            return False
+        return True
+
     @staticmethod
     def _http(method: str, url: str, headers: dict, body: dict | None) -> tuple[int, dict]:
         try:

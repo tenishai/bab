@@ -47,7 +47,8 @@ An agent proves itself with the Kubernetes service account token its pod
 already carries, projected with audience `bab`. bab verifies the JWT against
 the cluster issuer, reads `system:serviceaccount:<ns>:<name>` from `sub`,
 and maps it to `agent:<name>` through the topology the room pushes
-(`PUT /topology`: each agent with its `namespace` and `service_account`). A
+(`PUT /topology`: each agent with its `namespace` and `service_account`, and
+`own_code: true` for one that runs its own code). A
 pod the topology does not name is refused; before any topology is pushed the
 agent is its service account's name. No agent
 secret, no agent-specific cloud principal, nothing to rotate. A person
@@ -416,12 +417,13 @@ question 4: on the tool path, deny.
 
 bab mints every cloud credential, so a cloud's tools can run inside bab: the
 tool takes the agent's lease in process, calls the vendor, and answers the
-agent. The credential stays in the service. A gateway in front forwards the
+agent. The credential stays in the service, but for the one tool whose answer
+is a token to clone with (`github-clone`, below). A gateway in front forwards the
 agent's own token and says which agent sees which tool.
 
 | setting | what it does |
 |---|---|
-| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Three are modules: `aws`, `gcp` and `k8s`. One more is there for each vendor whose API the catalogue describes: `okta` and `gworkspace` in `catalogues/room.yaml` |
+| `BAB_TOOLS` | the toolsets that are on, comma separated. None by default. Four are modules: `aws`, `gcp`, `k8s` and `github-clone`. One more is there for each vendor whose API the catalogue describes: `okta` and `gworkspace` in `catalogues/room.yaml` |
 | `BAB_TOOLS_WORKERS` | how many tool calls run at once. Default 8. One more is answered "busy" at once |
 | `BAB_PROXY_TOKEN_AUDIENCE` | the audience of the token a gateway forwards. The tools need it: without it they answer 501 |
 | `BAB_TOOL_CALL_DAYS` | how many days a tool call stays on record (the `tool.called` events below). Default 30 |
@@ -448,7 +450,7 @@ recorded). The event's actor is the agent. Its detail:
 |---|---|
 | `agent` | the agent that called |
 | `via` | `tools` for one of bab's own tools, `proxy` for a carried call |
-| `toolset` | bab's own tools only: `aws`, `gcp` or `k8s` |
+| `toolset` | bab's own tools only: the toolset's name, such as `aws`, `gcp` or `k8s` |
 | `integration` | the connection the call ran on. A carried call always has one; one of bab's own tools has one when it took a lease, and null otherwise |
 | `tool` | the tool's name as bab was sent it, at most 128 characters |
 | `operation` | bab's own tools only: what the call did at the vendor, such as `ec2:DescribeInstances`, or null. It is made from the vendor's own names, never from an argument's value |
@@ -584,6 +586,27 @@ and a cluster is reached at the address its own fleet membership gives. The
 kinds of object that are read are a fixed list in the code. Secrets, service
 accounts and access rules are refused by name, every request is a GET, and
 nothing is run, attached to, forwarded or proxied.
+
+The `github-clone` toolset is for an agent that runs its own code: one the
+room does not build, which runs git itself. It has one tool, `clone_token`,
+opened by `github_repos_read`. The answer is a GitHub token to clone with
+over HTTPS: `username` (always `x-access-token`), `token`, `host`,
+`access` (`read`), `expires_at`, one sentence of `usage`, and the
+`repositories` the token opens (how many, and the first hundred by name),
+which GitHub is asked for with the token itself. The lease behind it names
+Read alone, whatever else the agent holds on the connection, so the token
+reads the repositories of the agent's connection and changes nothing. The
+agent hands it to git through a credential helper or `GIT_ASKPASS`, never
+in a URL, and asks again shortly before it ends.
+
+It is the one tool of bab's whose answer is a credential, so the toolset
+says whom it is for. Its card carries `labels.audience: own-code`, and the
+room shows it to such an agent alone. bab holds the same line itself: the
+topology the room pushes marks an agent that runs its own code
+(`own_code: true` on its entry in `PUT /topology`), and for any other
+agent the toolset lists no tools and refuses a call in one sentence, on
+record like every refusal. Its card is in `GET /tools/cards` once there is
+a GitHub connection and bab has the app's id, installation id and key.
 
 ## Ledger and audit
 
