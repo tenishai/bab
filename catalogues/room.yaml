@@ -2438,14 +2438,47 @@ actions:
         bind:
           rest:
             body: {parents: folder}
-  # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
-  # every server, granted per connection: holding one on a server says nothing about the
-  # next. The server sees the connection's one token; the gateway reads the grant and decides
-  # which of the server's tools the agent may call. ----
+  # ---- mcp: any MCP server the room connects: its read tools, and a change that is asked
+  # for the tools it is for. The same names on every server, granted per connection: holding
+  # one on a server says nothing about the next. The server sees the connection's one token;
+  # the gateway and the carrier read the grant and decide which of the server's tools the
+  # agent may call. Every tool is kept for the grants that name it and no longer offered. ----
   - {name: mcp_tools_read, tier: read, vendor: mcp, group: Tools, label: "Use its read tools",
      description: "Call the tools the server marks as read-only"}
-  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool",
+  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool", hidden: true,
      description: "Call every tool the server offers, including the ones that change things"}
+  # A WRITE SHAPE ON A CARRIED SERVER (`bind.carried`, bab/carried.py) whose tools the
+  # catalogue cannot know: `named_by` says the scope's own values are the tools it opens.
+  # They are listed from what the connection keeps (`spec.tools.write`: the tools the
+  # server marks as changing something, which the room sends when it connects the server).
+  # Nothing here knows a tool's arguments, so none is held, and every request of the shape
+  # says so to its reviewer.
+  - name: mcp_tools_call
+    tier: mutate
+    vendor: mcp
+    group: Tools
+    label: "Call named tools"
+    description: "Call the tools a request names, among the ones the server marks as changing something"
+    extra:
+      shape:
+        say: "Call {tool}"
+        not:
+          - "Any tool that is not named, and any tool of another server."
+          - "Reading: the tools the server marks as read-only are the agent's read access, and are not changed by this."
+        dimensions:
+          - name: tool
+            about: "The tools the agent may call, by the names the server lists them under, among the ones it
+              marks as changing something."
+            required: true
+            max: 3
+            absent: "every tool the server offers"
+            values: listed
+            list: {from: connection, key: tools.write}
+            example: "create_ticket"
+        bind:
+          carried:
+            named_by: tool
+            whole: [mcp_tools_write]
 
   # ---- agents: talking to another team's agent is a permission its owner requests ----
   - {name: a2a_ask, tier: read, vendor: agents, group: Colleagues, description: "Ask this agent for help; it answers from what it knows and never borrows a credential for the asker"}

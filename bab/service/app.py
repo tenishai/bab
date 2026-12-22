@@ -614,6 +614,8 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
 
 # The most of a tool's name the record keeps.
 TOOL_NAME_MAX = 128
+# The most tools a connection lists under each of `spec.tools.read` and `spec.tools.write`.
+TOOLS_LISTED_MAX = 2000
 # The most of a carried answer the carrier keeps a copy of to read how a call ended. An
 # answer that says a call failed is short; a longer one is passed on and not read.
 ANSWER_READ_MAX = 64 * 1024
@@ -1072,6 +1074,27 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             for n in names:
                 if n not in known:
                     raise HTTPException(422, f"{n[:64]!r} in tool_rules.{where} is not a permission the catalogue has for {vendor}")
+
+    def tools_or_422(spec: dict) -> None:
+        """A connection's `tools`, when it has them: the tools its server offers, as the
+        room read them when it connected it. `read` and `write` are each a list of tools, a
+        tool its name or `{name, description}`. `write` is what a change that names its
+        tools is picked from (bab/carried.py `connection_values`)."""
+        if "tools" not in spec:
+            return
+        tools = spec["tools"]
+        if not isinstance(tools, dict) or set(tools) - {"read", "write"}:
+            raise HTTPException(422, "tools is an object with read and write and nothing else")
+        for kind, listed in tools.items():
+            if not isinstance(listed, list) or len(listed) > TOOLS_LISTED_MAX:
+                raise HTTPException(422, f"tools.{kind} is a list of at most {TOOLS_LISTED_MAX} tools")
+            for tool in listed:
+                name = tool.get("name") if isinstance(tool, dict) else tool
+                if not isinstance(name, str) or not name.strip() or len(name) > TOOL_NAME_MAX \
+                        or (isinstance(tool, dict) and (set(tool) - {"name", "description"}
+                                                        or not isinstance(tool.get("description", ""), str))):
+                    raise HTTPException(422, f"tools.{kind} names each tool as text of at most {TOOL_NAME_MAX} "
+                                             "characters, or as name and description")
 
     def sign_or_422(spec: dict) -> None:
         """A connection's `sign`, when it has one: for each tool, for each field, one rule.
@@ -1694,7 +1717,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         have them, and a save without them leaves the connection with none.
         `spec.sign` says which fields of which tools the carrier signs with the agent's name
         (`sign_or_422`, `carry`), on the same terms. The room replaces the two by themselves
-        with `PUT /integrations/{id}/rules`."""
+        with `PUT /integrations/{id}/rules`.
+        `spec.tools` is what the connection's server offers, as the room read it (`read`,
+        `write`: `tools_or_422`): a change that names its tools is picked from `write`."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
         if names:
@@ -1713,6 +1738,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(422, str(exc)) from exc
         tool_rules_or_422(body.spec, body.vendor)
         sign_or_422(body.spec)
+        tools_or_422(body.spec)
         now = settings.now()
         stale: set[tuple[str, str]] = set()
         remade = False

@@ -43,17 +43,19 @@ def test_okta_is_a_service_with_two_standing_reads_and_a_thirty_day_write():
 
 
 def test_an_mcp_server_and_amplitude_are_services_whose_levels_are_granted_per_connection():
-    """Any MCP server shares two names, read tools and every tool, whatever the server: the
-    model is written once, so a server a room connects later needs no new relation."""
+    """Any MCP server shares the same names, whatever the server: its read tools, every tool
+    (kept for the grants that name it), and the tools a request names. The model is written
+    once, so a server a room connects later needs no new relation."""
     cat = load("catalogues/room.yaml")
     assert (cat.vendor("mcp").kind, cat.vendor("mcp").label) == ("service", "MCP server")
     assert (cat.vendor("amplitude").kind, cat.vendor("amplitude").label) == ("service", "Amplitude")
     assert {a.name: (a.tier, a.group, a.label) for a in cat.for_vendor("mcp")} == {
         "mcp_tools_read": ("read", "Tools", "Use its read tools"),
-        "mcp_tools_write": ("mutate", "Tools", "Use every tool")}
+        "mcp_tools_write": ("mutate", "Tools", "Use every tool"),
+        "mcp_tools_call": ("mutate", "Tools", "Call named tools")}
     assert {a.name: (a.tier, a.group, a.label) for a in cat.for_vendor("amplitude")} == {
         "amplitude_read": ("read", "Analytics", "Read and query analytics")}
-    assert not any(a.room_default or a.extra for v in ("mcp", "amplitude") for a in cat.for_vendor(v))
+    assert not any(a.room_default or set(a.extra) - {"shape"} for v in ("mcp", "amplitude") for a in cat.for_vendor(v))
 
 
 def test_wiz_is_a_service_with_full_read_access_over_seven_reads_and_no_write():
@@ -225,7 +227,7 @@ def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offer
     assert hidden["azure"] == reads("azure") and len(hidden["azure"]) == 16
     # Datadog's twelve reads stay offered one by one beside the level.
     whole = {"gworkspace": ["gworkspace_files_write"], "okta": ["okta_access_write"], "fastly": ["fastly_purge_write"],
-             "github": ["github_pulls_review", "github_pulls_write"]}
+             "github": ["github_pulls_review", "github_pulls_write"], "mcp": ["mcp_tools_write"]}
     assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian", *whole))
     # A change that is asked for as a scope takes the place of the permission that changed things whole.
     assert {v: hidden[v] for v in whole} == whole
@@ -339,6 +341,10 @@ def test_a_write_shape_is_read_with_the_permission_it_is_on():
 
 def test_the_rooms_first_shape_is_cells_of_named_spreadsheets():
     cat = load("catalogues/room.yaml")
+    assert [a.name for a in cat.actions if a.shape and a.shape.family == "carried"] == [
+        "atlassian_jira_project_write", "github_pulls_review_in", "github_pulls_open_in", "mcp_tools_call"]
+    # Datadog, Amplitude and Wiz have no change that is asked for this way.
+    assert not any(cat.shapes_for(v) for v in ("datadog", "amplitude", "wiz"))
     assert [a.name for a in cat.actions if a.shape and a.shape.family == "rest"] == [
         "okta_group_member_add", "okta_app_assign", "fastly_key_purge", "gworkspace_sheet_write", "gworkspace_doc_write",
         "gworkspace_file_create"]

@@ -462,10 +462,11 @@ class Held:
 def connection_values(spec: dict, listing: dict, where: str, *, value: str | None = None, search: str = "") -> Any:
     """The values of a `listed` dimension whose `list` is `{from: connection, key}`: what
     the connection's own settings hold under `key`, each a text or a `{name, description}`
-    mapping. With `value`: that value's label when it is there ("" for one with none),
-    None when it is not. Without: `(values, truncated)`, each `{value, label}`, at most
-    `VALUES_MAX`, `search` keeping the ones that hold it, whatever the case. A connection
-    that keeps none is a `ListError` with the sentence."""
+    mapping. With `value`: "" when that value is there, None when it is not; it has no
+    label, so the line a reviewer reads names it as the server and the call do. Without:
+    `(values, truncated)`, each `{value, label}` with its description for a label, at
+    most `VALUES_MAX`, `search` keeping the ones that hold it, whatever the case. A
+    connection that keeps none is a `ListError` with the sentence."""
     kept = shapes._dig(spec or {}, listing["key"])
     if not isinstance(kept, list) or not kept:
         raise ListError(f"{where} keeps no list of them ({listing['key']}): an admin or the agent's owner sets it "
@@ -477,7 +478,7 @@ def connection_values(spec: dict, listing: dict, where: str, *, value: str | Non
         if isinstance(name, str) and name.strip() and len(name.strip()) <= shapes.VALUE_MAX and not _BAD_TEXT.search(name.strip()):
             found.setdefault(name.strip(), " ".join(_BAD_TEXT.sub(" ", str(label or "")).split())[:200])
     if value is not None:
-        return found.get(value)
+        return "" if value in found else None
     words = search.casefold()
     hits = [{"value": name, "label": label} for name, label in found.items()
             if not words or words in name.casefold() or words in label.casefold()]

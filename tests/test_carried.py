@@ -332,7 +332,8 @@ def test_the_values_of_a_dimension_are_the_ones_the_connection_keeps():
     assert carried.connection_values(spec, listing, "pay") == ([
         {"value": "create_thing", "label": ""}, {"value": "update_thing", "label": "Change a thing"}], False)
     assert carried.connection_values(spec, listing, "pay", search="CHANGE")[0] == [{"value": "update_thing", "label": "Change a thing"}]
-    assert carried.connection_values(spec, listing, "pay", value="update_thing") == "Change a thing"
+    # One value is there or it is not: it is named by its own name wherever it is said.
+    assert carried.connection_values(spec, listing, "pay", value="update_thing") == ""
     assert carried.connection_values(spec, listing, "pay", value="create_thing") == ""
     assert carried.connection_values(spec, listing, "pay", value="drop_thing") is None
     many = {"tools": {"write": [f"tool_{n}" for n in range(60)]}}

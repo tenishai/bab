@@ -291,8 +291,8 @@ JIRA_READ, JIRA_WRITE = "atlassian_area_jira_read", "atlassian_jira_issues_write
 # The rules a room sends for the connection: the reads open every tool that is not named, the
 # writing level the four tools that write, and nothing the tools that run any operation by its name.
 JIRA_RULES = {"default": [JIRA_READ, "atlassian_all_read"],
-              "tools": {**dict.fromkeys(("createJiraIssue", "addOrEditJiraIssueComment", "editJiraIssue", "transitionJiraIssue"),
-                                        [JIRA_WRITE]),
+              "tools": {**{tool: [JIRA_WRITE] for tool in ("createJiraIssue", "addOrEditJiraIssueComment", "editJiraIssue",
+                                                           "transitionJiraIssue")},
                         "executeWrite": [], "executeDestructive": []}}
 JIRA_SIGN = {"createJiraIssue": {"summary": {"before": "[{agent}] ", "once": True}, "contentFormat": {"value": "markdown"}},
              "addOrEditJiraIssueComment": {"commentBody": {"before": "{agent}: "}}}
@@ -418,3 +418,99 @@ def test_the_jira_level_that_wrote_every_project_still_does_for_a_grant_that_nam
     jira.put("atlassian", vendor="atlassian", ceiling=["atlassian_all_read", JIRA_READ, JIRA_WRITE], spec={})
     jira.approved("atlassian", JIRA, {"project": ["OPS"]})
     assert issue(jira)[0] == "atlassian has no tool rules yet, so ledger may not call createJiraIssue on it"
+
+
+# ---- a server a room connects -----------------------------------------------------------
+
+CALL, MCP_READ, MCP_WRITE = "mcp_tools_call", "mcp_tools_read", "mcp_tools_write"
+PAY_RULES = {"default": [MCP_WRITE], "tools": {"list_things": [MCP_READ, MCP_WRITE], "drop_everything": []}}
+PAY_TOOLS = {"read": ["list_things"], "write": [{"name": "create_thing", "description": "Make a thing"}, "update_thing",
+                                                 "drop_everything"]}
+
+
+@pytest.fixture
+def pay(monkeypatch):
+    """One server a room connected, with its rules and the tools it marks as changing something; `ledger` reads it."""
+    r = Carried(monkeypatch)
+    r.put("pay", vendor="mcp", ceiling=[MCP_READ], credential={"token": "tok-pay"},
+          spec={"url": "https://mcp.pay.example", "tool_rules": PAY_RULES, "tools": PAY_TOOLS})
+    grant(r.c, "ledger", "pay", [MCP_READ])
+    return r
+
+
+def test_a_servers_tools_are_asked_for_by_name_and_every_request_says_their_arguments_are_not_held(pay):
+    (shape,) = pay.c.get("/integrations/pay/shapes", headers=OWNER).json()["shapes"]
+    assert (shape["shape"], shape["label"], shape["say"], shape["offered"]) == (CALL, "Call named tools", "Call {tool}", True)
+    # The tools listed are the ones the connection keeps as changing something, as the room sent them.
+    listed = pay.c.post("/integrations/pay/scope-values", json={"agent": "ledger", "shape": CALL, "dimension": "tool"}, headers=OWNER)
+    assert listed.json()["values"] == [{"value": "create_thing", "label": "Make a thing"}, {"value": "update_thing", "label": ""},
+                                       {"value": "drop_everything", "label": ""}]
+    out = pay.check("pay", CALL, {"tool": ["create_thing"]})
+    unheld = {"dimension": None, "sentence": "arguments are not constrained: each tool named may be called with any arguments"}
+    assert (out["ok"], out["said"], out["flags"], out["suggestions"]) == (True, "Call create_thing", [unheld], [])
+    assert out["opens"] == [{"tool": "create_thing", "arguments": [], "line": "create_thing, with any arguments"}]
+    # A tool the server does not list as changing something is not a value; a wide request is flagged as wide too.
+    assert pay.check("pay", CALL, {"tool": ["list_things"]})["problems"][0]["sentence"].startswith(
+        "list_things is not a tool this agent's access on pay can change")
+    wide = pay.check("pay", CALL, {})
+    assert [f["sentence"] for f in wide["flags"]] == ["no tool named: this request is for every tool the server offers",
+                                                      "no reason given for the wider scope", unheld["sentence"]]
+    # The flag is on the request its reviewer reads, and on the grant.
+    filed = pay.c.post("/requests", json={"agent": "ledger", "integration": "pay", "permissions": [CALL],
+                                          "scope": {"tool": ["create_thing"]}, "reason": WHY}, headers=OWNER)
+    assert filed.status_code == 201 and filed.json()["flags"] == [unheld]
+    assert pay.c.get("/requests", headers=ADMIN).json()["requests"][0]["flags"] == [unheld]
+    # A server the room sent no list for has nothing to pick from, and a list is saved only in its shape.
+    pay.put("bare", vendor="mcp", ceiling=[MCP_READ], credential={"token": "tok-bare"}, spec={"url": "https://mcp.bare.example"})
+    none = pay.c.post("/integrations/bare/scope-values", json={"agent": "ledger", "shape": CALL, "dimension": "tool"}, headers=OWNER)
+    assert (none.status_code, none.json()["detail"]) == (409, (
+        "the tools could not be read: bare keeps no list of them (tools.write): an admin or the agent's owner sets it on the "
+        "connection first"))
+    for bad, says in (({"write": "create_thing"}, "tools.write is a list of at most 2000 tools"),
+                      ({"all": []}, "tools is an object with read and write and nothing else"),
+                      ({"write": [{"name": "x", "arguments": {}}]}, "tools.write names each tool as text of at most 128 characters")):
+        r = pay.c.put("/integrations/bare", json={"vendor": "mcp", "ceiling": [MCP_READ], "spec": {"url": "https://x.example", "tools": bad}},
+                      headers=ADMIN)
+        assert r.status_code == 422 and says in r.json()["detail"], bad
+
+
+def test_a_named_tool_is_called_under_its_grant_and_every_other_tool_is_as_it_was(pay):
+    held = pay.approved("pay", CALL, {"tool": ["create_thing"]})
+    said, sent = pay.call("pay", "create_thing", name="A thing", anything={"at": "all"})
+    assert said is None and sent.headers["authorization"] == "Bearer tok-pay"
+    assert pay.events("tool.wrote") == [{"agent": "ledger", "via": "proxy", "integration": "pay", "permission": CALL,
+                                         "tool": "create_thing", "outcome": "ok", "grant": held["id"]}]
+    # A tool's name read loosely is the same tool; another tool that writes is not open; one named for nobody stays shut.
+    assert pay.call("pay", " Create_Thing ")[0] is None
+    assert pay.call("pay", "update_thing")[0] == (
+        "ledger may not call update_thing on pay: this agent may call create_thing only; its owner can ask for more")
+    assert pay.call("pay", "drop_everything")[0] == "ledger may not call drop_everything on pay"
+    # A read tool is carried as it was, under no grant; a gateway that asks for the token is leased the read's.
+    assert pay.call("pay", "list_things")[0] is None and len(pay.events("tool.wrote")) == 2
+    lease = pay.c.post("/leases/for-agent", json={"agent": "ledger", "integration": "pay"}, headers=GATEWAY).json()
+    assert (lease["granted"], lease["refused"]) == ([MCP_READ], [CALL])
+    # Taken back, the tool is closed on the next call, with the sentence it always had.
+    assert pay.c.delete(f"/grants/{held['id']}", headers=ADMIN).status_code == 200
+    assert pay.call("pay", "create_thing")[0] == "ledger may not call create_thing on pay"
+    # A request left open, once approved, opens every tool the rules do not name for nobody.
+    wide = pay.approved("pay", CALL, {}, widened_because="It runs the whole workflow.")
+    assert pay.call("pay", "update_thing")[0] is None and pay.events("tool.wrote")[-1]["grant"] == wide["id"]
+    assert pay.call("pay", "drop_everything")[0] == "ledger may not call drop_everything on pay"
+
+
+def test_every_tool_still_opens_every_tool_for_a_grant_that_names_it(pay):
+    pay.put("pay", vendor="mcp", ceiling=[MCP_READ, MCP_WRITE], spec={"url": "https://mcp.pay.example", "tool_rules": PAY_RULES})
+    grant(pay.c, "ledger", "pay", [MCP_WRITE])
+    for tool in ("create_thing", "update_thing", "list_things"):
+        assert pay.call("pay", tool)[0] is None
+    assert pay.call("pay", "drop_everything")[0] == "ledger may not call drop_everything on pay"
+    assert pay.events("tool.wrote") == [] and len(pay.events("tool.called")) == 4
+    # A connection with no rules sends every call on, as it did; a tool a scope names there is made under its grant.
+    pay.put("free", vendor="mcp", ceiling=[MCP_READ], credential={"token": "tok-free"},
+            spec={"url": "https://mcp.free.example", "tools": {"write": ["create_thing"]}})
+    grant(pay.c, "ledger", "free", [MCP_READ])
+    assert pay.call("free", "anything_at_all")[0] is None
+    held = pay.approved("free", CALL, {"tool": ["create_thing"]})
+    assert pay.call("free", "create_thing")[0] is None and pay.call("free", "anything_at_all")[0] is None
+    assert pay.events("tool.wrote") == [{"agent": "ledger", "via": "proxy", "integration": "free", "permission": CALL,
+                                         "tool": "create_thing", "outcome": "ok", "grant": held["id"]}]
