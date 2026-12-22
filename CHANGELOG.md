@@ -159,6 +159,13 @@ All notable changes to bab are documented here. The format follows
 - **`spec.tools` on a connection.** `{read, write}`, each a list of tools, a tool its
   name or `{name, description}`. It is checked when the connection is saved.
   `POST /integrations/{id}/scope-values` lists `write` for `mcp_tools_call`.
+- **A connection's `tools` can be sent by themselves.** `PUT /integrations/{id}/rules`
+  takes `tools` beside `tool_rules` and `sign`, checked as the connection's save checks
+  it, with the authority that route always had: the console token, and the room may send
+  it as itself. A list that is given replaces the one kept, `null` removes it, and a call
+  that leaves `tools` out changes no list. The answer says the list now kept, and the
+  `integration.rules` event how many tools of each kind it names. `GET /integrations`
+  lists each row's `tools` as they are kept, `null` for a row without.
 - **Values a connection keeps.** A `listed` dimension may say `list: {from: connection,
   key}`: its values are read from the connection's own row, and nothing is asked of the
   vendor. A connection that keeps none answers 409 with the sentence, where a vendor that

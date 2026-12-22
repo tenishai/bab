@@ -642,6 +642,14 @@ A shape's `bind` names the family that enforces it. AWS, above, is one
   tools, and every request of the shape tells its reviewer that nothing
   holds their arguments.
 
+**The tools a connection keeps.** A change that names its tools is picked
+from `spec.tools.write`, which the room sends: when it saves the connection,
+or by itself on `PUT /integrations/{id}/rules` (`tools`, beside `tool_rules`
+and `sign`), so a server that was connected earlier can be given its list
+with no reviewer's save. A list given replaces the one kept, `null` removes
+it, and leaving `tools` out leaves the list alone. `GET /integrations` shows
+what is kept.
+
 **The carrier and a scope.** The carrier reads the agent's scoped grants on
 the connection from the ledger for every call it carries. A call the
 agent's whole permissions open goes on as it always did. Any other call

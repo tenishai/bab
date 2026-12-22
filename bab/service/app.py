@@ -344,12 +344,15 @@ class ReviewersBody(BaseModel):
 class RulesBody(BaseModel):
     """A connection's rules, by themselves: which permissions open which of its tools
     (`tool_rules`) and which fields of which tools the carrier signs (`sign`). One given as
-    null, or left out, is one the connection no longer has."""
+    null, or left out, is one the connection no longer has. `tools` is the list of tools
+    its server offers (`{read, write}`): given, it replaces the list kept; given as null,
+    the list is removed; left out, the list stays as it is."""
 
-    # Any shape is taken here: the two checks a connection's save runs answer a wrong one
-    # in a sentence.
+    # Any shape is taken here: the checks a connection's save runs answer a wrong one in a
+    # sentence.
     tool_rules: Any = None
     sign: Any = None
+    tools: Any = None
 
 
 class TopologyBody(BaseModel):
@@ -1864,21 +1867,31 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def put_integration_rules(integration: str, body: RulesBody, caller: Console):
         """The room replaces a connection's rules by themselves: `tool_rules` and `sign`, each
         checked as `PUT /integrations/{id}` checks it. The row's spec ends with exactly the
-        ones given; one that is null or left out is removed. Every other spec key, the ceiling,
+        ones given; one that is null or left out is removed. `tools`, the list of tools the
+        connection's server offers (`{read, write}`, what a change that names its tools is
+        picked from), rides the same route so a room can send it for a server connected
+        before there was one: it is checked as the save checks it, replaces the list kept
+        when it is given, removes it when it is given as null, and leaves it as it is when
+        it is left out, so a caller that sends rules alone changes no list. Every other spec key, the ceiling,
         the parent and a kept credential stay as they are, and so does every lease in hand:
         the credential is the same one. Which tools a room's agents reach, and how the room
         signs what they write, is the room's own fact, like the topology: the console token is
         the authority, the actor is recorded, and it may be the room itself. A row that is not
         there is 404."""
         given = {k: v for k, v in (("tool_rules", body.tool_rules), ("sign", body.sign)) if v is not None}
+        lists = "tools" in body.model_fields_set  # said at all: a list to keep, or null to remove the one kept
+        listed = {"tools": body.tools} if lists and body.tools is not None else {}
         now = settings.now()
         with ledger.session() as s:
             row = integration_or_404(s, integration)
             tool_rules_or_422(given, row.vendor)
             sign_or_422(given)
+            tools_or_422(listed)
             vendor = row.vendor
-            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in ("tool_rules", "sign")} | given
+            replaced = ("tool_rules", "sign", *(("tools",) if lists else ()))
+            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in replaced} | given | listed
             row.updated_at = now
+            kept = row.spec.get("tools")
 
             def tools_named(names) -> list[str]:
                 return sorted(t[:64] for t in names)[:RULES_EVENT_TOOLS]
@@ -1887,9 +1900,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # row a person reads at a glance. None is one the connection no longer has.
             ledger.event(s, now, "integration.rules", caller.actor, integration=integration, vendor=vendor,
                          tool_rules=tools_named(given["tool_rules"].get("tools", {})) if "tool_rules" in given else None,
-                         sign=tools_named(given["sign"]) if "sign" in given else None)
+                         sign=tools_named(given["sign"]) if "sign" in given else None,
+                         # How many tools the list now names of each kind, when this call said the list.
+                         **({"tools": {kind: len(names) for kind, names in (listed.get("tools") or {}).items()}}
+                            if lists else {}))
             s.commit()
-        return {"integration": integration, "vendor": vendor, "tool_rules": given.get("tool_rules"), "sign": given.get("sign")}
+        return {"integration": integration, "vendor": vendor, "tool_rules": given.get("tool_rules"), "sign": given.get("sign"),
+                "tools": kept}
 
     @app.put("/reviewers")
     def put_reviewers(body: ReviewersBody, caller: Console):
@@ -2177,8 +2194,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def list_integrations(caller: Console):
         """Every connected integration and its ceiling: what a picker may offer. A child row (an
         account under its organization, a repository set under its connection) names its `parent`
-        and is kind `account`; a console lists it under that parent. A row's `tool_rules` and
-        `sign` are listed as they were saved, null for a row without."""
+        and is kind `account`; a console lists it under that parent. A row's `tool_rules`,
+        `sign` and `tools` (the tools its server offers, names and descriptions as kept) are
+        listed as they were saved, null for a row without."""
         with ledger.session() as s:
             rows = list(s.scalars(select(Integration).order_by(Integration.id)))
 
@@ -2213,6 +2231,9 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                                   # Its rules, whole, so the room can show and edit what it set.
                                   "tool_rules": (r.spec or {}).get("tool_rules"),
                                   "sign": (r.spec or {}).get("sign"),
+                                  # The tools its server offers, as the room sent them: what the
+                                  # service holds for a change that names its tools.
+                                  "tools": (r.spec or {}).get("tools"),
                                   "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat()}
                                  for r in rows]}
 

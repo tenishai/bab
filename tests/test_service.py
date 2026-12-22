@@ -2552,7 +2552,8 @@ def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_sho
     assert (was["tool_rules"], was["sign"], row("plain")["tool_rules"], row("plain")["sign"]) == ({"default": []}, None, None, None)
     # The room replaces both as itself: no reviewer is asked.
     r = c.put("/integrations/pay/rules", json={"tool_rules": rules, "sign": sign}, headers=room)
-    assert (r.status_code, r.json()) == (200, {"integration": "pay", "vendor": "mcp", "tool_rules": rules, "sign": sign}), r.text
+    assert (r.status_code, r.json()) == (200, {"integration": "pay", "vendor": "mcp", "tool_rules": rules, "sign": sign,
+                                               "tools": None}), r.text
     assert c.put("/integrations/pay/rules", json={"sign": sign}, headers={"X-Bab-Console-Token": "wrong", "X-Bab-Actor": "room@acme"}).status_code == 401
     now = row("pay")
     assert (now["tool_rules"], now["sign"]) == (rules, sign)
@@ -2583,6 +2584,22 @@ def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_sho
         assert (r.status_code, r.json()["detail"]) == (422, said), bad
     assert spec("pay") == {"url": "https://mcp.pay.example", "label": "Pay", "tool_rules": rules}
     assert c.put("/integrations/nope/rules", json={"sign": sign}, headers=room).status_code == 404
+    # The list of the server's tools rides the same route, for a server connected before there was one:
+    # the room sends it as itself, it is checked as a save checks it, and the listing shows what is kept.
+    tools = {"read": ["list_things"], "write": [{"name": "create_thing", "description": "Make a thing"}, "update_thing"]}
+    assert row("pay")["tools"] is None
+    r = c.put("/integrations/pay/rules", json={"tool_rules": rules, "tools": tools}, headers=room)
+    assert (r.status_code, r.json()["tools"]) == (200, tools), r.text
+    assert row("pay")["tools"] == tools and spec("pay")["tools"] == tools
+    assert c.get("/events", headers=ADMIN).json()["events"][0]["detail"] == {
+        "integration": "pay", "vendor": "mcp", "tool_rules": ["create_thing"], "sign": None, "tools": {"read": 1, "write": 2}}
+    # Rules sent alone leave the list as it is; a list that is not one changes nothing; null removes it.
+    assert c.put("/integrations/pay/rules", json={"tool_rules": rules}, headers=room).json()["tools"] == tools
+    bad = c.put("/integrations/pay/rules", json={"tool_rules": rules, "tools": {"write": "create_thing"}}, headers=room)
+    assert (bad.status_code, bad.json()["detail"]) == (422, "tools.write is a list of at most 2000 tools")
+    assert row("pay")["tools"] == tools
+    assert c.put("/integrations/pay/rules", json={"tool_rules": rules, "tools": None}, headers=room).json()["tools"] is None
+    assert "tools" not in spec("pay") and row("pay")["tools"] is None
 
 
 def test_an_atlassian_account_is_kept_and_never_shown_again():
