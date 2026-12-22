@@ -551,7 +551,10 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
     the scopes: it goes on when its tool is one a shape opens and its arguments fit a
     scope in force, and is answered here with what is approved when they do not. On a
     connection with no rules, a tool a shape names is open only to a permission the shape
-    says opens it whole, or to a scope. A tool the rules name for nobody stays closed, and
+    says opens it whole, or to a scope; and a tool no shape names is not sent on for an
+    agent that holds changes alone, on a lane that writes, unless the connection lists it
+    as reading only (`carried.Held.closed`). An agent that holds a permission whole is
+    carried there as it always was. A tool the rules name for nobody stays closed, and
     so does every tool of a connection that must have rules and has none. A call is held
     to its scope again once it is signed. A call made under a scope whose credential is
     made for that scope is sent by itself: a body that holds it and another `tools/call`
@@ -585,6 +588,11 @@ def refused_calls(content: bytes, rules: dict | None, held: list[str], agent: st
                     gates = scoped.gates(tool) if scoped is not None and named else []
                     if not ruled:
                         whole = not gates or scoped.whole(gates)  # nothing else holds the call
+                        if whole and not gates and scoped is not None and named and scoped.closed(tool):
+                            # A tool no change names, asked for by an agent that holds changes
+                            # alone, on a lane that writes: not sent on unless the connection
+                            # lists it as reading only.
+                            whole = False
                     elif not named:
                         whole, why = False, f"{agent} named no tool to call on {integration}"
                     elif rules is None:
@@ -3156,8 +3164,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             scoped = None
             if offered and (live or any(not a.shape.bind["named_by"] for a in offered)):
                 # A lane that asks the server to read only changes nothing: no scope opens a tool on it.
+                listed = spec.get("tools") if isinstance(spec.get("tools"), dict) else {}
+                reads = tuple(name for tool in (listed.get("read") if isinstance(listed.get("read"), list) else [])
+                              if isinstance(name := tool.get("name") if isinstance(tool, dict) else tool, str))
                 scoped = carried.Held(offered, live, held, agent, integration,
-                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES)
+                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES, reads=reads)
             ruled = True
             if "tool_rules" in spec:
                 rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}

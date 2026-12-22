@@ -197,6 +197,12 @@ All notable changes to bab are documented here. The format follows
   `atlassian_jira_issues_write` and `mcp_tools_write` are `hidden` in the room's
   catalogue, as `gworkspace_files_write` is. A grant that names one works as before
   and runs to its own end.
+- **A tool no change names is not sent on for an agent that holds only changes.** On a
+  lane that writes, on a connection with no tool rules, an agent whose only grants there
+  are scoped changes is carried for the tools its scopes open and for the tools the
+  connection lists as reading only (`spec.tools.read`), and for no other: the call is
+  answered in a sentence. An agent that holds a permission whole is carried as before,
+  and so is every call on a lane that reads only.
 - **A refusal names the change that can be asked for.** Where a write is opened by a
   hidden permission and by a shape, the sentence names the shape.
 - **A GitHub tool a shape names is answered by the carrier.** A call for one that

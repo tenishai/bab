@@ -259,6 +259,23 @@ def test_an_agent_that_holds_only_a_scoped_change_reaches_the_server_with_the_to
     assert gh.tokens() == [{"permissions": OPEN_TOKEN, "repositories": ["acme-web"]}]
     assert gh.call("github/write", "push_files", owner="acme", repo="acme-infra", branch="fix", files=[], message="m")[0].startswith(
         "ledger may not call push_files on github with owner/repo acme/acme-infra")
+    # A tool no change names is not sent on for an agent that holds only changes: one the server lists
+    # tomorrow is closed until a change names it, on the lane that writes.
+    for tool in ("merge_pull_request", "a_tool_added_later", "get_file_contents"):
+        assert gh.call("github/write", tool, owner="acme", repo="acme-web")[0] == (
+            f"ledger may not call {tool} on github: it holds only approved changes there, and no change names this tool")
+    # A tool the connection lists as reading only is still carried, with the token made for the scope.
+    listed = gh.c.put("/integrations/github/rules", json={"tools": {"read": ["get_file_contents", {"name": "list_commits"}]}},
+                      headers=ADMIN)
+    assert listed.status_code == 200, listed.text
+    said, sent = gh.call("github/write", "Get_File_Contents", owner="acme", repo="acme-web", path="README.md")
+    assert said is None and sent.headers["authorization"] == "Bearer ghs-1"
+    assert gh.call("github/write", "list_commits", owner="acme", repo="acme-web")[0] is None
+    assert gh.call("github/write", "merge_pull_request", owner="acme", repo="acme-web")[0].endswith("no change names this tool")
+    assert gh.tokens() == [{"permissions": OPEN_TOKEN, "repositories": ["acme-web"]}]
+    # The lane that reads only is as it was: the server is asked to change nothing there.
+    said, sent = gh.call("github", "a_tool_added_later", owner="acme", repo="acme-web")
+    assert said is None and sent.headers["x-mcp-readonly"] == "true"
     # The repository leaves the agent's set: the scope names nothing the set has, so no token is made and nothing is carried.
     gh.put("github-ledger", vendor="github", parent="github", ceiling=["github_repos_read"],
            spec={"name": "ledger's repositories", "repositories": [INFRA]})

@@ -642,6 +642,15 @@ A shape's `bind` names the family that enforces it. AWS, above, is one
   tools, and every request of the shape tells its reviewer that nothing
   holds their arguments.
 
+**An agent that holds only changes.** On a connection with no tool rules,
+a tool no shape names is carried for an agent that holds a permission whole
+there, as it always was. For an agent whose only grants there are scoped
+changes, on a lane that writes, it is not: such an agent is carried for the
+tools its scopes open and for the tools the connection lists as reading
+only (`spec.tools.read`), and a call for any other tool is answered in a
+sentence and not sent on. A tool nobody has named is closed by default. A
+lane that reads only is unchanged.
+
 **The tools a connection keeps.** A change that names its tools is picked
 from `spec.tools.write`, which the room sends: when it saves the connection,
 or by itself on `PUT /integrations/{id}/rules` (`tools`, beside `tool_rules`

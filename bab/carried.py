@@ -432,7 +432,8 @@ class Held:
     has them for this call: `actions` are the vendor's shapes of this family, `live` the
     grants in force by permission, each `{grant, scope}` (`Ledger.live_scopes`), `held`
     the permissions the agent holds whole there. `writes` False is a lane that changes
-    nothing, on which no scope opens a tool."""
+    nothing, on which no scope opens a tool. `reads` is the tools the connection itself
+    lists as reading only (`spec.tools.read`), by name."""
 
     actions: tuple
     live: dict[str, list[dict]]
@@ -440,6 +441,7 @@ class Held:
     agent: str
     where: str
     writes: bool = True
+    reads: tuple[str, ...] = ()
     opened: list[Opened | None] = field(default_factory=list)
 
     def _docs(self, action) -> list[dict]:
@@ -455,13 +457,23 @@ class Held:
         connection with no tool rules to say so."""
         return any(name in self.held for a in gates for name in a.shape.bind.get("whole", ()))
 
+    def closed(self, tool: str) -> bool:
+        """Whether a tool no shape names is closed to this agent, on a connection with no
+        tool rules to say whose it is: on a lane that writes, an agent that holds changes
+        alone is opened the tools its scopes open and the tools the connection lists as
+        reading only, and no other. A tool nobody knows, one the vendor adds later
+        among them, is not sent on for it. An agent that holds a permission whole is
+        asked nothing here."""
+        return self.writes and not self.held and loose(tool) not in {loose(name) for name in self.reads}
+
     def decide(self, tool: str, arguments: Any) -> Opened | str:
         """The grant a call for `tool` is made under, or the sentence that says why none
         opens it. `Twice` when an argument cannot be read."""
         naming = [a for a in self.actions if a.shape.bind["named_by"] or FAMILY.tool(a.shape, tool) is not None]
         base = f"{self.agent} may not call {tool[:64]} on {self.where}"
         if not naming:
-            return base
+            return (f"{base}: it holds only approved changes there, and no change names this tool" if self.closed(tool)
+                    else base)
         labels = shapes._and(list(dict.fromkeys((a.label or a.name) for a in naming)))
         if not self.writes:
             return f"{base} here: a change is made on the lane that writes"
