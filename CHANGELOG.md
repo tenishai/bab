@@ -6,6 +6,41 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Wiz is a connection bab carries.** Wiz's own hosted MCP server
+  (`https://mcp.app.wiz.io`) joins the servers reached at `/mcp/<integration>`. A Wiz
+  connection is the client ID and client secret of a "Wiz MCP" integration an admin makes
+  in Wiz, which bab keeps, the tenant's data center (`spec.data_center`, for example
+  `us17`) and a toolset (`spec.toolset`: `devops`, the default, or `core`). Each carried
+  call is signed in with three headers, `Wiz-Client-Id`, `Wiz-Client-Secret` and
+  `Wiz-DataCenter`, and goes to the server with the connection's toolset as its query
+  string. Nothing a caller sends under those names, or as a query string, goes on.
+  - `POST /probe/wiz` takes `client_id`, `client_secret`, `data_center` and, if wanted,
+    `toolset`. It tries the pair at Wiz's token address before anything is kept (a client
+    credentials exchange for the audience `wiz-api`; the token is dropped), then asks the
+    MCP server to open for the three headers. A server that does not open is not a
+    refusal: the answer carries `mcp: false` and a sentence under `warnings` that says
+    where in Wiz the Remote MCP Server setting is.
+  - The pair is the whole integration, so it is leased to the carrier alone, as
+    Atlassian's account is: `POST /leases` and `POST /leases/for-agent` answer 409. It is
+    never in the ledger, an event, a log line or an answer.
+  - `wiz_all_read` ("Full read access") is the level over seven reads, each offered beside
+    it: `wiz_issues_read` (Issues and threats), `wiz_vulnerabilities_read`
+    (Vulnerabilities), `wiz_configuration_read` (Cloud configuration and compliance),
+    `wiz_inventory_read` (Inventory and the security graph), `wiz_code_read` (Code and
+    pipelines), `wiz_runtime_read` (Kubernetes and runtime events) and `wiz_cost_read`
+    (Cost). Which of the server's tools each one opens is the connection's `tool_rules`,
+    which the room sends; until a connection has rules, no tool on it is open.
+  - Open to no agent, whatever is granted and whatever a connection's rules say: the
+    tools about secret findings, users, service accounts and portal roles, identities and
+    principals, the system activity log, tenant and account team contacts, sensitive-data
+    findings and a graph entity's raw data, and the one tool that writes (creating
+    penetration test findings). The carrier answers a call for one in the server's place:
+    "<tool> on <integration> is open to no agent". A tool whose name carries one of the
+    same words is closed the same way.
+  - No write permission is offered for Wiz.
+
 ## [0.4.51] - 2026-12-22
 
 ### Added
