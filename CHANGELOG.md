@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.52] - 2026-12-22
+
 ### Added
 
 - **Wiz is a connection bab carries.** Wiz's own hosted MCP server
