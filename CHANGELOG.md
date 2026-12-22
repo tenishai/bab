@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.48] - 2026-12-22
+
 ### Added
 
 - **A clone token for an agent that runs its own code.** `github-clone` is the fourth
