@@ -1924,8 +1924,9 @@ actions:
   # values are real ones, read as `list` says with the access the connection has for the
   # agent; a `pattern` dimension is text held to its `pattern`. `bind.rest` says how a
   # scope holds the write rules under `rest`: which dimension each `*` of a path must be
-  # one of, which a `{text}` must lie within, and which rules can land past their `{text}`
-  # and so are opened only by a value that is a whole sheet.
+  # one of, which a `{text}` must lie within, which rules can land past their `{text}`
+  # and so are opened only by a value that is a whole sheet, and which key of the body is
+  # the table written there, so the table is held to the range and not only its first cell.
   - name: gworkspace_sheet_write
     tier: mutate
     vendor: gworkspace
@@ -1988,6 +1989,7 @@ actions:
             path: [spreadsheet]
             text: range
             unbounded: ["POST spreadsheets/*/values/{text}:append"]
+            table: values
   # ---- mcp: any MCP server the room connects, two levels on each. The same two names on
   # every server, granted per connection: holding one on a server says nothing about the
   # next. The server sees the connection's one token; the gateway reads the grant and decides

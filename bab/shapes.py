@@ -134,10 +134,11 @@ def a1(text: Any) -> tuple[str, int, int, int, int] | None:
     """A range in A1 form as `(sheet, first column, first row, last column, last row)`, or
     None for text that is not one. `Sheet1!A1:D50`, `'Q3 plan'!B2`, `Sheet1!A:C` (whole
     columns), `Sheet1!2:9` (whole rows) and `Sheet1` (the whole sheet). A range that names
-    no sheet has "" for it: the sheet it lands on is not the range's to say."""
-    if not isinstance(text, str) or not text.strip() or len(text) > VALUE_MAX or _BAD_TEXT.search(text):
+    no sheet has "" for it: the sheet it lands on is not the range's to say. Text is read
+    as it is written: space around it, or at the end of a sheet's name, is not taken off,
+    so two names that differ by a space are two sheets."""
+    if not isinstance(text, str) or not text or text != text.strip() or len(text) > VALUE_MAX or _BAD_TEXT.search(text):
         return None
-    text = text.strip()
     sheet, mark, cells = text.rpartition("!")
     if not mark:
         # No sheet is named: cells alone, or a sheet's name alone.
@@ -147,7 +148,7 @@ def a1(text: Any) -> tuple[str, int, int, int, int] | None:
         named = _SHEET.match(sheet)
         if named is None or (mark and not cells):
             return None
-        sheet = (named.group(1) or named.group(2)).replace("''", "'").strip()
+        sheet = (named.group(1) or named.group(2)).replace("''", "'")
     if not cells:
         return (sheet, 1, 1, _OPEN, _OPEN)
     hit = _CELLS.match(cells)
@@ -170,7 +171,10 @@ class Pattern:
     """What text a `pattern` dimension takes, and how a call's own text is held to a value
     that was granted. `regex`: a value is text the pattern matches whole, and a call's text
     is the value itself, or with a `*` in the value anything the `*` stands for. `form`
-    `a1`: a value is a range of cells that names its sheet, and a call's range lies inside it."""
+    `a1`: a value is a range of cells that names its sheet, and a call's range lies inside
+    it. A call's range names its sheet and its cells (`asks`), and with a table to write
+    (`extent`, its rows and columns) the table lies inside the value too, from the range's
+    first cell: a range of one cell is where a table starts, not where it ends."""
 
     regex: str = ""
     form: str = ""
@@ -184,15 +188,25 @@ class Pattern:
             return None if cells[0] else "it names no sheet, and a range is asked for with its sheet before the cells"
         return None if re.fullmatch(self.regex, value) else "it is not written the way this change takes it"
 
-    def holds(self, granted: str, asked: Any) -> bool:
-        """Whether `asked`, what a call names, lies within the value `granted`."""
-        if not isinstance(asked, str):
+    def asks(self, asked: Any) -> str | None:
+        """Why a call's text cannot be held to a value of this pattern at all, or None when
+        it can: what the call is told, so it can be written again."""
+        if self.form == "a1" and (not isinstance(asked, str) or a1(asked) is None or "!" not in asked):
+            return "a change names its sheet and its cells in text"
+        return None
+
+    def holds(self, granted: str, asked: Any, extent: tuple[int, int] | None = None) -> bool:
+        """Whether `asked`, what a call names, lies within the value `granted`. `extent` is
+        the rows and columns of what the call writes there, when it writes a table."""
+        if not isinstance(asked, str) or self.asks(asked):
             return False
         if self.form == "a1":
             outer, inner = a1(granted), a1(asked)
             if outer is None or inner is None or not outer[0] or inner[0] != outer[0]:
                 return False
-            return outer[1] <= inner[1] and outer[2] <= inner[2] and inner[3] <= outer[3] and inner[4] <= outer[4]
+            rows, columns = extent or (0, 0)
+            last = (max(inner[3], inner[1] + columns - 1), max(inner[4], inner[2] + rows - 1))
+            return outer[1] <= inner[1] and outer[2] <= inner[2] and last[0] <= outer[3] and last[1] <= outer[4]
         if "*" not in granted:
             return asked == granted
         return re.fullmatch(".*".join(re.escape(part) for part in granted.split("*")), asked) is not None
@@ -285,6 +299,11 @@ def _dig(value: Any, key: str) -> Any:
     return value
 
 
+def _mapping(value: Any) -> dict:
+    """`value` when it is a mapping, and an empty one for anything else a row might hold."""
+    return value if isinstance(value, dict) else {}
+
+
 def _rule_key(method: Any, path: Any) -> str:
     return f"{method} {path}"
 
@@ -296,7 +315,9 @@ class RestFamily:
     values it must be one of. `text` names the dimension a rule's `{text}` must lie within.
     `unbounded` lists the rules, each as `METHOD path`, whose change can land past their
     `{text}`: such a rule is opened only by a value with no edge of its own. `body` names,
-    for a dotted key of a rule's body, the dimension its value must be one of.
+    for a dotted key of a rule's body, the dimension its value must be one of. `table`
+    names the key of a rule's body that holds the rows written at the `{text}`: the table
+    is then held to the value too, and not only the range that says where it starts.
 
     A `listed` dimension's `list` is a read of the same vendor: `through` (the read
     permission whose access reads it), `service`, `path` and `query` for many values with
@@ -311,7 +332,7 @@ class RestFamily:
     # The token a lease carries could change more than a scope names, so the scope is held
     # by the engine: no other caller is leased a credential for such a permission.
     tools_alone = True
-    BIND_KEYS = ("path", "text", "unbounded", "body")
+    BIND_KEYS = ("path", "text", "unbounded", "body", "table")
     LIST_KEYS = ("through", "service", "path", "query", "search", "items", "value", "label", "keep", "one")
     ONE_KEYS = ("path", "query", "keep")
 
@@ -365,11 +386,15 @@ class RestFamily:
             if names[name].pattern is not None and names[name].pattern.form:
                 raise ShapeError(f"bind.rest.body.{key} names {name}, whose values are a {names[name].pattern.form} "
                                  "form: a body value is one of a dimension's values as they are written")
+        table = raw.get("table") or ""
+        if not isinstance(table, str) or (table and (not _KEY.match(table) or not text or not names[text].pattern.form)):
+            raise ShapeError("bind.rest.table names the key of a rule's body that holds the rows written at {text}, "
+                             "and is for a text dimension whose pattern is a form")
         used = {*path, *([text] if text else []), *body.values()}
         idle = next((d.name for d in dimensions if d.name not in used), None)
         if idle is not None:
             raise ShapeError(f"dimension {idle} narrows nothing: bind.rest says what each dimension holds")
-        return {"path": list(path), "text": text, "unbounded": list(unbounded), "body": dict(body)}
+        return {"path": list(path), "text": text, "unbounded": list(unbounded), "body": dict(body), "table": table}
 
     def listing(self, dimension: str, raw: Any) -> dict:
         at = f"dimension {dimension} list"
@@ -447,7 +472,7 @@ class RestFamily:
         """The exact things a scope opens: for each write rule and each value its `*` may
         be, the method, the path with the value in it, what its `{text}` is held to, the
         body it takes and what a value of that body is held to."""
-        where = doc.get("where") or {}
+        where = _mapping(doc.get("where"))
         out = []
         for entry, rule in self.rules(extra):
             key = _rule_key(rule.get("method"), rule.get("path"))
@@ -472,7 +497,7 @@ class RestFamily:
         `{text}` lies within one, and each bound value of its body is one. A dimension the
         scope leaves out holds nothing: the scope was approved as the whole of it."""
         where = doc.get("where") if isinstance(doc, dict) else None
-        if not isinstance(where, dict):
+        if not isinstance(where, dict) or not all(isinstance(values, list) for values in where.values()):
             return False
         names = shape.bind.get("path", ())
         if len(stars) != len(names) or any(where.get(name) and star not in where[name]
@@ -481,13 +506,33 @@ class RestFamily:
         texts = self._texts(shape, where, rule)
         if texts is not None:
             pattern = shape.dimension(shape.bind["text"]).pattern
-            if not any(pattern.holds(value, text) for value in texts):
+            extent = None
+            if shape.bind.get("table"):
+                rows = _dig(body, shape.bind["table"])
+                rows = rows if isinstance(rows, list) else []
+                extent = (len(rows), max((len(row) for row in rows if isinstance(row, list)), default=0))
+            if not any(pattern.holds(value, text, extent) for value in texts):
                 return False
         for key, name in (shape.bind.get("body") or {}).items():
             values = where.get(name)
             if values and _scalar(_dig(body, key)) not in values:
                 return False
         return True
+
+
+    def unread(self, shape: Shape, docs: list, *, rule: str, text: Any) -> str | None:
+        """Why a change's `{text}` cannot be held to any of `docs`, the scopes in force, or
+        None: every one of them names values for it, and the text is not written in a way
+        that can be compared with one. The end of a sentence, with an example of one that is."""
+        name = shape.bind.get("text") or ""
+        if not name or not docs:
+            return None
+        held = [self._texts(shape, _mapping(doc.get("where")), rule) if isinstance(doc, dict) else [] for doc in docs]
+        if any(texts is None for texts in held):
+            return None
+        d = shape.dimension(name)
+        why = d.pattern.asks(text)
+        return f"is approved for named {d.name}s, so {why}, as in {d.example}" if why else None
 
 
 FAMILIES: dict[str, Any] = {"rest": RestFamily()}
@@ -630,11 +675,11 @@ def _and(names: Iterable[str]) -> str:
 
 def said(shape: Shape, doc: dict) -> str:
     """The shape's `say` line for one scope, with a label where a list gave one."""
-    where, labels = doc.get("where") or {}, doc.get("labels") or {}
+    where, labels = _mapping(doc.get("where")), _mapping(doc.get("labels"))
     line = shape.say
     for d in shape.dimensions:
         values = where.get(d.name) or []
-        named = labels.get(d.name) or {}
+        named = _mapping(labels.get(d.name))
         text = _and(str(named.get(v) or v) for v in values) if values else d.absent
         line = line.replace(f"{{{d.name}}}", text)
     return line

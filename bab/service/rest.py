@@ -2015,10 +2015,20 @@ def api(profile: Profile, call: Call) -> dict[str, Any]:
     writes = any(rest.writes for rest in mine)
     free = _takes_text({"": tuple(mine)})
     texts = any(rest.texts for rest in mine)
+    scoped = row.get("scopes") or {}
+
+    def approved(name: str) -> dict:
+        """What a write shape is approved for on this connection: each scope in force, in a line."""
+        shape = getattr(cat.action(name), "shape", None)
+        if shape is None:
+            return {}
+        return {"approved_for": [{"change": shapes.said(shape, held.get("scope") or {}),
+                                  "ends": held.get("expires_at") or shapes.NO_END} for held in scoped.get(name) or []]}
+
     return {"connection": row["id"], "name": row["name"],
             "permissions": [{"permission": levels[name].label or name, "covers": list(levels[name].covers)}
                             if name in levels else
-                            {"permission": name, "opens": _opens_data(profile, found.get(name, ()))}
+                            {"permission": name, "opens": _opens_data(profile, found.get(name, ())), **approved(name)}
                             for name in row["expanded"]],
             **({"waiting_for_approval": row["waiting"]} if row["waiting"] else {}),
             "note": f"pass a path to {profile.toolset}.read with the query parameters listed for it; * in a path is "
@@ -2029,7 +2039,9 @@ def api(profile: Profile, call: Call) -> dict[str, Any]:
                        "listed for it; a text too long for one answer is cut, and start reads on from there"
                        if texts else "")
                     + (f". A change is {profile.toolset}.write with a method, a path and a body one of the writes "
-                       "listed allows; each * in its path must match its segment" if writes else "")}
+                       "listed allows; each * in its path must match its segment" if writes else "")
+                    + (". A permission that lists approved_for allows its changes for those and nothing else"
+                       if any(getattr(cat.action(name), "shape", None) for name in row["expanded"]) else "")}
 
 
 @dataclass(frozen=True)
@@ -2142,11 +2154,33 @@ def _body_of(rule: Write, body: Any) -> tuple[dict | None, str | None]:
 
 
 def allowed_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
-                  method: str, path: str, body: Any, key: str, cat: Catalogue | None = None) -> tuple[str, Rest, Write, dict | None]:
+                  method: str, path: str, body: Any, key: str, cat: Catalogue | None = None, *,
+                  scopes: dict[str, list[dict]] | None = None, text: Any = None) -> tuple[str, Rest, Write, dict | None]:
     """The rule among `permissions` that allows this change, and the body it sends:
     `(permission, entry, rule, body)`. Anything else is the sentence that says why not:
     no rule in the room, a rule the agent does not hold, an id that is not an id, a rule
-    with nothing listed for it, a body that is not the shape the rule says."""
+    with nothing listed for it, a body that is not the shape the rule says, a change
+    outside every scope a write shape was approved for (`scoped_write`)."""
+    return scoped_write(profile, found, where, permissions, service, method, path, body, key, cat, scopes=scopes,
+                        text=text)[:4]
+
+
+def scoped_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
+                 method: str, path: str, body: Any, key: str, cat: Catalogue | None = None, *,
+                 scopes: dict[str, list[dict]] | None = None, text: Any = None) -> tuple[str, Rest, Write, dict | None, int | None]:
+    """`allowed_write`, and the grant the change is made under: `(permission, entry, rule,
+    body, grant)`, the grant None for a permission that is granted whole.
+
+    A permission that is a write shape (catalogue.py `Action.shape`) is granted for a
+    scope, so a rule of it allows a change only when the change fits one of the agent's
+    scoped grants of that shape in force on the connection: `scopes`, by permission, each
+    `{grant, scope}` as the ledger has them now (tools.py `Call.scopes`), and `text` what
+    the call's `{text}` stands for. Each `*` of the path is a value the scope names, the
+    `{text}` lies within one, a bound value of the body is one (bab/shapes.py
+    `RestFamily.fits`); a dimension the scope leaves out holds nothing. A shape with no
+    scope in force opens nothing, whatever the store says the agent holds. A rule of any
+    other permission the agent holds is tried as it always was, so a grant made before
+    shapes allows what it allowed."""
     what = f"{method} {_shown(path)}"
     lister = f"{profile.toolset}.{profile.lister}"
     rules_held = writing(profile, found, permissions, service, method, path, key)
@@ -2161,12 +2195,36 @@ def allowed_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: s
             raise _lacking(cat, f"{service} {what}", list(dict.fromkeys(name for name, _, _ in others)), where)
         raise Refused(f"no permission in the room allows {what} on {service}; {lister} lists the changes yours allow")
     why = ""
+    outside: list[tuple[Any, list[dict]]] = []  # the shapes whose rule takes the body and whose scopes do not hold the change
     for name, rest, rule in rules_held:
         if rule.kind == "schema" and _takes_nothing(rule.body):
             continue
-        sent, why = _body_of(rule, body)
-        if why is None:
-            return name, rest, rule, sent
+        sent, unfit = _body_of(rule, body)
+        if unfit is not None:
+            why = unfit
+            continue
+        action = cat.action(name) if cat is not None else None
+        if action is None or action.shape is None:
+            return name, rest, rule, sent, None
+        stars = _captured(rule.glob, profile.placeholder, key).fullmatch(path).groups()
+        live = list((scopes or {}).get(name) or [])
+        family = shapes.family_of(action.shape)
+        held = next((row for row in live if family.fits(action.shape, row.get("scope"), rule=f"{rule.method} {rule.glob}",
+                                                        stars=stars, text=text, body=sent)), None)
+        if held is not None:
+            return name, rest, rule, sent, held.get("grant")
+        unread = family.unread(action.shape, [row.get("scope") for row in live], rule=f"{rule.method} {rule.glob}", text=text)
+        if unread:
+            raise Invalid(f"{action.label or action.name} on {where} {unread}; {lister} lists what is approved")
+        outside.append((action, live))
+    if outside:
+        action, live = outside[0]
+        label = action.label or action.name
+        if not live:
+            raise Refused(f"{label} is held on {where} with no approved scope in force, so it opens nothing; {ASK}")
+        may = shapes.may(action.shape, [row.get("scope") or {} for row in live])
+        raise Refused(f"{service} {what} is outside what was approved on {where}: this agent may {may} only; its owner "
+                      "can ask for more")
     if not why:
         name, _, rule = rules_held[0]
         raise Refused(f"{method} {rule.glob} is carried by {name} with nothing listed for it in this room, so it "
@@ -2179,7 +2237,11 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     connection allows. It is decided on the row and then on the lease, like a read; what is
     sent is put on record (`call.wrote`) with its method, the rule's own path and the
     vendor's status, and never its body or the text of a `{text}` segment. The one query
-    it is sent with is the rule's own."""
+    it is sent with is the rule's own. A change under a write shape is held to the scoped
+    grants in force (`scoped_write`), read from the ledger for the row and read again when
+    it is decided on the lease, whether that lease was just made or is one used again: a
+    grant that was revoked or ran out since the last call allows nothing on this one. Its
+    record names the grant."""
     arguments = call.arguments
     method = arguments.get("method")
     if not isinstance(method, str) or method.strip().upper() not in (*WRITE_METHODS, *DESTROY_METHODS):
@@ -2200,19 +2262,23 @@ def write(profile: Profile, call: Call) -> dict[str, Any]:
     call.integration = where = row["id"]
     shaped(path, profile, found)
     never(profile, service, path)
-    allowed_write(profile, found, where, row["expanded"], service, method, path, body, "", call.catalogue)
+    said = arguments.get("text") if TEXT in path else None
+    allowed_write(profile, found, where, row["expanded"], service, method, path, body, "", call.catalogue,
+                  scopes=row.get("scopes"), text=said)
     lease = Lease(profile, call, row)
 
     def once() -> dict[str, Any]:
         # Decided again on what the lease granted: a grant that closed since the row was
         # read sends nothing.
-        name, rest, rule, sent = allowed_write(profile, found, where, lease.granted, service, method, path, body,
-                                               lease.key, call.catalogue)
+        # The scopes are the ledger's as they are now, not the lease's as it was made.
+        name, rest, rule, sent, grant = scoped_write(profile, found, where, lease.granted, service, method, path, body,
+                                                     lease.key, call.catalogue, scopes=call.scopes(where), text=said)
         call.operation = f"{service}:{method} {rule.glob}"
         address = _address(profile, rest, lease, path, filled)
         # On record from the moment it may have been sent: a change the vendor never
         # answered may still have been made, and is there with no status.
-        record = {"integration": where, "permission": name, "method": method, "glob": rule.glob, "status": None}
+        record = {"integration": where, "permission": name, "method": method, "glob": rule.glob, "status": None,
+                  **({"grant": grant} if grant is not None else {})}
         call.wrote.append(record)
         try:
             status, kind, raw, _ = _exchange(profile, method, address, list(rule.query), lease.token, sent,

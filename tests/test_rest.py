@@ -29,7 +29,7 @@ import json
 import httpx
 import pytest
 
-from bab import catalogue
+from bab import catalogue, shapes
 from bab.catalogue import Catalogue, CatalogueError
 from bab.service import rest, tools, tools_gcp
 from bab.service.tools import Call, Failed, Invalid, Refused, ToolsetError
@@ -1442,3 +1442,120 @@ def test_the_next_page_is_the_query_of_the_calls_own_address_and_the_address_is_
     # A profile that names no such key leaves an answer as it is: Google's token stays where it was.
     answer = {"items": [1], "nextPageToken": "t", "nextLink": "https://evil.example/x?a=1"}
     assert rest.paged(tools_gcp.GCP, answer, HERE) is answer and rest.paged(ACME, answer, HERE) is answer
+
+
+# ---- a write shape: a change held to the scopes in force ------------------------------
+
+def shaped() -> Catalogue:
+    """Acme as data, with the level that renames anyone and a shape that renames the people a scope names."""
+    raw = {"resources": ["room", "integration"],
+           "vendors": {"acme": {"kind": "service", "label": "Acme", "rest": BLOCK}},
+           "actions": [
+               {"name": "acme_people_read", "tier": "read", "vendor": "acme", "extra": {"rest": [PEOPLE]}},
+               {"name": "acme_people_write", "tier": "mutate", "vendor": "acme", "hidden": True, "extra": {"rest": [MEMBERS]}},
+               {"name": "acme_person_write", "tier": "mutate", "vendor": "acme", "label": "Rename people", "extra": {
+                   "rest": [{"service": "acme", "base": "https://{host}/v2", "write": [RENAME]}],
+                   "shape": {"say": "Rename {person} to {name}", "not": ["Any other person."],
+                             "dimensions": [
+                                 {"name": "person", "about": "The people it may rename.", "required": True, "max": 2,
+                                  "values": "listed", "absent": "anyone", "example": "ada1",
+                                  "list": {"through": "acme_people_read", "service": "acme", "path": "people",
+                                           "query": {"limit": 100}, "search": {"q": "{search}"}, "items": "people",
+                                           "value": "id", "label": "name", "keep": {"active": True},
+                                           "one": {"path": "people/*", "keep": {"active": True}}}},
+                                 {"name": "name", "about": "The names it may give.", "max": 2, "values": "enum",
+                                  "enum": ["Ada", "Grace"], "absent": "any name", "example": "Ada"}],
+                             "bind": {"rest": {"path": ["person"], "body": {"name": "name"}}}}}}]}
+    return Catalogue.from_dict(raw)
+
+
+def test_a_change_under_a_shape_fits_a_scope_in_force_or_is_not_allowed():
+    cat = shaped()
+    profile = rest.profile_for(cat, "acme")
+    assert profile == rest.profile_for(cat, "acme") and profile.data and profile.kept_token
+    found = rest.rules(profile, cat)
+    shape, whole = "acme_person_write", "acme_people_write"
+
+    def allowed(held, scopes, path="people/ada1", body=None):
+        return rest.scoped_write(profile, found, "acme-prod", held, "acme", "PATCH", path,
+                                 {"name": "Ada"} if body is None else body, "acme.acme.example", cat, scopes=scopes)
+
+    one = {"grant": 7, "scope": {"where": {"person": ["ada1"], "name": ["Ada"]}, "labels": {"person": {"ada1": "Ada L."}}}}
+    two = {"grant": 9, "scope": {"where": {"person": ["bob2"]}}}
+    name, _, rule, sent, grant = allowed([shape], {shape: [one, two]})
+    assert (name, rule.glob, sent, grant) == (shape, "people/*", {"name": "Ada"}, 7)
+    # The second scope leaves the name open: any name the rule's body takes.
+    assert allowed([shape], {shape: [one, two]}, "people/bob2", {"name": "Robert"})[4] == 9
+    assert rest.allowed_write(profile, found, "acme-prod", [shape], "acme", "PATCH", "people/bob2", {"name": "Bo"},
+                              "acme.acme.example", cat, scopes={shape: [two]})[0] == shape
+    may = "rename Ada L. to Ada, or rename bob2 to any name"
+    for path, body in (("people/cara3", None), ("people/ada1", {"name": "Grace"}), ("people/ada1", {"name": "Zed"})):
+        with pytest.raises(Refused) as exc:
+            allowed([shape], {shape: [one, two]}, path, body)
+        assert str(exc.value) == (f"acme PATCH {path} is outside what was approved on acme-prod: this agent may {may} "
+                                  "only; its owner can ask for more")
+    # No scope in force, a scope that is not one, and scopes for another permission: nothing is open.
+    for scopes in (None, {}, {shape: []}, {whole: [one]}):
+        with pytest.raises(Refused, match="Rename people is held on acme-prod with no approved scope in force, so it "
+                                          "opens nothing; its owner can ask for it"):
+            allowed([shape], scopes)
+    with pytest.raises(Refused, match="is outside what was approved"):
+        allowed([shape], {shape: [{"grant": 1, "scope": None}, {"grant": 2, "scope": {"where": "ada1"}}]})
+    # What the rule itself refuses is said as it always was, before any scope is read.
+    with pytest.raises(Invalid, match="the body does not fit PATCH people/\\*: body.name must be text"):
+        allowed([shape], {shape: [one]}, body={"name": 5})
+    with pytest.raises(Invalid, match="takes an id for each \\*"):
+        allowed([shape], {shape: [one]}, "people/NOT-AN-ID")
+    with pytest.raises(Refused, match="is opened by acme_person_write, which you do not hold on acme-prod"):
+        allowed(["acme_people_read"], {shape: [one]})
+    # The level that is granted whole allows what it allowed, with no grant named, held alone or beside the shape.
+    assert allowed([whole], None, "people/cara3")[::4] == (whole, None)
+    assert allowed([whole, shape], {shape: [one]}, "people/cara3")[::4] == (whole, None)
+    assert allowed([shape, whole], {shape: [one]}, "people/cara3")[::4] == (whole, None)
+    assert allowed([shape, whole], {shape: [one]})[::4] == (shape, 7)
+    # With no catalogue to say which permission is a shape, nothing changes for a caller that hands none.
+    assert rest.allowed_write(profile, found, "acme-prod", [whole], "acme", "PATCH", "people/ada1", {"name": "Ada"},
+                              "acme.acme.example")[0] == whole
+
+
+def test_the_real_values_of_a_dimension_are_read_with_the_credential_handed_over(monkeypatch):
+    cat = shaped()
+    listing = cat.action("acme_person_write").shape.dimension("person").listing
+    credential = {"token": "kept-token-1", "host": "acme.acme.example"}
+    people = {"people": [{"id": "ada1", "name": "Ada\tL.", "active": True}, {"id": "bob2", "name": "Bob", "active": False},
+                         {"id": "ada1", "name": "Again", "active": True}, {"id": "not an id", "name": "x", "active": True},
+                         {"id": "cara3", "active": True}, "odd"]}
+    vendor = Vendor(httpx.Response(200, json=people, headers={"link": '<https://acme.acme.example/v2/people?cursor=c2>; rel="next"'}))
+    monkeypatch.setattr(rest, "TRANSPORT", httpx.MockTransport(vendor))
+
+    def values(**asked):
+        return rest.scope_values(cat, "acme", "acme-prod", "ledger", credential, listing, **asked)
+
+    # Only what the list keeps, each once, a label on one line; a page after this one is said.
+    assert values() == ([{"value": "ada1", "label": "Ada L."}, {"value": "cara3", "label": ""}], True)
+    sent = vendor.sent[-1]
+    assert (sent.method, str(sent.url), sent.headers["authorization"], sent.headers["user-agent"]) == (
+        "GET", "https://acme.acme.example/v2/people?limit=100", "Bearer kept-token-1", "bab-tools agent/ledger")
+    values(search="ada l")
+    assert str(vendor.sent[-1].url) == "https://acme.acme.example/v2/people?limit=100&q=ada+l"
+    # One value: its label, "" for one with none, None for one the list would not keep or that is not there.
+    for answer, found in (({"id": "ada1", "name": "Ada L.", "active": True}, "Ada L."), ({"id": "ada1", "active": True}, ""),
+                          ({"id": "ada1", "name": "Ada", "active": False}, None), ({"id": "zed9", "active": True}, None),
+                          (httpx.Response(404, json={"error": {"detail": "no such person"}}), None)):
+        vendor.answer = answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+        assert values(value="ada1") == found
+    assert str(vendor.sent[-1].url) == "https://acme.acme.example/v2/people/ada1"
+    asked = len(vendor.sent)
+    # A value that is not one plain segment is not there, and nothing is asked.
+    assert values(value="../audit") is None and values(value="a/b") is None and len(vendor.sent) == asked
+    # What cannot be read is a sentence with no token in it, and a host that is not the vendor's is sent nothing.
+    vendor.answer = httpx.Response(403, json={"error": {"detail": "token kept-token-1 may not list"}})
+    with pytest.raises(shapes.ListError) as exc:
+        values()
+    assert "kept-token-1" not in str(exc.value) and "<token>" in str(exc.value)
+    vendor.answer = httpx.Response(200, json={"people": "none"})
+    with pytest.raises(shapes.ListError, match="Acme answered acme people with no list of values"):
+        values()
+    with pytest.raises(shapes.ListError, match="names a host that is not an Acme host"):
+        rest.scope_values(cat, "acme", "acme-prod", "ledger", {"token": "kept-token-1", "host": "evil.example"}, listing)
+    assert len(vendor.sent) == asked + 2

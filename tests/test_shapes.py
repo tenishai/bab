@@ -162,6 +162,7 @@ def test_a_wildcard_and_a_value_outside_its_parent_are_flags_where_the_shape_tak
     ("Sheet1!A:C", ("Sheet1", 1, 1, 3, 10 ** 9)), ("Sheet1!2:9", ("Sheet1", 1, 2, 10 ** 9, 9)),
     ("Sheet1!A5:A", ("Sheet1", 1, 5, 1, 10 ** 9)), ("Sheet1", ("Sheet1", 1, 1, 10 ** 9, 10 ** 9)),
     ("Budget 2027", ("Budget 2027", 1, 1, 10 ** 9, 10 ** 9)), ("A1:B2", ("", 1, 1, 2, 2)), ("B7", ("", 2, 7, 2, 7)),
+    ("'Totals '!A1", ("Totals ", 1, 1, 1, 1)), ("Totals !A1", ("Totals ", 1, 1, 1, 1)), (" Totals!A1", None), ("Totals!A1 ", None),
     ("Sheet1!", None), ("!A1", None), ("Sheet1!A", None), ("Sheet1!A1:B2:C3", None), ("Sheet1!A0", None),
     ("", None), ("a\nb", None), (None, None), ("x" * 201, None), ("'open!A1", None),
 ])
@@ -177,15 +178,23 @@ def test_a_call_is_held_to_what_was_granted_by_the_form_of_its_pattern():
     for inner in ("Sheet1!A1:D50", "Sheet1!B2", "Sheet1!B2:C9", "'Sheet1'!D50"):
         assert cells.holds("Sheet1!A1:D50", inner), inner
     for outer in ("Sheet1!A1:E50", "Sheet1!A1:D51", "Sheet1!A:D", "Sheet1", "Sheet2!A1", "sheet1!A1", "A1", "B2:C3", "",
-                  None, 7, "Sheet1!A1:D50!x"):
+                  None, 7, "Sheet1!A1:D50!x", " Sheet1!A1", "Sheet1!A1 ", "'Sheet1 '!A1", "Sheet1 !A1"):
         assert not cells.holds("Sheet1!A1:D50", outer), outer
     assert cells.holds("Sheet1", "Sheet1!A:ZZ") and cells.holds("Sheet1!A:C", "Sheet1!B:B") and not cells.holds("Sheet1!A:C", "Sheet1")
+    # A call names its sheet and its cells: a name alone could be read as something else than the sheet.
+    assert not cells.holds("Sheet1", "Sheet1") and cells.asks("Sheet1") == "a change names its sheet and its cells in text"
+    assert cells.asks("A1:B2") and cells.asks(None) and cells.asks("Sheet1!A1") is None
+    # A table is held to the value from the range's first cell: one cell is where it starts, not where it ends.
+    assert cells.holds("Sheet1!A1:D50", "Sheet1!A1", (50, 4)) and cells.holds("Sheet1!A1:D50", "Sheet1!C49:D50", (2, 2))
+    assert not cells.holds("Sheet1!A1:D50", "Sheet1!A1", (51, 4)) and not cells.holds("Sheet1!A1:D50", "Sheet1!A1", (1, 5))
+    assert not cells.holds("Sheet1!A1:D50", "Sheet1!D50", (1, 2)) and cells.holds("Sheet1", "Sheet1!ZZ900", (5000, 500))
+    assert cells.holds("Sheet1!A:C", "Sheet1!B7", (9000, 2)) and not cells.holds("Sheet1!A:C", "Sheet1!B7", (1, 3))
     assert cells.whole("Sheet1") and cells.whole("'Q3 plan'") and not cells.whole("Sheet1!A:C") and not cells.whole("A1")
     text = shapes.Pattern(regex=r"^[a-z0-9*.-]+$")
     assert text.takes("api.example.com") is None and text.takes("API") == "it is not written the way this change takes it"
     assert text.holds("api.example.com", "api.example.com") and not text.holds("api.example.com", "apix.example.com")
     assert text.holds("*.example.com", "api.example.com") and not text.holds("*.example.com", "example.org")
-    assert text.whole("*") and not text.whole("*.example.com")
+    assert text.whole("*") and not text.whole("*.example.com") and text.asks("anything") is None
 
 
 def test_one_change_fits_one_scope_or_does_not():

@@ -318,7 +318,7 @@ def test_a_write_shape_is_read_with_the_permission_it_is_on():
     shape = cat.action("acme_card_write").shape
     assert cat.action("acme_boards_read").shape is None and [a.name for a in cat.shapes_for("acme")] == ["acme_card_write"]
     assert (shape.say, shape.nots, shape.family) == ("Change {card} on {board}", ("Any other board.",), "rest")
-    assert shape.bind == {"path": ["board"], "text": "card", "unbounded": [], "body": {}}
+    assert shape.bind == {"path": ["board"], "text": "card", "unbounded": [], "body": {}, "table": ""}
     board, card = shape.dimensions
     assert (board.name, board.required, board.max, board.values, board.wildcard, board.absent, board.example) == (
         "board", True, 2, "listed", "", "every board", "b1")
@@ -351,7 +351,7 @@ def test_the_rooms_one_shape_is_cells_of_named_spreadsheets():
     assert sheet.listing["keep"] == {"capabilities.canEdit": "true"} and sheet.listing["one"]["keep"] == {
         "mimeType": "application/vnd.google-apps.spreadsheet", "capabilities.canEdit": "true"}
     assert (cells.pattern.form, cells.under, cells.example) == ("a1", "spreadsheet", "Sheet1!A1:D50")
-    assert shape.bind == {"path": ["spreadsheet"], "text": "range", "body": {},
+    assert shape.bind == {"path": ["spreadsheet"], "text": "range", "body": {}, "table": "values",
                           "unbounded": ["POST spreadsheets/*/values/{text}:append"]}
 
 
@@ -422,7 +422,8 @@ def test_the_rooms_one_shape_is_cells_of_named_spreadsheets():
     ({"bind": {"body": {"profile.email": "board"}}}, "shape bind.rest.body.profile.email is never written"),
     ({"bind": {"body": {"password": "board"}}}, "shape bind.rest.body.password is never written"),
     ({"bind": {"body": {"owner": "room"}}}, "shape bind.rest.body names a dimension for a dotted key of a rule's body"),
-    ({"bind": {"tools": ["x"]}}, "shape bind.rest takes path, text, unbounded, body and nothing else"),
+    ({"bind": {"tools": ["x"]}}, "shape bind.rest takes path, text, unbounded, body, table and nothing else"),
+    ({"bind": {"table": "rows"}}, "shape bind.rest.table names the key of a rule's body that holds the rows written at {text}"),
     ({"rules": []}, "shape is on a permission with no write rule"),
     ({"rules": [{"method": "PUT", "path": "boards/*", "segment": "^x$", "about": "x", "body": "none"}]},
      "shape rule 'PUT boards/*' has no {text} for card to hold"),
@@ -449,4 +450,5 @@ def test_a_shape_may_not_read_and_its_a1_form_takes_no_wildcard():
     # A body value held to a dimension, and a rule that lands past its text: both are carried.
     cat = Catalogue.from_dict(_shaped(bind={"body": {"list.name": "board"}, "unbounded": ["PUT boards/*/cards/{text}"]}))
     assert cat.action("acme_card_write").shape.bind == {
-        "path": ["board"], "text": "card", "unbounded": ["PUT boards/*/cards/{text}"], "body": {"list.name": "board"}}
+        "path": ["board"], "text": "card", "unbounded": ["PUT boards/*/cards/{text}"], "body": {"list.name": "board"},
+        "table": ""}

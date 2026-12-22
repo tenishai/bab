@@ -12,6 +12,7 @@ import json
 import httpx
 import pytest
 
+from bab import catalogue
 from tests.test_tools_gworkspace import (
     ADMIN,
     DRIVE,
@@ -20,9 +21,11 @@ from tests.test_tools_gworkspace import (
     OWNER,
     READ,
     SHEET,
+    SHEETS,
     T0,
     WRITE,
     Room,
+    holding,
     room,
 )
 
@@ -494,3 +497,265 @@ def test_a_grant_that_runs_out_leaves_the_tuple_to_the_ones_that_have_not(r):
     assert r.c.delete(f"/grants/{unending['id']}", headers=ADMIN).status_code == 503
     r.store.broken = False
     assert r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]["id"] == unending["id"]
+
+
+# ---- a change is held to the scopes in force -----------------------------------------
+
+def change(r: Room, sheet=BUDGET, text="Totals!A1:B2", method="PUT", rows=None):
+    """One write of cells: whether it was refused, and what was said."""
+    path = f"spreadsheets/{sheet}/values/{{text}}" + (":append" if method == "POST" else "")
+    return r.call("write", {"service": "sheets", "method": method, "path": path, "text": text,
+                            "body": {"values": rows or [["x", 1]]}})
+
+
+NAMED = ("Change cells in a Sheet on workspace is approved for named ranges, so a change names its sheet "
+         "and its cells in text, as in Sheet1!A1:D50; gworkspace.api lists what is approved")
+
+
+def outside(sheet, may, method="PUT") -> str:
+    suffix = ":append" if method == "POST" else ""
+    return (f"sheets {method} spreadsheets/{sheet}/values/{{text}}{suffix} is outside what was approved on workspace: this "
+            f"agent may {may} only; its owner can ask for more")
+
+
+def test_a_change_goes_to_the_spreadsheet_that_was_approved_and_to_no_other(r, caplog):
+    caplog.set_level("DEBUG")
+    grant = approved(r, {"spreadsheet": [BUDGET]})
+    sent = len(r.google.sent)
+    assert change(r) == (False, {"done": True, "status": 200})
+    made = r.google.sent[-1]
+    assert (made.method, made.url, made.query, made.body) == (
+        "PUT", f"{SHEETS}/spreadsheets/{BUDGET}/values/Totals%21A1%3AB2", [("valueInputOption", "USER_ENTERED")],
+        {"values": [["x", 1]]})
+    # Rows are added too: no range was named, so the whole spreadsheet is what was approved.
+    assert change(r, text="Totals!A:B", method="POST")[0] is False and len(r.google.sent) == sent + 2
+    # The token is the agent's own address, with the scopes of the read level and of the shape.
+    assert made.authorization.endswith(OWN) and r.scopes() == [
+        "documents.readonly", "drive.readonly", "presentations.readonly", "spreadsheets", "spreadsheets.readonly"]
+    # Another spreadsheet the same address can edit: the rule's path matches, and it is not sent.
+    may = "change cells of any sheet in Budget 2027"
+    assert change(r, FORECAST) == (True, outside(FORECAST, may))
+    assert change(r, FORECAST, method="POST") == (True, outside(FORECAST, may, "POST"))
+    assert len(r.google.sent) == sent + 2
+    assert r.events("tool.refused")[-1] == {"agent": "ledger", "toolset": "gworkspace", "tool": "write",
+                                            "integration": "workspace", "reason": outside(FORECAST, may, "POST")}
+    # What the shape does not hold, it does not open: a Doc, a new file, a sheet's structure.
+    assert "is opened by gworkspace_files_write, which you do not hold on workspace" in r.said(
+        "write", {"service": "docs", "method": "POST", "path": f"documents/{BUDGET}:batchUpdate", "body": {"requests": []}})
+    assert "no permission in the room allows POST" in r.said(
+        "write", {"service": "sheets", "method": "POST", "path": f"spreadsheets/{BUDGET}:batchUpdate", "body": {"requests": []}})
+    # On record: each change under the grant it was made under, and never the range or a cell.
+    assert r.events("tool.wrote") == [
+        {"agent": "ledger", "toolset": "gworkspace", "integration": "workspace", "permission": SHEET, "method": method,
+         "glob": glob, "status": 200, "grant": grant["id"]}
+        for method, glob in (("PUT", "spreadsheets/*/values/{text}"), ("POST", "spreadsheets/*/values/{text}:append"))]
+    record = json.dumps(r.events("tool.wrote")) + json.dumps(r.events("tool.called")) + json.dumps(r.events("tool.refused")) + caplog.text
+    assert "Totals" not in record and '"x"' not in record
+    assert not [x.authorization.split()[1] for x in r.google.sent if x.authorization.split()[1] in r.written_down() + caplog.text]
+    # The agent is told what it may change, with no lease and no call.
+    told = r.ok("api")["permissions"][-1]
+    assert told["permission"] == SHEET and told["approved_for"] == [{"change": "Change cells of any sheet in Budget 2027",
+                                                                    "ends": "no end date"}]
+    assert [w["path"] for w in told["opens"][0]["writes"]] == ["spreadsheets/*/values/{text}", "spreadsheets/*/values/{text}:append"]
+
+
+def test_a_range_holds_a_change_to_its_cells_and_rows_are_added_only_to_a_whole_sheet(r):
+    approved(r, {"spreadsheet": [BUDGET], "range": ["Totals!A1:D50", "Log"]})
+    may = "change cells of Totals!A1:D50 and Log in Budget 2027"
+    for text in ("Totals!A1:D50", "Totals!B2", "Totals!C3:D4", "'Totals'!A50:D50", "Log!A:Z", "Log!ZZ9000", "Log!A1"):
+        assert change(r, text=text) == (False, {"done": True, "status": 200}), text
+    sent = len(r.google.sent)
+    for text in ("Totals!A1:E50", "Totals!A1:D51", "Totals!A:D", "Notes!A1", "totals!A1", "'Totals '!A1", "Totals!D50"):
+        assert change(r, text=text) == (True, outside(BUDGET, may)), text
+    # The cells written are held to the range, not only the cell they start at.
+    tall, wide = [["x"]] * 51, [["x"] * 5]
+    assert change(r, text="Totals!A1", rows=[["x"] * 4] * 50)[0] is False
+    for text, rows in (("Totals!A1", tall), ("Totals!A1", wide), ("Totals!A1:D50", tall), ("Totals!C50", [["x"], ["y"]])):
+        assert change(r, text=text, rows=rows) == (True, outside(BUDGET, may)), text
+    # A change names its sheet and its cells: a name alone, or cells alone, is told how to be written.
+    for text in ("Totals", "Log", "A1:B2", "B2", " Totals!A1"):
+        assert change(r, text=text) == (True, NAMED), text
+    # Rows land after a table's last row, which a range of cells cannot hold: a whole sheet can.
+    assert change(r, text="Log!A:C", method="POST") == (False, {"done": True, "status": 200})
+    for text in ("Totals!A1:D50", "Totals!A:D"):
+        assert change(r, text=text, method="POST") == (True, outside(BUDGET, may, "POST")), text
+    assert change(r, FORECAST, "Log!A1") == (True, outside(FORECAST, may))
+    assert len(r.google.sent) == sent + 2 and len(r.events("tool.wrote")) == 9
+    # The text of a range is in no refusal: the sentence says what is open, not what was tried.
+    assert not [e for e in r.events("tool.refused") if "E50" in e["reason"] or "Notes" in e["reason"]]
+    assert [e["outcome"] for e in r.events("tool.called")][-9:-4] == ["invalid"] * 5
+
+
+def test_a_wide_request_that_was_approved_is_a_wide_grant(r):
+    grant = approved(r, {}, widened_because="It keeps a sheet in every team's file.")
+    assert grant["scope"]["where"] == {} and [f["dimension"] for f in grant["flags"]] == ["spreadsheet"]
+    # Every spreadsheet the agent's own address can edit, any range: what was approved is what is held.
+    for sheet, text, method in ((BUDGET, "Totals!A1", "PUT"), (FORECAST, "Any!A:Z", "PUT"), (FORECAST, "Any!A:C", "POST")):
+        assert change(r, sheet, text, method) == (False, {"done": True, "status": 200})
+    assert [w["grant"] for w in r.events("tool.wrote")] == [grant["id"]] * 3
+    # Google still decides which files that address can edit, and nothing but cells is opened.
+    r.google.answers[f"PUT {SHEETS}/spreadsheets/{VIEWED}/values/A%211"] = httpx.Response(
+        403, json={"error": {"code": 403, "message": "The caller does not have permission"}})
+    assert "The caller does not have permission" in change(r, VIEWED, "A!1")[1]
+    assert "no permission in the room allows" in r.said("write", {"service": "drive", "method": "DELETE", "path": f"files/{BUDGET}"})
+    # Held to a range and nothing else, the range holds in every spreadsheet.
+    assert r.c.delete(f"/grants/{grant['id']}", headers=ADMIN).status_code == 200
+    approved(r, {"range": "Log"}, widened_because="A log sheet in every file.")
+    assert change(r, FORECAST, "Log!A1")[0] is False and change(r, FORECAST, "Totals!A1") == (
+        True, outside(FORECAST, "change cells of Log in every spreadsheet the agent can edit"))
+
+
+def test_revoking_one_grant_of_a_shape_leaves_the_other_working(r, monkeypatch):
+    from bab.service import tools
+
+    budget = approved(r, {"spreadsheet": [BUDGET]}, days=7)
+    forecast = approved(r, {"spreadsheet": [FORECAST]})
+    assert change(r)[0] is False and change(r, FORECAST)[0] is False
+    assert [w["grant"] for w in r.events("tool.wrote")] == [budget["id"], forecast["id"]]
+    # A lease a tool took is used again for a while: the scopes are read for each call all the same.
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 3600)
+    assert change(r)[0] is False
+    leases = len(r.leases())
+    assert r.c.delete(f"/grants/{budget['id']}", headers=ADMIN).status_code == 200
+    assert change(r) == (True, outside(BUDGET, "change cells of any sheet in Forecast"))
+    assert change(r, FORECAST) == (False, {"done": True, "status": 200}) and len(r.leases()) == leases
+    assert r.c.delete(f"/grants/{forecast['id']}", headers=ADMIN).status_code == 200
+    monkeypatch.setattr(tools, "RECHECK_SECONDS", 0)
+    lacking = (f"sheets PUT spreadsheets/{FORECAST}/values/{{text}} is opened by gworkspace_sheet_write, which you do not "
+               "hold on workspace; its owner can ask for it")
+    assert change(r, FORECAST) == (True, lacking)
+    assert len(r.events("tool.wrote")) == 4
+
+
+def test_a_scope_that_ran_out_opens_nothing_while_the_tuple_stands_and_a_lease_used_again_reads_it(r):
+    day = approved(r, {"spreadsheet": [BUDGET]}, days=1)
+    approved(r, {"spreadsheet": [FORECAST]}, days=3)
+    # Ten minutes before the day's grant ends: both work, on one lease.
+    r.clock["now"] = T0 + datetime.timedelta(days=1) - datetime.timedelta(minutes=10)
+    assert change(r)[0] is False and change(r, FORECAST)[0] is False
+    (lease,) = r.leases()
+    assert (lease["permissions"], lease["via"], lease["expires_at"]) == ([READ, SHEET], "tools", "2026-10-28T12:50:00")
+    tokens = len(r.tokens.calls)
+    # Twenty minutes on, the grant has run out and the lease has not: it is handed back as it
+    # was made, with no new lease and no new token, and the change is refused all the same.
+    r.clock["now"] += datetime.timedelta(minutes=20)
+    assert change(r) == (True, outside(BUDGET, "change cells of any sheet in Forecast"))
+    assert change(r, FORECAST) == (False, {"done": True, "status": 200})
+    assert len(r.leases()) == 1 and len(r.tokens.calls) == tokens
+    assert r.google.sent[-1].authorization == r.google.sent[-2].authorization
+    # The tuple stands for the grant that has not run out, and the ledger says which one has.
+    assert shape_tuples(r) == [f"agent:ledger {SHEET} integration:workspace until 2026-10-30T12:00:00Z"]
+    assert {g["id"]: g["state"] for g in r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"]}[day["id"]] == "expired"
+    assert [w["status"] for w in r.events("tool.wrote")] == [200] * 3
+    # Both run out: the store says no, and the agent is told it holds nothing that changes a sheet.
+    r.clock["now"] = T0 + datetime.timedelta(days=3, minutes=1)
+    assert "is opened by gworkspace_sheet_write, which you do not hold on workspace" in change(r, FORECAST)[1]
+
+
+def test_a_shape_with_no_scope_in_force_opens_nothing_whatever_the_store_says(r):
+    from bab.service.ledger import GrantRow
+    from bab.store import Tuple
+
+    # The store says the agent holds the shape, and the ledger has no grant of it: nothing is held.
+    r.store.write([Tuple("agent:ledger", SHEET, "integration:workspace")])
+    assert "is opened by gworkspace_sheet_write, which you do not hold on workspace" in change(r)[1]
+    # A row that names the shape with no scope is not a scope: it opens nothing, and is not leased.
+    with r.ledger.session() as s:
+        s.add(GrantRow(agent="ledger", integration="workspace", permission=SHEET, granted_by="kyle@example.com",
+                       created_at=T0.replace(tzinfo=None)))
+        s.commit()
+    assert change(r) == (True, ("Change cells in a Sheet is held on workspace with no approved scope in force, so it opens "
+                               "nothing; its owner can ask for it"))
+    mine = r.c.post("/leases", json={"integration": "workspace", "permissions": [SHEET]}, headers={"Authorization": "Bearer ledger-token"})
+    assert mine.status_code == 403 and mine.json()["detail"]["refused"] == [SHEET]
+    assert r.google.sent == [] and r.events("tool.wrote") == []
+
+
+def test_a_credential_for_a_shape_is_leased_to_the_tools_that_hold_its_scope_and_to_no_other_caller(r):
+    approved(r, {"spreadsheet": [BUDGET]})
+    ledger, gateway = {"Authorization": "Bearer ledger-token"}, {"Authorization": "Bearer gateway-token"}
+    # The agent's own lease, and a gateway's for it, carry the read level and leave the shape out.
+    for out in (r.c.post("/leases", json={"integration": "workspace"}, headers=ledger),
+                r.c.post("/leases/for-agent", json={"agent": "ledger", "integration": "workspace"}, headers=gateway)):
+        assert out.status_code == 200 and (out.json()["granted"], out.json()["refused"]) == ([READ], [SHEET])
+        assert r.scopes() == ["documents.readonly", "drive.readonly", "presentations.readonly", "spreadsheets.readonly"]
+    named = r.c.post("/leases", json={"integration": "workspace", "permissions": [SHEET]}, headers=ledger)
+    assert named.status_code == 403 and named.json()["detail"]["refused"] == [SHEET]
+    assert r.c.post("/leases/for-agent", json={"agent": "ledger", "integration": "workspace", "permissions": [SHEET]},
+                    headers=gateway).json()["detail"] == f"ledger does not hold {SHEET} on workspace"
+    # bab's own tool takes one that carries it, and holds each call to the scope.
+    assert change(r)[0] is False and r.leases()[0]["permissions"] == [READ, SHEET] and r.leases()[0]["via"] == "tools"
+    assert "spreadsheets" in r.scopes()
+
+
+def test_a_grant_made_before_shapes_changes_what_it_always_changed(monkeypatch):
+    w = drive(holding(monkeypatch, (READ, WRITE)))
+    # The level that changes files whole is still held as it was granted: any sheet, any range, a Doc.
+    for sheet, text, method in ((BUDGET, "Totals!A1", "PUT"), (FORECAST, "A1:B2", "PUT"), (FORECAST, "Log!A:C", "POST")):
+        assert change(w, sheet, text, method) == (False, {"done": True, "status": 200})
+    assert w.ok("write", {"service": "docs", "method": "POST", "path": f"documents/{DOC}:batchUpdate", "body": {
+        "requests": [{"replaceAllText": {"containsText": {"text": "DRAFT", "matchCase": True}, "replaceText": ""}}]}})["done"] is True
+    assert [set(e) for e in w.events("tool.wrote")] == [{"agent", "toolset", "integration", "permission", "method", "glob", "status"}] * 4
+    assert {e["permission"] for e in w.events("tool.wrote")} == {WRITE}
+    grant = w.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]
+    assert (grant["permission"], grant["expires_at"]) == (WRITE, "2026-11-26T12:00:00Z") and "kind" not in grant
+    # It is no longer offered, and is asked for and approved as it always was by a room that still names it.
+    assert next(p for g in w.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]
+                if p["name"] == WRITE)["hidden"] is True
+    # Held beside a scope, the level allows what the scope does not, and a change the scope holds is the scope's.
+    scoped = approved(w, {"spreadsheet": [BUDGET], "range": "Totals"})
+    assert change(w, FORECAST, "Notes!A1")[0] is False and w.events("tool.wrote")[-1]["permission"] == WRITE
+    w.store.closed.add(WRITE)
+    assert change(w, BUDGET, "Totals!A1")[0] is False
+    assert (w.events("tool.wrote")[-1]["permission"], w.events("tool.wrote")[-1]["grant"]) == (SHEET, scoped["id"])
+    assert change(w, FORECAST, "Notes!A1") == (True, outside(FORECAST, "change cells of Totals in Budget 2027"))
+
+
+# ---- every connection of the vendor takes its shapes ---------------------------------
+
+def test_a_connection_made_before_a_shape_gains_it_when_the_service_starts():
+    from fastapi.testclient import TestClient
+
+    from bab.service.app import Settings, create_app
+    from bab.service.identity import ConsoleAuth, StaticVerifier
+    from bab.service.ledger import Integration, Ledger
+    from bab.store import Tuple
+    from tests.conftest import FakeStore
+
+    store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins"), Tuple("team:sre", "team", "agent:ledger")})
+    ledger, at = Ledger(), T0.replace(tzinfo=None)
+    with ledger.session() as s:
+        # Saved under a catalogue that had no shape: one made for reading, one that grants nothing, one of another vendor.
+        s.add(Integration(id="workspace", vendor="gworkspace", spec={}, ceiling=[READ], created_at=at, updated_at=at))
+        s.add(Integration(id="idle", vendor="gworkspace", spec={}, ceiling=[], created_at=at, updated_at=at))
+        s.add(Integration(id="okta", vendor="okta", spec={"domain": "acme.okta.com"}, ceiling=["okta_directory_read"],
+                          created_at=at, updated_at=at))
+        s.commit()
+    app = create_app(store, catalogue.load("catalogues/room.yaml"), ledger, StaticVerifier({}), ConsoleAuth("console-secret"),
+                     {}, Settings(room="acme", admin_team="admins", security_team="security", now=lambda: T0))
+    c = TestClient(app)
+    listed = {i["integration"]: i["ceiling"] for i in c.get("/integrations", headers=ADMIN).json()["integrations"]}
+    # The shape rides with a ceiling that reads; a change of any other kind is still not added to one.
+    assert listed == {"workspace": [READ, SHEET], "idle": [], "okta": ["okta_directory_read", "okta_logs_read"]}
+    assert Tuple("team:sre", f"ceiling_{SHEET}", "integration:workspace") in store.tuples
+    assert not [t for t in store.tuples if t.relation in (f"ceiling_{WRITE}", "ceiling_okta_access_write")]
+    caught = [e["detail"] for e in c.get("/events?kind=integration.ceiling_caught_up", headers=ADMIN).json()["events"]]
+    assert {"integration": "workspace", "added": [SHEET]} in caught and len(caught) == 2
+
+
+def test_nothing_secret_is_in_an_answer_an_event_a_ledger_row_or_a_log_line(r, caplog):
+    caplog.set_level("DEBUG")
+    answers = [r.c.get("/integrations/workspace/shapes", headers=OWNER).text,
+               r.c.post("/integrations/workspace/scope-values", json={"agent": "ledger", "shape": SHEET, "dimension": "spreadsheet"},
+                        headers=OWNER).text,
+               json.dumps(check(r, {"spreadsheet": [BUDGET], "range": "Totals!A1:D50"})), json.dumps(check(r, {}))]
+    filed = ask(r, {"spreadsheet": [BUDGET], "range": "Totals!A1:D50"})
+    answers += [filed.text, decide(r, filed.json()["id"]).text, r.c.get("/agents/ledger/grants", headers=OWNER).text,
+                r.c.get("/requests?status=all", headers=ADMIN).text]
+    answers += [json.dumps(change(r, text="Totals!B2", rows=[["a secret cell"]])), json.dumps(change(r, FORECAST)),
+                json.dumps(r.call("api"))]
+    tokens = {s.authorization.split()[1] for s in r.google.sent}
+    kept = "\n".join(answers) + r.written_down() + caplog.text
+    assert len(tokens) >= 2 and not [t for t in tokens if t in kept] and "Bearer" not in kept
+    # What a cell held, and the range a call wrote to, are the agent's answer alone.
+    assert "a secret cell" not in kept and "Totals!B2" not in kept

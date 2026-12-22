@@ -2536,7 +2536,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         A level is leased by its own name: the answer and the ledger row say the level, and
         the minter is handed it with the permissions it covers (`minted_from`). A lease
         that names a permission the agent holds only through a level is given that
-        permission, and no more of the level than that."""
+        permission, and no more of the level than that.
+        A write shape is leased only while a scoped grant of it is in force, and, where
+        its scope is held by bab's own tools alone (`shapes.Family.tools_alone`), only to
+        them: any other caller's lease leaves it out and names it under `refused`."""
         now = settings.now()
         context = {"current_time": rfc3339(now)}
         if after is not None:
@@ -2572,9 +2575,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(409, f"{integ.id} is used through the permission service's own tools; "
                                          "nothing is leased for it")
             mint_spec = mint_spec_of(s, integ)
+            # Each permission once: a write shape may be held several times, a grant a scope.
             wanted = permissions_or_422(body.permissions, integ.vendor) if body.permissions else [
-                cat.action(g.permission) for g in ledger.active_grants(s, agent, iid)
-                if cat.action(g.permission) and not g.gated]
+                cat.action(name) for name in dict.fromkeys(
+                    g.permission for g in ledger.active_grants(s, agent, iid) if cat.action(g.permission) and not g.gated)]
             if not wanted:
                 drop_standing(agent, iid, integ.vendor)  # every grant lapsed or was taken back: nothing is left to carry
                 if via != "proxy":
@@ -2610,6 +2614,16 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 # so the lease's ledger row and answer name only what the credential can do.
                 refused += [a.name for a in granted if a.tier != "read"]
                 granted = [a for a in granted if a.tier == "read"]
+            if any(a.shape is not None for a in granted):
+                # A write shape is granted for a scope. The store's tuple says a grant is in
+                # force; the ledger's rows say which, so one with no scope in force is not
+                # leased. And where the scope is held by bab's own tools and by nothing in
+                # the credential, the credential is leased to those tools alone.
+                in_force = ledger.live_scopes(s, agent, iid, context["current_time"])
+                held_back = [a for a in granted if a.shape is not None and (
+                    not in_force.get(a.name) or (via != "tools" and shapes.family_of(a.shape).tools_alone))]
+                refused += [a.name for a in held_back]
+                granted = [a for a in granted if a not in held_back]
             pending = None
             if gated:
                 pending = Request(agent=agent, integration=iid, permissions=[a.name for a in gated],
