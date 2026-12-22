@@ -923,6 +923,10 @@ def check(cat: Any, names: Any, scope: Any, *, reason: Any, days: Any = None, wi
     if out.flags and not because:
         flag(None, "no reason given for the wider scope")
         suggest(None, "say in widened_because why the wider scope is needed, or make the request narrower")
+    # What a family says of every request of the shape, whatever its scope: shown to the
+    # reviewer, and nothing a request can answer by being narrower.
+    for sentence in getattr(family_of(shape), "notes", lambda *_: ())(action.extra, shape, where):
+        flag(None, sentence)
     if not isinstance(reason, str) or not reason.strip():
         problem(None, "a request says why the agent needs this, in a sentence a reviewer can read")
     try:
@@ -974,3 +978,7 @@ def shown(action: Any, doc: Any) -> dict:
         return {"said": "", "opens": [], "does_not_open": []}
     return {"said": said(shape, doc), "opens": family_of(shape).opens(action.extra, shape, doc),
             "does_not_open": list(shape.nots)}
+
+
+# The family of shapes on a carried MCP server names itself in `FAMILIES` when it is read.
+from bab import carried as _carried  # noqa: F401
