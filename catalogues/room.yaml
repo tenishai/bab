@@ -1304,9 +1304,86 @@ actions:
   - {name: atlassian_confluence_comments_read, tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "Read comments on pages"}
   # One writing level for Jira (tenishai/kobo, 2026-11-03). The gateway's atlassian target keeps the
   # creating, editing, commenting and transitioning tools behind a scope only this permission opens;
-  # the connection's shared credential is the outer wall, and a room connected read-only never offers it.
-  - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues",
+  # the connection's shared credential is the outer wall. Kept for the grants that name it and no
+  # longer offered: work on issues is asked for as `atlassian_jira_project_write` below, for the
+  # projects a request names.
+  - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues", hidden: true,
      description: "Create and edit issues, add comments and move issues between statuses"}
+  # A WRITE SHAPE ON A CARRIED SERVER (`bind.carried`, bab/carried.py): four tools of
+  # Atlassian's own MCP server, each open under a scope that names its `action` (or names
+  # none) and held to the scope's projects. A new issue's `projectKey` is one of them. An
+  # issue that is there is named by its key, whose project is one of them (`pattern`, with
+  # `{value}` standing for a project): an issue's number alone, or a link to it, cannot be
+  # held to a project and is answered with `say`. One shape with `action`, not four: a
+  # request then says everything an agent does in a project in one line a reviewer reads,
+  # and a reviewer narrows it by taking an action away. A project is written, not listed:
+  # the server has no tool of its own that lists projects. The connection is one account
+  # for every agent, so its tool rules are asked first, as they always were, and a tool
+  # they name for nobody stays closed. The tools and their arguments are named as
+  # Atlassian's server lists them.
+  - name: atlassian_jira_project_write
+    tier: mutate
+    vendor: atlassian
+    group: Jira
+    label: "Work on the issues of a Jira project"
+    description: "Create, comment on, edit and move the issues of the Jira projects a request names"
+    extra:
+      shape:
+        say: "Work on issues of {project}: {action}"
+        not:
+          - "Issues of any other project, and making, changing or deleting a project."
+          - "Deleting an issue or a comment, and moving an issue to another project."
+          - "Confluence: no page is made or changed."
+          - "Reading: what the agent may read is its read access, and is not changed by this."
+        dimensions:
+          - name: project
+            about: "The Jira projects whose issues the agent may work on, each by its key, in capitals: OPS. A key
+              holds on every Jira site the connection's account reaches."
+            required: true
+            max: 3
+            absent: "every project the connection's account can change"
+            values: pattern
+            pattern: {regex: "^[A-Z][A-Z0-9_]{1,9}$"}
+            example: "OPS"
+          - name: action
+            about: "What the agent may do with a project's issues: create them, comment on them, edit their
+              fields, or transition them through their workflow. Left out, all four."
+            required: false
+            max: 4
+            absent: "create, comment, edit and transition"
+            values: enum
+            enum: [create, comment, edit, transition]
+            example: "comment"
+        bind:
+          carried:
+            tools:
+              createJiraIssue:
+                when: {action: create}
+                hold:
+                  - {argument: projectKey, dimension: project}
+                  - argument: parent
+                    dimension: project
+                    pattern: "{value}-[1-9][0-9]{0,9}"
+                    like: "{value}-123"
+                    optional: true
+                    say: "a parent is named by its key, as in OPS-123, and is an issue of a project that was approved"
+              addOrEditJiraIssueComment:
+                when: {action: comment}
+                hold:
+                  - &jira_issue_of_project
+                    argument: issueIdOrKey
+                    dimension: project
+                    pattern: "{value}-[1-9][0-9]{0,9}"
+                    like: "{value}-123"
+                    say: "an issue is named by its key, as in OPS-123: its number alone or a link cannot be held to a project"
+              editJiraIssue:
+                when: {action: edit}
+                hold:
+                  - *jira_issue_of_project
+              transitionJiraIssue:
+                when: {action: transition}
+                hold:
+                  - *jira_issue_of_project
 
   # ---- github: Read, and two changes that are asked for one scope at a time. Each row
   # names the GitHub App permissions it needs; the minter narrows an installation token to their

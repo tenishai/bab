@@ -220,7 +220,8 @@ def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offer
     reads = lambda v: sorted(a.name for a in cat.for_vendor(v) if a.tier == "read" and not a.level)
     assert hidden["aws"] == reads("aws") and len(hidden["aws"]) == 43
     assert hidden["gcp"] == [n for n in reads("gcp") if n != "gcp_vertex_ai_user"] and len(hidden["gcp"]) == 25
-    assert hidden["atlassian"] == reads("atlassian") and len(hidden["atlassian"]) == 9
+    # (Jira's one writing level is hidden too: work on issues is asked for one scope at a time.)
+    assert hidden["atlassian"] == sorted([*reads("atlassian"), "atlassian_jira_issues_write"]) and len(hidden["atlassian"]) == 10
     assert hidden["azure"] == reads("azure") and len(hidden["azure"]) == 16
     # Datadog's twelve reads stay offered one by one beside the level.
     whole = {"gworkspace": ["gworkspace_files_write"], "okta": ["okta_access_write"], "fastly": ["fastly_purge_write"],

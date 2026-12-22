@@ -282,3 +282,139 @@ def test_a_grant_of_a_whole_github_level_opens_what_it_always_opened(gh):
     said, sent = gh.call("github/write", "create_branch", owner="acme", repo="acme-web", branch="fix")
     assert said is None and gh.tokens()[-1] == {"permissions": OPEN_TOKEN, "repositories": ["acme-infra", "acme-web"]}
     assert gh.events("tool.wrote") == []
+
+
+# ---- jira ------------------------------------------------------------------------------
+
+JIRA = "atlassian_jira_project_write"
+JIRA_READ, JIRA_WRITE = "atlassian_area_jira_read", "atlassian_jira_issues_write"
+# The rules a room sends for the connection: the reads open every tool that is not named, the
+# writing level the four tools that write, and nothing the tools that run any operation by its name.
+JIRA_RULES = {"default": [JIRA_READ, "atlassian_all_read"],
+              "tools": {**dict.fromkeys(("createJiraIssue", "addOrEditJiraIssueComment", "editJiraIssue", "transitionJiraIssue"),
+                                        [JIRA_WRITE]),
+                        "executeWrite": [], "executeDestructive": []}}
+JIRA_SIGN = {"createJiraIssue": {"summary": {"before": "[{agent}] ", "once": True}, "contentFormat": {"value": "markdown"}},
+             "addOrEditJiraIssueComment": {"commentBody": {"before": "{agent}: "}}}
+SITE = "acme.atlassian.net"
+
+
+@pytest.fixture
+def jira(monkeypatch):
+    """Atlassian connected with one account, its rules and its signing, `ledger` reading Jira."""
+    r = Carried(monkeypatch)
+    r.put("atlassian", vendor="atlassian", ceiling=["atlassian_all_read", JIRA_READ],
+          credential={"email": "bot@example.com", "token": "atl-s3cret"}, spec={"tool_rules": JIRA_RULES, "sign": JIRA_SIGN})
+    grant(r.c, "ledger", "atlassian", [JIRA_READ])
+    return r
+
+
+def issue(r, project="OPS", **more):
+    return r.call("atlassian", "createJiraIssue", cloudId=SITE, projectKey=project, issueType="Task", summary="Rotate the key",
+                  **more)
+
+
+def on_issue(r, tool, key, **more):
+    return r.call("atlassian", tool, cloudId=SITE, issueIdOrKey=key, **more)
+
+
+def test_work_on_jira_issues_is_one_change_asked_for_by_project_and_by_what_is_done(jira):
+    (shape,) = jira.c.get("/integrations/atlassian/shapes", headers=OWNER).json()["shapes"]
+    assert (shape["shape"], shape["label"], shape["say"], shape["offered"]) == (
+        JIRA, "Work on the issues of a Jira project", "Work on issues of {project}: {action}", True)
+    project, action = shape["dimensions"]
+    assert {k: project[k] for k in ("name", "required", "values", "max", "pattern", "example")} == {
+        "name": "project", "required": True, "values": "pattern", "max": 3, "pattern": {"regex": "^[A-Z][A-Z0-9_]{1,9}$"},
+        "example": "OPS"}
+    assert (action["values"], action["enum"], action["required"], action["when_absent"]) == (
+        "enum", ["create", "comment", "edit", "transition"], False, "create, comment, edit and transition")
+    # A project is written, not listed; what is done is one of four.
+    values = lambda dimension: jira.c.post("/integrations/atlassian/scope-values", headers=OWNER,
+                                           json={"agent": "ledger", "shape": JIRA, "dimension": dimension})
+    assert values("project").status_code == 422 and "project is written, not picked from a list." in values("project").json()["detail"]
+    assert [v["value"] for v in values("action").json()["values"]] == ["create", "comment", "edit", "transition"]
+    out = jira.check("atlassian", JIRA, {"project": ["OPS"], "action": ["create", "comment"]})
+    assert (out["ok"], out["flags"], out["said"]) == (True, [], "Work on issues of OPS: create and comment")
+    assert [o["line"] for o in out["opens"]] == ["createJiraIssue, with projectKey OPS; parent like OPS-123 when it is given",
+                                                 "addOrEditJiraIssueComment, with issueIdOrKey like OPS-123"]
+    # A key in another form is not a project; a request that names none is flagged and can be filed.
+    for bad in ("ops", "OPS-12", "O"):
+        assert jira.check("atlassian", JIRA, {"project": [bad]})["problems"] == [{"dimension": "project", "sentence": (
+            f"project {bad} cannot be asked for: it is not written the way this change takes it. One looks like OPS")}]
+    assert jira.check("atlassian", JIRA, {"project": ["OPS"], "action": ["delete"]})["problems"][0]["sentence"] == (
+        "action is one of create, comment, edit, transition, not delete")
+    wide = jira.check("atlassian", JIRA, {})
+    assert wide["ok"] and len(wide["opens"]) == 4
+    assert wide["flags"][0]["sentence"] == "no project named: this request is for every project the connection's account can change"
+    # The level that wrote every project is no longer offered.
+    rows = {p["name"]: (p["hidden"], p.get("shape")) for g in jira.c.get("/catalogue/atlassian", headers=OWNER).json()["groups"]
+            for p in g["permissions"]}
+    assert rows[JIRA_WRITE] == (True, None) and rows[JIRA] == (False, True)
+
+
+def test_a_jira_call_is_held_to_the_projects_and_the_actions_that_were_approved_and_is_still_signed(jira):
+    held = jira.approved("atlassian", JIRA, {"project": ["OPS"], "action": ["create", "comment"]})
+    base, may = "ledger may not call {} on atlassian", "this agent may work on issues of OPS: create and comment only"
+    # A new issue in the project: it goes on with the account's sign-in, signed with the agent's name.
+    said, sent = issue(jira, description="The old one leaked.")
+    assert said is None and sent.headers["authorization"].startswith("Basic ")
+    assert json.loads(sent.content)["params"]["arguments"] == {
+        "cloudId": SITE, "projectKey": "OPS", "issueType": "Task", "summary": "[ledger] Rotate the key",
+        "description": "The old one leaked.", "contentFormat": "markdown"}
+    assert jira.events("tool.wrote") == [{"agent": "ledger", "via": "proxy", "integration": "atlassian", "permission": JIRA,
+                                          "tool": "createJiraIssue", "outcome": "ok", "grant": held["id"]}]
+    # One lease, as before: the account is the same one whatever the agent holds.
+    assert [row["permissions"] for row in jira.c.get("/leases", headers=ADMIN).json()["leases"]] == [[JIRA_READ, JIRA]]
+    # Another project, no project, and a project that is not text.
+    create = base.format("createJiraIssue")
+    assert issue(jira, "SEC")[0] == f"{create} with projectKey SEC: {may}; its owner can ask for more"
+    assert jira.call("atlassian", "createJiraIssue", cloudId=SITE, summary="x")[0] == f"{create} without projectKey, as text: {may}"
+    assert issue(jira, ["OPS"])[0] == f"{create} without projectKey, as text: {may}"
+    # A parent, when one is named, is an issue of an approved project.
+    assert issue(jira, parent="OPS-7")[0] is None
+    assert issue(jira, parent="SEC-7")[0] == (f"{create} with parent SEC-7: {may}; a parent is named by its key, as in OPS-123, and "
+                                              "is an issue of a project that was approved")
+    # A comment names its issue by its key: the key of another project, the issue's number and a link are not held.
+    comment_on = base.format("addOrEditJiraIssueComment")
+    key = "an issue is named by its key, as in OPS-123: its number alone or a link cannot be held to a project"
+    said, sent = on_issue(jira, "addOrEditJiraIssueComment", "OPS-12", commentBody="Done.")
+    assert said is None and json.loads(sent.content)["params"]["arguments"]["commentBody"] == "ledger: Done."
+    for bad in ("SEC-12", "10042", f"https://{SITE}/browse/OPS-12", "OPS-12/comment", "ops-12", "OPS-0", " OPS-12"):
+        assert on_issue(jira, "addOrEditJiraIssueComment", bad, commentBody="x")[0] == (
+            f"{comment_on} with issueIdOrKey {bad}: {may}; {key}"), bad
+    assert jira.call("atlassian", "addOrEditJiraIssueComment", cloudId=SITE, commentBody="x")[0] == (
+        f"{comment_on} without issueIdOrKey, as text: {may}")
+    # What was not asked for is not open: editing and moving an issue, in the project or out of it.
+    for tool in ("editJiraIssue", "transitionJiraIssue"):
+        assert on_issue(jira, tool, "OPS-12")[0] == f"{base.format(tool)}: {may}; its owner can ask for more"
+    # A tool the connection's rules name for nobody stays closed, and a read is carried as it was.
+    assert jira.call("atlassian", "executeWrite", name="createIssue", cloudId=SITE, inputs={})[0] == base.format("executeWrite")
+    assert jira.call("atlassian", "getJiraIssue", cloudId=SITE, issueIdOrKey="SEC-1")[0] is None
+    assert [e["tool"] for e in jira.events("tool.wrote")] == ["createJiraIssue", "createJiraIssue", "addOrEditJiraIssueComment"]
+    # A second grant opens the rest for the same project, and each call is made under the grant that opens it.
+    more = jira.approved("atlassian", JIRA, {"project": ["OPS", "WEB"], "action": ["edit", "transition"]})
+    assert on_issue(jira, "transitionJiraIssue", "WEB-3", targetStatus={"name": "Done"})[0] is None
+    assert jira.events("tool.wrote")[-1]["grant"] == more["id"]
+    assert on_issue(jira, "addOrEditJiraIssueComment", "WEB-3", commentBody="x")[0].startswith(f"{comment_on} with issueIdOrKey WEB-3")
+    # Taken back, it closes on the next call; the first grant still opens what it opened.
+    assert jira.c.delete(f"/grants/{more['id']}", headers=ADMIN).status_code == 200
+    assert on_issue(jira, "transitionJiraIssue", "WEB-3")[0] == f"{base.format('transitionJiraIssue')}: {may}; its owner can ask for more"
+    assert issue(jira)[0] is None
+
+
+def test_the_jira_level_that_wrote_every_project_still_does_for_a_grant_that_names_it(jira):
+    jira.put("atlassian", vendor="atlassian", ceiling=["atlassian_all_read", JIRA_READ, JIRA_WRITE],
+             spec={"tool_rules": JIRA_RULES, "sign": JIRA_SIGN})
+    create = "ledger may not call createJiraIssue on atlassian"
+    # No scope and no level: the sentence names what its owner can ask for.
+    assert issue(jira)[0] == f"{create}: no approved change opens it; its owner can ask for Work on the issues of a Jira project"
+    grant(jira.c, "ledger", "atlassian", [JIRA_WRITE])
+    for project in ("OPS", "SEC"):
+        said, sent = issue(jira, project)
+        assert said is None and json.loads(sent.content)["params"]["arguments"]["summary"] == "[ledger] Rotate the key"
+    assert on_issue(jira, "editJiraIssue", "10042")[0] is None
+    assert jira.events("tool.wrote") == [] and len(jira.events("tool.called")) == 4
+    # A connection with no rules yet opens no tool, under a level or under a scope.
+    jira.put("atlassian", vendor="atlassian", ceiling=["atlassian_all_read", JIRA_READ, JIRA_WRITE], spec={})
+    jira.approved("atlassian", JIRA, {"project": ["OPS"]})
+    assert issue(jira)[0] == "atlassian has no tool rules yet, so ledger may not call createJiraIssue on it"
