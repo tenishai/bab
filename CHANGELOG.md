@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.56] - 2026-12-23
+
 Write access is asked for by choice or through an assistant, per vendor and per
 connection. No setting has to change to upgrade. What to know before it:
 
