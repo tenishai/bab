@@ -204,7 +204,7 @@ def test_a_call_outside_the_scope_is_answered_in_a_sentence_and_github_is_asked_
     # The other change, which no scope of the agent's opens, and a change asked for on the lane that reads.
     assert gh.call("github/write", "create_branch", owner="acme", repo="acme-infra", branch="fix")[0] == (
         "ledger may not call create_branch on github: no approved change opens it; its owner can ask for Open pull requests "
-        "in a repository")
+        "in a repository, or for github_pulls_write whole")
     assert comment(gh, at="github")[0] == f"{base} here: a change is made on the lane that writes"
     # A call under a scope is sent by itself; beside a method that calls no tool it goes on.
     one = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "add_issue_comment", "arguments": {
@@ -243,7 +243,7 @@ def test_scopes_are_read_for_every_call_so_a_grant_that_ended_opens_nothing_and_
     gh.clock["now"] += timedelta(minutes=2)
     assert comment(gh, repo="acme-web")[0] == (
         "ledger may not call add_issue_comment on github: no approved change opens it; its owner can ask for Review pull "
-        "requests in a repository")
+        "requests in a repository, or for github_pulls_review and github_pulls_write whole")
     assert len(gh.tokens()) == made and sent is not None
 
 
@@ -367,10 +367,10 @@ def test_work_on_jira_issues_is_one_change_asked_for_by_project_and_by_what_is_d
     wide = jira.check("atlassian", JIRA, {})
     assert wide["ok"] and len(wide["opens"]) == 4
     assert wide["flags"][0]["sentence"] == "no project named: this request is for every project the connection's account can change"
-    # The level that wrote every project is no longer offered.
+    # The level that writes every project is in the catalogue beside it, and not hidden there.
     rows = {p["name"]: (p["hidden"], p.get("shape")) for g in jira.c.get("/catalogue/atlassian", headers=OWNER).json()["groups"]
             for p in g["permissions"]}
-    assert rows[JIRA_WRITE] == (True, None) and rows[JIRA] == (False, True)
+    assert rows[JIRA_WRITE] == (False, None) and rows[JIRA] == (False, True)
 
 
 def test_a_jira_call_is_held_to_the_projects_and_the_actions_that_were_approved_and_is_still_signed(jira):

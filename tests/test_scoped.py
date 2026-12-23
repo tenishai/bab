@@ -131,7 +131,7 @@ def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_ea
     # The catalogue marks it, so a picker of permissions leaves it out; no other row carries the key.
     rows = [p for g in r.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]]
     assert [(p["name"], p["hidden"], p.get("shape")) for p in rows] == [
-        (READ, False, None), (WRITE, True, None), (SHEET, False, True), (DOC_WRITE, False, True), (CREATE, False, True),
+        (READ, False, None), (WRITE, False, None), (SHEET, False, True), (DOC_WRITE, False, True), (CREATE, False, True),
         (CUSTOM, False, True)]
     # Nothing was asked of Google to say it, and it is the console's to read, not an agent's.
     assert r.google.sent == [] and r.c.get("/integrations/workspace/shapes").status_code == 401
@@ -140,7 +140,7 @@ def test_a_connection_made_for_reading_takes_its_vendors_shapes_and_says_what_ea
     assert r.c.put("/integrations/datadog", json={"vendor": "datadog", "spec": {}, "ceiling": ["datadog_logs_read"]},
                    headers=ADMIN).status_code == 200
     assert r.c.get("/integrations/datadog/shapes", headers=OWNER).json() == {
-        "integration": "datadog", "vendor": "datadog", "shapes": [],
+        "integration": "datadog", "vendor": "datadog", "write": "choice", "shapes": [],
         "why_not": "Datadog has no change that can be asked for this way yet"}
     assert r.c.put("/integrations/empty", json={"vendor": "gworkspace", "spec": {}, "ceiling": []}, headers=ADMIN).status_code == 200
     closed = r.c.get("/integrations/empty/shapes", headers=OWNER).json()["shapes"][0]
@@ -551,7 +551,7 @@ def test_a_change_goes_to_the_spreadsheet_that_was_approved_and_to_no_other(r, c
     assert r.events("tool.refused")[-1] == {"agent": "ledger", "toolset": "gworkspace", "tool": "write",
                                             "integration": "workspace", "reason": outside(FORECAST, may, "POST")}
     # What the shape does not hold, it does not open: a Doc, a new file, a sheet's structure.
-    assert "is opened by gworkspace_doc_write, which you do not hold on workspace" in r.said(
+    assert "is opened by gworkspace_files_write or gworkspace_doc_write, and you hold none of them on workspace" in r.said(
         "write", {"service": "docs", "method": "POST", "path": f"documents/{BUDGET}:batchUpdate", "body": {"requests": []}})
     assert "no permission in the room allows POST" in r.said(
         "write", {"service": "sheets", "method": "POST", "path": f"spreadsheets/{BUDGET}:batchUpdate", "body": {"requests": []}})
@@ -632,8 +632,9 @@ def test_revoking_one_grant_of_a_shape_leaves_the_other_working(r, monkeypatch):
     assert change(r, FORECAST) == (False, {"done": True, "status": 200}) and len(r.leases()) == leases
     assert r.c.delete(f"/grants/{forecast['id']}", headers=ADMIN).status_code == 200
     monkeypatch.setattr(tools, "RECHECK_SECONDS", 0)
-    lacking = (f"sheets PUT spreadsheets/{FORECAST}/values/{{text}} is opened by gworkspace_sheet_write, which you do not "
-               "hold on workspace; its owner can ask for it")
+    # Write is asked for by choice on Workspace: the sentence names the whole permission and the change.
+    lacking = (f"sheets PUT spreadsheets/{FORECAST}/values/{{text}} is opened by gworkspace_files_write or "
+               "gworkspace_sheet_write, and you hold none of them on workspace; its owner can ask for it")
     assert change(r, FORECAST) == (True, lacking)
     assert len(r.events("tool.wrote")) == 4
 
@@ -660,7 +661,7 @@ def test_a_scope_that_ran_out_opens_nothing_while_the_tuple_stands_and_a_lease_u
     assert [w["status"] for w in r.events("tool.wrote")] == [200] * 3
     # Both run out: the store says no, and the agent is told it holds nothing that changes a sheet.
     r.clock["now"] = T0 + datetime.timedelta(days=3, minutes=1)
-    assert "is opened by gworkspace_sheet_write, which you do not hold on workspace" in change(r, FORECAST)[1]
+    assert "is opened by gworkspace_files_write or gworkspace_sheet_write, and you hold none of them on workspace" in change(r, FORECAST)[1]
 
 
 def test_a_shape_with_no_scope_in_force_opens_nothing_whatever_the_store_says(r):
@@ -669,7 +670,7 @@ def test_a_shape_with_no_scope_in_force_opens_nothing_whatever_the_store_says(r)
 
     # The store says the agent holds the shape, and the ledger has no grant of it: nothing is held.
     r.store.write([Tuple("agent:ledger", SHEET, "integration:workspace")])
-    assert "is opened by gworkspace_sheet_write, which you do not hold on workspace" in change(r)[1]
+    assert "is opened by gworkspace_files_write or gworkspace_sheet_write, and you hold none of them on workspace" in change(r)[1]
     # A row that names the shape with no scope is not a scope: it opens nothing, and is not leased.
     with r.ledger.session() as s:
         s.add(GrantRow(agent="ledger", integration="workspace", permission=SHEET, granted_by="kyle@example.com",
@@ -710,9 +711,9 @@ def test_a_grant_made_before_shapes_changes_what_it_always_changed(monkeypatch):
     assert {e["permission"] for e in w.events("tool.wrote")} == {WRITE}
     grant = w.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]
     assert (grant["permission"], grant["expires_at"]) == (WRITE, "2026-11-26T12:00:00Z") and "kind" not in grant
-    # It is no longer offered, and is asked for and approved as it always was by a room that still names it.
+    # It is offered again on a connection where write is asked for by choice, as Workspace's is.
     assert next(p for g in w.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]
-                if p["name"] == WRITE)["hidden"] is True
+                if p["name"] == WRITE)["hidden"] is False
     # Held beside a scope, the level allows what the scope does not, and a change the scope holds is the scope's.
     scoped = approved(w, {"spreadsheet": [BUDGET], "range": "Totals"})
     assert change(w, FORECAST, "Notes!A1")[0] is False and w.events("tool.wrote")[-1]["permission"] == WRITE

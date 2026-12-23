@@ -32,7 +32,7 @@ from sqlalchemy.orm import object_session
 from starlette.background import BackgroundTask
 
 from bab import carried, ceiling, grants, shapes
-from bab.catalogue import Catalogue
+from bab.catalogue import WRITE_WAYS, Catalogue
 from bab.door import Door, Verdict, rfc3339
 from bab.service.identity import Caller, ConsoleAuth, IdentityError
 from bab.service.ledger import (
@@ -346,13 +346,17 @@ class RulesBody(BaseModel):
     (`tool_rules`) and which fields of which tools the carrier signs (`sign`). One given as
     null, or left out, is one the connection no longer has. `tools` is the list of tools
     its server offers (`{read, write}`): given, it replaces the list kept; given as null,
-    the list is removed; left out, the list stays as it is."""
+    the list is removed; left out, the list stays as it is. `write` is how write access is
+    asked for on the connection (`choice` or `assistant`), on the same three terms: given,
+    it is the connection's own; given as null, the connection goes back to its vendor's
+    default; left out, it stays as it is."""
 
     # Any shape is taken here: the checks a connection's save runs answer a wrong one in a
     # sentence.
     tool_rules: Any = None
     sign: Any = None
     tools: Any = None
+    write: Any = None
 
 
 class TopologyBody(BaseModel):
@@ -831,6 +835,45 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     def with_set(spec: dict | None, pick: dict) -> dict:
         """`spec` with its repository set replaced by `pick`: a list, or every repository."""
         return {**{k: v for k, v in (spec or {}).items() if k not in ("repositories", ALL_REPOSITORIES)}, **pick}
+
+    def write_or_422(spec: dict) -> None:
+        """A connection's `write`, when it says one: how write access is asked for there,
+        one of `WRITE_WAYS`, or null for the vendor's default. The sentence repeats nothing
+        that was typed."""
+        if spec.get("write") is not None and spec["write"] not in WRITE_WAYS:
+            raise HTTPException(422, "write is choice or assistant, or null for the vendor's default: choice offers "
+                                     "the vendor's whole write permissions to pick from, assistant has write asked "
+                                     "for one change at a time")
+
+    def write_set(spec: dict | None) -> str | None:
+        """What a connection itself says of how write is asked for there, or None when it
+        leaves that to its vendor."""
+        said = (spec or {}).get("write")
+        return said if said in WRITE_WAYS else None
+
+    def write_on(vendor: str, spec: dict | None, parent_spec: dict | None = None) -> str:
+        """How write is asked for on a connection, `choice` or `assistant`: what it says
+        itself, else what the connection it hangs under says (an account under its
+        organization, an agent's repository set under its connection), else its vendor's
+        default; and `choice` whatever is said for a vendor with no change to ask for
+        (`Catalogue.write_of`, the one place that is decided)."""
+        return cat.write_of(vendor, write_set(spec), write_set(parent_spec))
+
+    def write_of_row(s, row: Integration) -> str:
+        parent = s.get(Integration, row.parent) if row.parent else None
+        return write_on(row.vendor, row.spec, parent.spec if parent is not None else None)
+
+    def as_a_change(integration: str, vendor: str, names: list[str]) -> str:
+        """The sentence a request for a whole write permission is refused with on a
+        connection where write is asked for one change at a time: it names the changes
+        that can be asked for there, and where they are listed."""
+        changes = [a.label or a.name for a in cat.shapes_for(vendor)]
+        changes = changes[0] if len(changes) == 1 else f"{', '.join(changes[:-1])} or {changes[-1]}"
+        whole = shapes._and([getattr(cat.action(n), "label", "") or n for n in names])
+        return (f"{whole} {'is' if len(names) == 1 else 'are'} not granted whole on {integration}: write there is "
+                f"asked for as a change, one scope at a time. Ask for {changes} with scope; "
+                f"GET /integrations/{integration}/shapes says what each one names, and POST /requests/check what a "
+                "scope would open before it is filed")
 
     def beyond_read(names) -> list[str]:
         """Of these permissions, the ones that are more than Read: none may reach every repository."""
@@ -1678,12 +1721,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             log.warning("%d change(s) %s made through a carried server were not put on record: %s", len(rows), agent,
                         exc.__class__.__name__)
 
-    def carried_live(agent: str, integration: str) -> tuple[str, dict[str, list[dict]], bool]:
+    def carried_live(agent: str, integration: str) -> tuple[str, dict[str, list[dict]], bool, str]:
         """What `agent` holds of the carrier's write shapes on a carried connection, read
         from the ledger now: the row its grants are on (the connection, or the one child
         under it the agent holds, as a lease lands on it), the scoped grants in force
-        there by permission (`Ledger.live_scopes`), and whether it holds anything else
-        there. One read each time it is asked: nothing remembers the answer."""
+        there by permission (`Ledger.live_scopes`), whether it holds anything else
+        there, and how write access is asked for on that row (`write_on`). One read each
+        time it is asked: nothing remembers the answer."""
         cutoff = rfc3339(settings.now())
         with ledger.session() as s:
             integ = s.get(Integration, integration)
@@ -1692,12 +1736,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             except HTTPException:
                 integ = None  # more than one child: the lease says so
             if integ is None:
-                return integration, {}, True
+                return integration, {}, True, "choice"
+            way = write_of_row(s, integ)
             live = {name: rows for name, rows in ledger.live_scopes(s, agent, integ.id, cutoff).items()
                     if getattr(getattr(cat.action(name), "shape", None), "family", None) == carried.NAME}
             other = any(not isinstance(g.scope, dict) and cat.action(g.permission) is not None
                         and not (g.expires_at and g.expires_at <= cutoff) for g in ledger.active_grants(s, agent, integ.id))
-            return integ.id, live, other
+            return integ.id, live, other, way
 
     # ---- routes ------------------------------------------------------------
 
@@ -1716,7 +1761,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             for a in cat.for_vendor(name):
                 tiers[a.tier] = tiers.get(a.tier, 0) + 1
             out.append({"vendor": name, "kind": v.kind, "label": v.label, "account": v.account or None,
-                        "permissions": tiers})
+                        # How write is asked for on a connection of the vendor that does not say.
+                        "write": cat.write_of(name), "permissions": tiers})
         return {"vendors": out}
 
     @app.get("/catalogue/{vendor}")
@@ -1737,6 +1783,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             raise HTTPException(404, f"the catalogue has no permissions for {vendor!r}")
         v = cat.vendor(vendor)
         return {"vendor": vendor, "kind": v.kind, "label": v.label, "account": v.account or None,
+                # How write is asked for on a connection of the vendor that does not say. Which
+                # whole write permissions one connection leaves out is on its own row
+                # (`GET /integrations`: `write`, `not_offered`), since it is the connection's to say.
+                "write": cat.write_of(vendor),
                 "groups": [{"name": g, "permissions": ps} for g, ps in groups.items()],
                 "tiers": [{"name": t.name, "lease_seconds": t.lease_seconds, "validity_days": t.validity_days}
                           for t in cat.tiers]}
@@ -1774,7 +1824,14 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         (`sign_or_422`, `carry`), on the same terms. The room replaces the two by themselves
         with `PUT /integrations/{id}/rules`.
         `spec.tools` is what the connection's server offers, as the room read it (`read`,
-        `write`: `tools_or_422`): a change that names its tools is picked from `write`."""
+        `write`: `tools_or_422`): a change that names its tools is picked from `write`.
+        `spec.write` is how write access is asked for on the connection, `choice` or
+        `assistant` (`write_or_422`, `write_on`). Unlike the rest of the spec it is not lost
+        by a save that leaves it out: given, it is the connection's own; null, the
+        connection goes back to its vendor's default; left out, it stays as it was, so a
+        save that describes the connection again does not undo what an admin chose. It
+        changes no credential and no ceiling. The answer says `write` (what holds there) and
+        `write_set` (the connection's own word, or null)."""
         acts = permissions_or_422(body.ceiling, body.vendor)
         names = [a.name for a in acts]
         if names:
@@ -1794,6 +1851,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         tool_rules_or_422(body.spec, body.vendor)
         sign_or_422(body.spec)
         tools_or_422(body.spec)
+        write_or_422(body.spec)
         now = settings.now()
         stale: set[tuple[str, str]] = set()
         remade = False
@@ -1842,6 +1900,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             kept = keep_credential(integration, body)
             row = s.get(Integration, integration)
             spec = body.spec if picked is None else picked
+            if picked is None:
+                # How write is asked for: said, it is the connection's own; null, it is the
+                # vendor's again; left out, what the row said stays.
+                kept_way = write_set(row.spec) if row is not None and "write" not in body.spec else None
+                spec = {k: v for k, v in body.spec.items() if k != "write" or v is not None}
+                spec |= {"write": kept_way} if kept_way else {}
             if row is None:
                 row = Integration(id=integration, vendor=body.vendor, created_at=now)
                 s.add(row)
@@ -1868,8 +1932,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 store.write(tuples)
             except StoreError as exc:
                 raise HTTPException(503, f"the store cannot answer: {exc}") from exc
+            way, way_set = write_of_row(s, row), write_set(row.spec)
             ledger.event(s, now, "integration.put", caller.actor, integration=integration, vendor=body.vendor,
-                         ceiling=len(names), teams=len(teams), **({"credential": "kept"} if kept else {}))
+                         ceiling=len(names), teams=len(teams), **({"credential": "kept"} if kept else {}),
+                         **({"write": way_set} if way_set else {}))
             s.commit()
         forget_live(stale)
         if kept or remade:
@@ -1879,7 +1945,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             minter.settled(integration, spec)
         return {"integration": integration, "vendor": body.vendor, "ceiling": names, "teams": teams,
                 "parent": body.parent, "kind": row.kind, "all_repositories": every_repository(row.spec),
-                "credential_kept": kept}
+                "credential_kept": kept, "write": way, "write_set": way_set}
 
     @app.put("/integrations/{integration}/rules")
     def put_integration_rules(integration: str, body: RulesBody, caller: Console):
@@ -1890,7 +1956,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         picked from), rides the same route so a room can send it for a server connected
         before there was one: it is checked as the save checks it, replaces the list kept
         when it is given, removes it when it is given as null, and leaves it as it is when
-        it is left out, so a caller that sends rules alone changes no list. Every other spec key, the ceiling,
+        it is left out, so a caller that sends rules alone changes no list. `write`, how write
+        access is asked for on the connection (`choice` or `assistant`), rides it on the same
+        three terms: given, it is the connection's own; null, the connection goes back to
+        its vendor's default; left out, it stays as it is. Any other value is 422 with a
+        sentence. The answer says `write` (what holds there now) and `write_set` (the
+        connection's own word, or null). Every other spec key, the ceiling,
         the parent and a kept credential stay as they are, and so does every lease in hand:
         the credential is the same one. Which tools a room's agents reach, and how the room
         signs what they write, is the room's own fact, like the topology: the console token is
@@ -1899,17 +1970,21 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         given = {k: v for k, v in (("tool_rules", body.tool_rules), ("sign", body.sign)) if v is not None}
         lists = "tools" in body.model_fields_set  # said at all: a list to keep, or null to remove the one kept
         listed = {"tools": body.tools} if lists and body.tools is not None else {}
+        ways = "write" in body.model_fields_set  # said at all: the connection's own way, or null for the vendor's
+        way_said = {"write": body.write} if ways and body.write is not None else {}
         now = settings.now()
         with ledger.session() as s:
             row = integration_or_404(s, integration)
             tool_rules_or_422(given, row.vendor)
             sign_or_422(given)
             tools_or_422(listed)
+            write_or_422(way_said)
             vendor = row.vendor
-            replaced = ("tool_rules", "sign", *(("tools",) if lists else ()))
-            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in replaced} | given | listed
+            replaced = ("tool_rules", "sign", *(("tools",) if lists else ()), *(("write",) if ways else ()))
+            row.spec = {k: v for k, v in (row.spec or {}).items() if k not in replaced} | given | listed | way_said
             row.updated_at = now
             kept = row.spec.get("tools")
+            way, way_set = write_of_row(s, row), write_set(row.spec)
 
             def tools_named(names) -> list[str]:
                 return sorted(t[:64] for t in names)[:RULES_EVENT_TOOLS]
@@ -1921,10 +1996,12 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                          sign=tools_named(given["sign"]) if "sign" in given else None,
                          # How many tools the list now names of each kind, when this call said the list.
                          **({"tools": {kind: len(names) for kind, names in (listed.get("tools") or {}).items()}}
-                            if lists else {}))
+                            if lists else {}),
+                         # How write is asked for there, when this call said it: None is the vendor's default again.
+                         **({"write": way_set} if ways else {}))
             s.commit()
         return {"integration": integration, "vendor": vendor, "tool_rules": given.get("tool_rules"), "sign": given.get("sign"),
-                "tools": kept}
+                "tools": kept, "write": way, "write_set": way_set}
 
     @app.put("/reviewers")
     def put_reviewers(body: ReviewersBody, caller: Console):
@@ -2214,9 +2291,22 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         account under its organization, a repository set under its connection) names its `parent`
         and is kind `account`; a console lists it under that parent. A row's `tool_rules`,
         `sign` and `tools` (the tools its server offers, names and descriptions as kept) are
-        listed as they were saved, null for a row without."""
+        listed as they were saved, null for a row without.
+
+        `write` is how write access is asked for on the row, `choice` or `assistant`
+        (`write_on`: its own word, else its parent's, else its vendor's default, and `choice`
+        for a vendor with no change to ask for); `write_set` is the row's own word, null
+        when it leaves that to its vendor. `not_offered` names the vendor's permissions a
+        page does not offer on this row because of it: every whole write permission on an
+        `assistant` row, none on a `choice` one. It is beside `ceiling` because it is read
+        with it, and it is apart from the catalogue's `hidden`, which is the same on every
+        connection."""
         with ledger.session() as s:
             rows = list(s.scalars(select(Integration).order_by(Integration.id)))
+        specs = {r.id: r.spec for r in rows}
+
+        def write(row: Integration) -> str:
+            return write_on(row.vendor, row.spec, specs.get(row.parent) if row.parent else None)
 
         def credential_kept(row: Integration) -> bool | None:
             has = getattr(minters.get(row.vendor), "has_credential", None)
@@ -2252,6 +2342,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                                   # The tools its server offers, as the room sent them: what the
                                   # service holds for a change that names its tools.
                                   "tools": (r.spec or {}).get("tools"),
+                                  # How write is asked for there, the row's own word on it, and
+                                  # the whole write permissions a page leaves out because of it.
+                                  "write": write(r), "write_set": write_set(r.spec),
+                                  "not_offered": list(cat.not_offered(r.vendor, write(r))),
                                   "created_at": r.created_at.isoformat(), "updated_at": r.updated_at.isoformat()}
                                  for r in rows]}
 
@@ -2360,6 +2454,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         the scope's own values, the dimension that names them (`tools_named_by`). A vendor
         with no shape answers an empty list and says so in `why_not`.
 
+        `write` says how write access is asked for on the connection, `choice` or
+        `assistant` (`write_on`). The shapes are offered either way: on a `choice`
+        connection a whole write permission can be asked for too, and the narrower way
+        is still here.
+
         With `agent`, a shape that is asked for on an agent's own set and not on this
         connection (a GitHub connection, which keeps no set of repositories) names that
         agent's own set: the row and the answer carry its id as `ask_on`, null when the
@@ -2369,6 +2468,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         with ledger.session() as s:
             integ = integration_or_404(s, integration)
             vendor, kind, held = integ.vendor, integ.kind, list(integ.ceiling or [])
+            way = write_of_row(s, integ)
             mint_spec = mint_spec_of(s, integ)
             # The agent's own set under this connection, as the room names one: `<connection>-<agent>`.
             own = s.get(Integration, f"{integration}-{asked_for}") if asked_for else None
@@ -2402,7 +2502,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             out.append({**shapes.described(action), "family": action.shape.family, **marks, "offered": why is None,
                         "why_not": why, **({"ask_on": own_set} if action.name in elsewhere else {})})
         out.sort(key=lambda row: bool(row.get("custom")))
-        return {"integration": integration, "vendor": vendor, "shapes": out,
+        return {"integration": integration, "vendor": vendor, "write": way, "shapes": out,
                 "why_not": None if found else f"{label} has no change that can be asked for this way yet",
                 **({"ask_on": own_set if elsewhere else None} if asked_for else {})}
 
@@ -2479,7 +2579,13 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         shape, and `shapes.check` decides whether it is filed, as `POST /requests/check`
         answers beforehand. What is not a real request is 422 with the first problem's
         sentence; a scope that is wider than it needs to be is filed with its flags. A
-        write shape asked for with no scope is 422 with a sentence that names the scoped way."""
+        write shape asked for with no scope is 422 with a sentence that names the scoped way.
+
+        A whole write permission (above the read tier, with no shape) is asked for here as
+        any permission is on a connection where write is asked for by choice. On one where
+        it is asked for through an assistant (`write_on`) it is 422 with a sentence that
+        names the changes to ask for instead (`as_a_change`), and nothing is filed. A grant
+        that names such a permission is not touched by either: it works to its own end."""
         now = settings.now()
         with ledger.session() as s:
             # Locked, as a pick is: the set cannot become every repository between this read and the commit.
@@ -2508,6 +2614,11 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 raise HTTPException(422, f"{whole.label or whole.name} is granted for a scope and never whole: ask "
                                          f"for it with scope, naming {', '.join(d.name for d in whole.shape.dimensions)}"
                                          "; POST /requests/check says what a scope would open before it is filed")
+            if write_of_row(s, integ) == "assistant":
+                # Write is asked for one change at a time here: no whole write permission is filed.
+                unoffered = [a.name for a in acts if a.name in cat.not_offered(integ.vendor, "assistant")]
+                if unoffered:
+                    raise HTTPException(422, as_a_change(body.integration, integ.vendor, unoffered))
             over = beyond_read(a.name for a in acts) if every_repository(integ.spec) else []
             if over:
                 raise HTTPException(409, f"{EVERY} is for Read alone: {', '.join(over)} needs a picked set of repositories")
@@ -3139,7 +3250,7 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
             # The vendor's write shapes that the carrier holds, and what the agent holds of
             # them here, read from the ledger for this call and for no other.
             offered = tuple(a for a in cat.shapes_for(vendor) if a.shape.family == carried.NAME)
-            on, live, other = carried_live(agent, integration) if offered else (integration, {}, True)
+            on, live, other, way = carried_live(agent, integration) if offered else (integration, {}, True, "choice")
             known["on"] = on
             made_for = sorted(name for name in live if cat.action(name).shape.bind.get("credential"))
             if made_for and not other:
@@ -3168,7 +3279,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                 reads = tuple(name for tool in (listed.get("read") if isinstance(listed.get("read"), list) else [])
                               if isinstance(name := tool.get("name") if isinstance(tool, dict) else tool, str))
                 scoped = carried.Held(offered, live, held, agent, integration,
-                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES, reads=reads)
+                                      writes=lane == MCP_WRITE_LANE or vendor not in MCP_LANES, reads=reads,
+                                      choice=way == "choice")
             ruled = True
             if "tool_rules" in spec:
                 rules = spec["tool_rules"] if isinstance(spec["tool_rules"], dict) else {}

@@ -433,7 +433,9 @@ class Held:
     grants in force by permission, each `{grant, scope}` (`Ledger.live_scopes`), `held`
     the permissions the agent holds whole there. `writes` False is a lane that changes
     nothing, on which no scope opens a tool. `reads` is the tools the connection itself
-    lists as reading only (`spec.tools.read`), by name."""
+    lists as reading only (`spec.tools.read`), by name. `choice` is whether write access
+    is asked for by choice on the connection (`Catalogue.write_of`): a sentence that says
+    what an owner can ask for then names the whole permission beside the change."""
 
     actions: tuple
     live: dict[str, list[dict]]
@@ -443,6 +445,7 @@ class Held:
     writes: bool = True
     reads: tuple[str, ...] = ()
     opened: list[Opened | None] = field(default_factory=list)
+    choice: bool = False
 
     def _docs(self, action) -> list[dict]:
         return [row.get("scope") or {} for row in self.live.get(action.name, [])]
@@ -488,7 +491,11 @@ class Held:
             # A server whose tools the catalogue cannot know: nothing says this tool is one a change opens.
             if all(a.shape.bind["named_by"] for a in naming):
                 return base
-            return f"{base}: no approved change opens it; its owner can ask for {labels}"
+            # Where write is asked for by choice, the permission that opens the tool whole is
+            # the other way to it, and is named beside the change.
+            wholes = list(dict.fromkeys(name for a in naming for name in a.shape.bind.get("whole", ()))) if self.choice else []
+            return (f"{base}: no approved change opens it; its owner can ask for {labels}"
+                    + (f", or for {shapes._and(wholes)} whole" if wholes else ""))
         may = ", or ".join(shapes.may(a.shape, self._docs(a)) for a in naming if self._docs(a))
         miss = next((m for m in misses if m.how != "when"), misses[0])
         if miss.how == "absent":

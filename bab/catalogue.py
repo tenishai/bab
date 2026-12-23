@@ -67,6 +67,12 @@ class Action:
 
 
 VENDOR_KINDS = ("cloud", "service")
+# How write access is asked for on a vendor's connections (`vendors.<name>.write`, and a
+# connection's own `spec.write`). `choice`: the vendor's whole write permissions are offered
+# and asked for as ordinary permissions, ticked, reviewed and granted whole. `assistant`:
+# write is asked for one change at a time, by its scope (the vendor's write shapes), and
+# the whole write permissions are not offered. A catalogue that does not say is `choice`.
+WRITE_WAYS = ("choice", "assistant")
 
 # ---- a vendor's API, said as data (`vendors.<name>.rest`) --------------------------
 # How a token is sent: `Authorization: <scheme> <token>`. A closed set.
@@ -264,6 +270,9 @@ class Vendor:
     # shows either.
     rest: dict = field(default_factory=dict)
     api: Api | None = None
+    # How write is asked for on this vendor's connections unless one says otherwise: one of
+    # `WRITE_WAYS`. What holds on a connection is `Catalogue.write_of`, never this alone.
+    write: str = "choice"
 
 
 @dataclass(frozen=True)
@@ -293,6 +302,30 @@ class Catalogue:
     def shapes_for(self, vendor: str) -> tuple[Action, ...]:
         """The vendor's write shapes: the permissions that are granted for a scope and never whole."""
         return tuple(a for a in self.actions if a.vendor == vendor and a.shape is not None)
+
+    def whole_writes(self, vendor: str) -> tuple[Action, ...]:
+        """The vendor's whole write permissions: each one above the read tier that carries
+        no shape, so it is granted whole or not at all."""
+        return tuple(a for a in self.actions if a.vendor == vendor and a.tier != "read" and a.shape is None)
+
+    def write_of(self, vendor: str, *said) -> str:
+        """How write is asked for on one connection of `vendor`, `choice` or `assistant`:
+        the one place the effective value is computed. `said` is what the connection says,
+        its own `spec.write` first and then its parent's; the first of them that is one of
+        `WRITE_WAYS` is taken, and with none the vendor's own default.
+
+        A vendor with no shape is always `choice`, whatever its entry or a connection
+        says: `assistant` with no change to ask for would leave no way to get write access."""
+        if not self.shapes_for(vendor):
+            return "choice"
+        return next((way for way in said if way in WRITE_WAYS), self.vendor(vendor).write)
+
+    def not_offered(self, vendor: str, write: str) -> tuple[str, ...]:
+        """The vendor's permissions a connection does not offer because of how write is
+        asked for there (`write`, as `write_of` answers): every whole write permission on
+        an `assistant` connection, none on a `choice` one. A permission the catalogue
+        marks `hidden` is not offered anywhere, and says so itself."""
+        return tuple(a.name for a in self.whole_writes(vendor)) if write == "assistant" else ()
 
     def expanded(self, names) -> tuple[str, ...]:
         """`names` and everything a level among them covers, each once, a level before what
@@ -409,8 +442,11 @@ class Catalogue:
             rest = spec.get("rest") or {}
             if not isinstance(rest, dict):
                 raise CatalogueError(f"vendor {vname!r}: rest must be a mapping")
+            write = spec.get("write", "choice")
+            if write not in WRITE_WAYS:
+                raise CatalogueError(f"vendor {vname!r}: write must be one of {WRITE_WAYS}, got {write!r}")
             vendors.append(Vendor(str(vname), kind, str(spec.get("label") or vname), str(spec.get("account") or ""),
-                                  dict(rest), _api(str(vname), rest) if rest else None))
+                                  dict(rest), _api(str(vname), rest) if rest else None, write))
         log.debug("catalogue: %d levels, %d actions, %d vendors", len(resources), len(actions), len(vendors))
         return cls(resources, tuple(actions), tuple(tiers), tuple(vendors))
 
