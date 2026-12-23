@@ -24,6 +24,17 @@
 # permission is asked about; a grant, a request and a lease keep the level's own name.
 # `hidden: true` marks a permission that is kept for the grants that name it and no longer
 # offered to a person choosing access. Where a vendor has levels, they are its first group.
+#
+# WRITE, BY CHOICE OR THROUGH AN ASSISTANT. A vendor says how write access is asked for on
+# its connections (`vendors.<name>.write`), and a connection may say otherwise (`spec.write`).
+# `choice`: the vendor's whole write permissions (above the read tier, with no shape) are
+# offered and asked for as any permission is, ticked, reviewed and granted whole. That is
+# for a vendor with a few things to change: a custom MCP server, Fastly, Okta. `assistant`:
+# write is asked for one change at a time, by its scope (the write shapes), and the whole
+# write permissions are not offered there. That is for a cloud, where what can be changed
+# is too much to tick. The shapes are offered on every connection that has them, `choice`
+# included: the narrower way is always there. A vendor with no shape is `choice` whatever
+# it says (bab/catalogue.py `Catalogue.write_of`).
 # A level's `description` names every service it covers, by the covered permissions' own
 # `label`: tests/test_catalogue.py holds the text to the data.
 resources: [room, integration]
@@ -34,12 +45,12 @@ tiers:
   destroy: {lease_seconds: 1800, validity_days: 7}
 
 vendors:
-  aws:       {kind: cloud,   label: AWS,       account: account}
-  gcp:       {kind: cloud,   label: Google Cloud, account: project}
-  azure:     {kind: cloud,   label: Azure,     account: subscription}
-  datadog:   {kind: service, label: Datadog}
-  atlassian: {kind: service, label: Atlassian}
-  github:    {kind: service, label: GitHub}
+  aws:       {kind: cloud,   label: AWS,       account: account, write: assistant}
+  gcp:       {kind: cloud,   label: Google Cloud, account: project, write: assistant}
+  azure:     {kind: cloud,   label: Azure,     account: subscription, write: assistant}
+  datadog:   {kind: service, label: Datadog, write: choice}
+  atlassian: {kind: service, label: Atlassian, write: choice}
+  github:    {kind: service, label: GitHub, write: choice}
   # Okta is data alone: `rest` says what its API is like, and the okta permissions below say
   # what each opens. bab's `okta` toolset is made from the two (bab/service/rest.py), with
   # no code that is Okta's. A connection is the org's host (`domain`, e.g. acme.okta.com)
@@ -47,6 +58,7 @@ vendors:
   okta:
     kind: service
     label: Okta
+    write: choice
     rest:
       scope: "okta:read"
       write_scope: "okta:write"
@@ -69,6 +81,7 @@ vendors:
   gworkspace:
     kind: service
     label: Google Workspace
+    write: choice
     rest:
       scope: "gworkspace:read"
       write_scope: "gworkspace:write"
@@ -91,6 +104,7 @@ vendors:
   fastly:
     kind: service
     label: Fastly
+    write: choice
     rest:
       scope: "fastly:read"
       write_scope: "fastly:write"
@@ -107,14 +121,14 @@ vendors:
       page: {link: [page]}
       error_text: msg
       smaller: "ask for fewer with per_page, a shorter time with from and to, or name the keys you need in keep"
-  amplitude: {kind: service, label: Amplitude}
+  amplitude: {kind: service, label: Amplitude, write: choice}
   # Wiz's own hosted MCP server, which bab carries: a connection is the client id and secret
   # of a "Wiz MCP" integration, which bab keeps, and the tenant's data center.
-  wiz:       {kind: service, label: Wiz}
-  mcp:       {kind: service, label: MCP server}
+  wiz:       {kind: service, label: Wiz, write: choice}
+  mcp:       {kind: service, label: MCP server, write: choice}
   # Another agent in the room, one integration per agent (id = the agent's name). Talking
   # is a grant the switchboard reads, never a lease: nothing is minted for this vendor.
-  agents:    {kind: service, label: Other agents}
+  agents:    {kind: service, label: Other agents, write: choice}
 
 actions:
   # ---- aws: levels. A level is one permission that stands for several: `covers` names the
@@ -248,7 +262,9 @@ actions:
      extra: {iam: ["ec2:Describe*", "elasticloadbalancing:Describe*", "ecs:Describe*", "ecs:List*", "eks:Describe*", "eks:List*", "rds:Describe*", "lambda:List*", "lambda:GetFunctionConfiguration", "iam:Get*", "iam:List*", "s3:ListAllMyBuckets", "s3:GetBucketLocation", "tag:Get*"]}}
   - {name: aws_security_audit_read, tier: read, vendor: aws, hidden: true, group: Bundles, description: "SecurityAudit bundle: Config, GuardDuty, Security Hub, KMS metadata",
      extra: {iam: ["config:Describe*", "config:Get*", "guardduty:Get*", "guardduty:List*", "securityhub:Get*", "securityhub:List*", "kms:Describe*", "kms:List*"]}}
-  # Write tiers stay explicit and rare.
+  # Write tiers stay explicit and rare. AWS asks for write through an assistant unless a
+  # connection says `write: choice`, so these two whole permissions are offered only there.
+  # A grant that names one works as before, on either.
   - {name: aws_ecs_update_service, tier: mutate, vendor: aws, group: Compute, description: "Change an ECS service's task definition or desired count",
      extra: {iam: ["ecs:UpdateService"]}}
   - {name: aws_ec2_stop_instances, tier: destroy, vendor: aws, group: Compute, description: "Stop EC2 instances",
@@ -1772,10 +1788,10 @@ actions:
   - {name: atlassian_confluence_comments_read, tier: read, vendor: atlassian, hidden: true, group: Confluence, description: "Read comments on pages"}
   # One writing level for Jira (tenishai/kobo, 2026-11-03). The gateway's atlassian target keeps the
   # creating, editing, commenting and transitioning tools behind a scope only this permission opens;
-  # the connection's shared credential is the outer wall. Kept for the grants that name it and no
-  # longer offered: work on issues is asked for as `atlassian_jira_project_write` below, for the
-  # projects a request names.
-  - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues", hidden: true,
+  # the connection's shared credential is the outer wall. Offered whole on a connection where write
+  # is asked for by choice (the vendor's default); work on issues can also be asked for as
+  # `atlassian_jira_project_write` below, for the projects a request names.
+  - {name: atlassian_jira_issues_write, tier: mutate, vendor: atlassian, group: Jira, label: "Write issues",
      description: "Create and edit issues, add comments and move issues between statuses"}
   # A WRITE SHAPE ON A CARRIED SERVER (`bind.carried`, bab/carried.py): four tools of
   # Atlassian's own MCP server, each open under a scope that names its `action` (or names
@@ -1859,18 +1875,17 @@ actions:
   # `label` is what a console shows; the names stay because grants carry them.
   # `room_default` on Read: the room allows it itself on an agent's own repository set (an agent
   # is born reading its own repository); every other permission, and Read anywhere else, is a reviewer's.
-  # Review and Open pull requests are kept for the grants that name them and no longer
-  # offered: each is asked for as the shape below it, for the repositories a request names. ----
+  # Review and Open pull requests are offered whole on a connection where write is asked for
+  # by choice (the vendor's default); each can also be asked for as the shape below it, for
+  # the repositories a request names. ----
   - {name: github_repos_read,    tier: read,   vendor: github, group: Repositories,  label: "Read",
      room_default: true,
      description: "Read code, issues, pull requests, checks and workflow runs",
      extra: {permissions: {metadata: read, contents: read, issues: read, pull_requests: read, checks: read, actions: read}}}
   - {name: github_pulls_review,  tier: mutate, vendor: github, group: Pull requests, label: "Review pull requests",
-     hidden: true,
      description: "Comment on, approve or request changes to pull requests",
      extra: {permissions: &github_review_token {metadata: read, contents: read, issues: read, pull_requests: write, checks: read, actions: read}}}
   - {name: github_pulls_write,   tier: mutate, vendor: github, group: Pull requests, label: "Open pull requests",
-     hidden: true,
      description: "Create branches and commits and open pull requests",
      extra: {permissions: &github_open_token {metadata: read, contents: write, issues: read, pull_requests: write, checks: read, actions: read}}}
   # WRITE SHAPES ON A CARRIED SERVER (`bind.carried`, bab/carried.py): the tools of GitHub's
@@ -2041,14 +2056,14 @@ actions:
               path: "logs"
               query: {filter: 'eventType eq "group.user_membership.add"', limit: 20, sortOrder: DESCENDING}
               keep: [published, eventType, displayMessage, outcome.result, actor.alternateId, actor.displayName, target, client.userAgent.rawUserAgent]
-  # Kept for the grants that name it and no longer offered: adding a person to a group is
-  # asked for as `okta_group_member_add` and assigning one to an app as `okta_app_assign`,
-  # each for the groups or the apps a request names. The profile rule opens nothing and has no shape.
+  # Offered whole on a connection where write is asked for by choice (the vendor's default).
+  # Adding a person to a group can also be asked for as `okta_group_member_add` and assigning
+  # one to an app as `okta_app_assign`, each for the groups or the apps a request names. The
+  # profile rule opens nothing and has no shape.
   - name: okta_access_write
     tier: mutate
     vendor: okta
     group: Access
-    hidden: true
     label: "Change group membership and assignments"
     description: "Add a person to a group, assign a person to an app, and set the profile attributes the room allows"
     extra:
@@ -2420,13 +2435,13 @@ actions:
             - about: "The user the connection's token belongs to, and its role."
               path: "current_user"
               keep: [id, login, name, role, customer_id]
-  # Kept for the grants that name it and no longer offered: a purge is asked for as
-  # `fastly_key_purge` below, for the services and the keys a request names.
+  # Offered whole on a connection where write is asked for by choice (the vendor's default);
+  # a purge can also be asked for as `fastly_key_purge` below, for the services and the keys
+  # a request names.
   - name: fastly_purge_write
     tier: mutate
     vendor: fastly
     group: Cache
-    hidden: true
     label: "Purge by surrogate key"
     description: "Purge every object tagged with one surrogate key from one service's cache. Purging a whole service is not offered."
     extra:
@@ -2673,14 +2688,14 @@ actions:
                 A sheet's name alone reads the whole sheet."
               path: "spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/values/{text}"
               text: "Sheet1!A1:C10"
-  # Kept for the grants that name it and no longer offered: a change to a sheet's cells is
-  # asked for as `gworkspace_sheet_write` below, for the spreadsheets it names, a change to
-  # a Doc's text as `gworkspace_doc_write` and a new file as `gworkspace_file_create`.
+  # Offered whole on a connection where write is asked for by choice (the vendor's default).
+  # A change to a sheet's cells can also be asked for as `gworkspace_sheet_write` below, for
+  # the spreadsheets it names, a change to a Doc's text as `gworkspace_doc_write` and a new
+  # file as `gworkspace_file_create`.
   - name: gworkspace_files_write
     tier: mutate
     vendor: gworkspace
     group: Files
-    hidden: true
     label: "Change shared files"
     description: "Edit the Docs, Sheets and Slides shared with the agent as an editor, and make files in a shared drive"
     extra:
@@ -3033,10 +3048,11 @@ actions:
   # for the tools it is for. The same names on every server, granted per connection: holding
   # one on a server says nothing about the next. The server sees the connection's one token;
   # the gateway and the carrier read the grant and decide which of the server's tools the
-  # agent may call. Every tool is kept for the grants that name it and no longer offered. ----
+  # agent may call. Every tool is offered whole on a connection where write is asked for by
+  # choice (the vendor's default): read, or read and write, for the agent. ----
   - {name: mcp_tools_read, tier: read, vendor: mcp, group: Tools, label: "Use its read tools",
      description: "Call the tools the server marks as read-only"}
-  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool", hidden: true,
+  - {name: mcp_tools_write, tier: mutate, vendor: mcp, group: Tools, label: "Use every tool",
      description: "Call every tool the server offers, including the ones that change things"}
   # A WRITE SHAPE ON A CARRIED SERVER (`bind.carried`, bab/carried.py) whose tools the
   # catalogue cannot know: `named_by` says the scope's own values are the tools it opens.

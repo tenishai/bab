@@ -199,10 +199,10 @@ def test_okta_is_rows_in_the_catalogue_and_no_module():
     assert [(a.name, a.tier, a.group) for a in cat.for_vendor("okta")] == [
         (READ, "read", "Directory"), (LOGS, "read", "Audit"), (WRITE, "mutate", "Access"),
         (GROUP_ADD, "mutate", "Access"), (APP_ASSIGN, "mutate", "Access"), ("okta_custom_change", "mutate", "Custom")]
-    # The permission that changed both whole is kept for the grants that name it and no longer
-    # offered: each change is asked for as a scope (tests/test_scoped_vendors.py).
+    # The permission that changes both whole is offered where write is asked for by choice, and
+    # each change can be asked for as a scope (tests/test_scoped_vendors.py).
     assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("okta")[2:]] == [
-        (True, False), (False, True), (False, True), (False, True)]
+        (False, False), (False, True), (False, True), (False, True)]
     profile = next(p for p, (read, _) in rest._parsed.items() if read is cat and p.vendor == "okta") \
         if tools.load(("okta",), cat) else None
     found = rest.rules(profile, cat)
@@ -767,9 +767,9 @@ def test_the_profile_attribute_rule_opens_nothing_as_shipped_and_what_a_room_lis
 
 def test_a_change_is_decided_on_the_row_and_again_on_the_lease(monkeypatch):
     change = {"method": "PUT", "path": f"groups/{GROUP}/users/{USER}"}
-    # What its owner can ask for is the change that is still offered: the one asked for as a scope.
-    lacking = (f"okta PUT groups/{GROUP}/users/{USER} is opened by okta_group_member_add, which you do not hold on okta; "
-               f"{ASK}")
+    # What its owner can ask for, where write is by choice: the whole permission, or the change asked for as a scope.
+    lacking = (f"okta PUT groups/{GROUP}/users/{USER} is opened by okta_access_write or okta_group_member_add, and you hold "
+               f"none of them on okta; {ASK}")
     # Only the read permission held: refused on the row, before any lease.
     r = holding(monkeypatch, (READ,))
     assert r.said("write", change) == lacking

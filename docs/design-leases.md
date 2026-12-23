@@ -938,17 +938,65 @@ it is.
 | Atlassian | `atlassian_jira_project_write` | `project`, `action` | carrier (`projectKey`, `issueIdOrKey`, `parent`) |
 | MCP server | `mcp_tools_call` | `tool` | carrier: the tool's name |
 
-The permission each took the place of (`gworkspace_files_write`,
-`okta_access_write`, `fastly_purge_write`, `github_pulls_review`,
-`github_pulls_write`, `atlassian_jira_issues_write`, `mcp_tools_write`) is
-hidden: kept for the grants that name it, opening what it always opened,
-and no longer offered. No permission is hidden for Google Cloud or Azure:
-neither had one that changed anything. Datadog, Amplitude and Wiz have no
-shape.
+Datadog, Amplitude and Wiz have no shape.
+
+### Write by choice or through an assistant
+
+Not every vendor fits one way of asking for write access. A cloud has too
+much that can be changed to tick from a list, so a change there is asked
+for one scope at a time, with an assistant that knows the shapes. A vendor
+with a few things to change (Fastly's one purge, Okta's two changes, a
+custom MCP server whose tools no catalogue knows) is better served by a
+plain choice on the agent: read, or read and write. So how write is asked
+for is a setting, per vendor and per connection.
+
+- **The vendor's default.** `vendors.<name>.write` in the catalogue is
+  `choice` or `assistant`; a catalogue that does not say is `choice`. The
+  room's catalogue says `assistant` for AWS, Google Cloud and Azure, and
+  `choice` for every other vendor.
+- **The connection may say otherwise.** `spec.write` on a connection is
+  `"choice"`, `"assistant"`, or absent for the vendor's default. A row under
+  another (an account under its organization, an agent's repository set
+  under its connection) that says nothing takes what the row above it
+  says. It is sent on `PUT /integrations/{id}` or by itself on
+  `PUT /integrations/{id}/rules`: given, it is the connection's own; `null`,
+  the connection goes back to its vendor's default; left out, it stays as
+  it is. Any other value is 422 with a sentence.
+- **A vendor with no shape is always `choice`**, whatever its entry or a
+  connection says: `assistant` with no change to ask for would leave no way
+  to get write access. `Catalogue.write_of` is the one place the effective
+  value is computed.
+
+| | `choice` | `assistant` |
+|---|---|---|
+| A whole write permission (above the read tier, no shape) | offered; asked for, reviewed and granted as any permission is, under the ceiling and with its tier's end | not offered; a request for one is 422 with a sentence that names the changes to ask for |
+| A change (a write shape) | offered | offered |
+| A grant that is already there | works to its own end, and can be revoked | the same |
+
+`GET /integrations` says it on each row: `write` (what holds there),
+`write_set` (the row's own word, or null) and `not_offered` (the whole write
+permissions a page leaves out on that row: all of the vendor's on an
+`assistant` row, none on a `choice` one). `GET /integrations/{id}/shapes`
+says `write` too, and `GET /catalogue` and `GET /catalogue/{vendor}` say the
+vendor's default. The catalogue's own `hidden` is a different thing and is
+unchanged: it marks a permission that is offered on no connection, such as
+the reads a level covers. No permission above the read tier is `hidden`
+in the room's catalogue.
+
+Where an agent lacks what a change needs, the sentence it is answered with
+names what its owner can ask for on that connection: the whole permission
+and the change where write is by choice, the change alone where it is
+through an assistant.
+
+A ceiling is not changed by any of this. A connection saved for reading and
+writing still carries its whole write permission, so one is asked for there
+with nobody saving the connection again. A connection saved for reading
+carries its vendor's shapes and no whole write permission, however often
+ceilings catch up with the catalogue.
 
 | Method | Path | Who | Purpose |
 |---|---|---|---|
-| GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its `family`, its dimensions, `offered` and `why_not`; a carried shape with its `tools` (or `tools_named_by`), a custom one with `custom`; with `?agent=`, `ask_on` names that agent's own set where a change is asked for there |
+| GET | `/integrations/{id}/shapes` | console | the changes that can be asked for on a connection, each with its `family`, its dimensions, `offered` and `why_not`; `write`, how write is asked for there; a carried shape with its `tools` (or `tools_named_by`), a custom one with `custom`; with `?agent=`, `ask_on` names that agent's own set where a change is asked for there |
 | POST | `/integrations/{id}/scope-values` | console | up to 50 real values of one dimension for one agent, `{value, label}`, and `truncated` |
 | POST | `/requests/check` | console | what a scoped request would be: `ok`, `problems`, `suggestions`, `flags`, `said`, `opens`, `does_not_open`, `days`, `expires`, `term`. Writes nothing |
 | POST | `/requests` with `scope` | console (owner) | file one scoped request: `permissions` names one shape; `reason`, `days`, `widened_because` |
@@ -1151,10 +1199,11 @@ sheet of a Sheet as CSV, a Slides file or a plain file as text. A file is
 named by its id. It also reads a spreadsheet's sheet names and the cells of
 a range. `gworkspace_files_write` reads the same and makes four changes:
 write cells, add rows, add text at the end of a Doc or replace text in it,
-and make a new Doc, Sheet or Slides file in a shared drive folder. It is kept
-for the grants that name it and is no longer offered. A change to a sheet is
-asked for as `gworkspace_sheet_write`, a write shape: cells of the
-spreadsheets a request names, and of the ranges it names in them. Nothing
+and make a new Doc, Sheet or Slides file in a shared drive folder. It is
+offered on a connection where write is asked for by choice, which is
+Workspace's default (see "Write by choice or through an assistant"). A change
+to a sheet can also be asked for as `gworkspace_sheet_write`, a write shape:
+cells of the spreadsheets a request names, and of the ranges it names in them. Nothing
 deletes a file, shares one, copies one or changes who can open it, and who a
 file is shared with is left out of every answer.
 

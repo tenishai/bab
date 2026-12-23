@@ -167,10 +167,10 @@ def test_fastly_is_rows_in_the_catalogue_on_one_address_with_the_token_in_a_head
         (ACCOUNT, "read", "Account", "Account"), (PURGE, "mutate", "Cache", "Purge by surrogate key"),
         (KEY_PURGE, "mutate", "Cache", "Purge surrogate keys from a service"),
         ("fastly_custom_change", "mutate", "Custom", "Custom change")]
-    # The purge that was granted whole is kept for the grants that name it and no longer offered.
-    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("fastly")[-3:]] == [(True, False), (False, True), (False, True)]
+    # The purge that is granted whole is offered where write is asked for by choice, beside the change.
+    assert [(a.hidden, bool(a.shape)) for a in cat.for_vendor("fastly")[-3:]] == [(False, False), (False, True), (False, True)]
     assert cat.action(ALL).covers == READS and not any(a.room_default for a in cat.for_vendor("fastly"))
-    assert [a.name for a in cat.for_vendor("fastly") if a.hidden] == [PURGE]
+    assert [a.name for a in cat.for_vendor("fastly") if a.hidden] == [] and cat.vendor("fastly").write == "choice"
     tools.load(("fastly",), cat)
     profile = next(p for p, (read, _) in rest._parsed.items() if read is cat and p.vendor == "fastly")
     assert (profile.fixed_hosts, profile.hosts, profile.host_field, profile.kept_token, profile.auth) == (
@@ -342,8 +342,8 @@ def test_a_purge_is_one_key_on_one_service_only_with_the_purge_permission_and_is
     purge = {"method": "POST", "path": f"service/{SERVICE}/purge/{{text}}", "text": "product/1234 red"}
     reader = holding(monkeypatch, (ALL,))
     assert reader.said("write", purge) == (
-        f"fastly POST service/{SERVICE}/purge/{{text}} is opened by fastly_key_purge, which you do not hold on "
-        "fastly; its owner can ask for it")
+        f"fastly POST service/{SERVICE}/purge/{{text}} is opened by fastly_purge_write or fastly_key_purge, and you hold "
+        "none of them on fastly; its owner can ask for it")
     assert reader.fastly.sent == [] and reader.events("tool.wrote") == []
     r = holding(monkeypatch, (PURGE,))
     at = f"service/{SERVICE}/purge/product%2F1234%20red"

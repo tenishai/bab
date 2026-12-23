@@ -1120,24 +1120,37 @@ def _a(name: str) -> str:
     return f"{'an' if name[:1].lower() in 'aeiou' else 'a'} {name}"
 
 
-def asked_for(cat: Catalogue | None, openers) -> list[str]:
+def asked_for(cat: Catalogue | None, openers, write: str = "choice") -> list[str]:
     """What an owner can ask for to hold one of `openers`: each of them that is still
     offered, by its name, then the levels that cover any of them, by their labels, an area
-    before the level that covers every read. With no catalogue, the openers as they are."""
+    before the level that covers every read. With no catalogue, the openers as they are.
+
+    `write` is how write access is asked for on the connection the sentence is about
+    (`Catalogue.write_of`). Where it is by choice, a whole write permission and a change
+    that opens the same thing are both named: either can be asked for. Where it is through
+    an assistant, a whole write permission is not offered and is left out, so the sentence
+    names the change."""
     openers = list(openers)
     if cat is None:
         return openers
-    out = dict.fromkeys(name for name in openers if not getattr(cat.action(name), "hidden", False))
+
+    def offered(name: str) -> bool:
+        action = cat.action(name)
+        return not getattr(action, "hidden", False) and not (
+            action is not None and name in cat.not_offered(action.vendor, write))
+
+    out = dict.fromkeys(name for name in openers if offered(name))
     levels = dict.fromkeys(level for name in openers for level in cat.levels_covering(name))
     for kind in ("area", "all"):
         out.update(dict.fromkeys(shown(cat, [level for level in levels if cat.action(level).level == kind])))
     return list(out) or openers
 
 
-def _lacking(cat: Catalogue | None, what: str, openers, where: str) -> Refused:
+def _lacking(cat: Catalogue | None, what: str, openers, where: str, write: str = "choice") -> Refused:
     """`what` is opened by permissions the agent does not hold on `where`: the sentence
-    names what its owner can ask for (`asked_for`)."""
-    ways = asked_for(cat, openers)
+    names what its owner can ask for (`asked_for`), `write` being how write access is asked
+    for on `where`."""
+    ways = asked_for(cat, openers, write)
     if len(ways) == 1:
         return Refused(f"{what} is opened by {ways[0]}, which you do not hold on {where}; {ASK}")
     return Refused(f"{what} is opened by {_or(ways)}, and you hold none of them on {where}; {ASK}")
@@ -1158,10 +1171,11 @@ def never(profile: Profile, service: str, path: str, base: str = "") -> None:
 
 
 def not_opened(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
-               path: str, key: str, cat: Catalogue | None = None) -> ToolError:
+               path: str, key: str, cat: Catalogue | None = None, write: str = "choice") -> ToolError:
     """Why nothing among `permissions` opens `path` on `service`, as the sentence an agent
     reads. `permissions` is what the agent holds with what its levels cover; `cat` is how
-    the sentence names what its owner can ask for (`asked_for`). A path is written into a
+    the sentence names what its owner can ask for (`asked_for`), and `write` how write
+    access is asked for on `where`. A path is written into a
     sentence, and so into the ledger, only when it is plain characters: one that is not
     is answered as that."""
     lister = f"{profile.toolset}.{profile.lister}"
@@ -1173,7 +1187,7 @@ def not_opened(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str,
                        f"{lister} lists the services yours open")
     mine = [name for name in permissions if name in openers]
     if not mine:
-        return _lacking(cat, service, openers, where)
+        return _lacking(cat, service, openers, where, write)
     try:
         shaped(path, profile, found)
         never(profile, service, path)
@@ -1186,7 +1200,7 @@ def not_opened(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str,
         return exc
     other = opened(profile, found, [name for name in openers if name not in mine], service, path, key)
     if other is not None:
-        return _lacking(cat, f"{service} {_shown(path)}", [other.permission], where)
+        return _lacking(cat, f"{service} {_shown(path)}", [other.permission], where, write)
     return Refused(f"none of the permissions you hold on {where} ({', '.join(mine)}) opens {_shown(path)} on "
                    f"{service}; {lister} lists the paths they open")
 
@@ -2158,7 +2172,8 @@ def read(profile: Profile, call: Call) -> str:
     call.integration = where = row["id"]
     hit = opened(profile, found, row["expanded"], service, path, "")
     if hit is None:
-        raise not_opened(profile, found, where, row["expanded"], service, path, "", call.catalogue)
+        raise not_opened(profile, found, where, row["expanded"], service, path, "", call.catalogue,
+                         row.get("write", "choice"))
     shaped(path, profile, found)
     never(profile, service, path)
     first, _ = queried(profile, asked, hit.rest, service, path, "")
@@ -2172,7 +2187,8 @@ def read(profile: Profile, call: Call) -> str:
         # grants. So what is sent is decided on what the lease granted, each time.
         now = opened(profile, found, lease.granted, service, path, lease.key)
         if now is None:
-            raise not_opened(profile, found, where, lease.granted, service, path, lease.key, call.catalogue)
+            raise not_opened(profile, found, where, lease.granted, service, path, lease.key, call.catalogue,
+                             row.get("write", "choice"))
         call.operation = f"{service}:{now.method} {now.glob}"
         pairs, times = queried(profile, asked, now.rest, service, path, lease.key)
         at = _at(call, f"{service} {path}", lease, now.permission)
@@ -2247,21 +2263,29 @@ def _body_of(rule: Write, body: Any) -> tuple[dict | None, str | None]:
 
 def allowed_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
                   method: str, path: str, body: Any, key: str, cat: Catalogue | None = None, *,
-                  scopes: dict[str, list[dict]] | None = None, text: Any = None) -> tuple[str, Rest, Write, dict | None]:
+                  scopes: dict[str, list[dict]] | None = None, text: Any = None,
+                  write: str = "choice") -> tuple[str, Rest, Write, dict | None]:
     """The rule among `permissions` that allows this change, and the body it sends:
     `(permission, entry, rule, body)`. Anything else is the sentence that says why not:
     no rule in the room, a rule the agent does not hold, an id that is not an id, a rule
     with nothing listed for it, a body that is not the shape the rule says, a change
     outside every scope a write shape was approved for (`scoped_write`)."""
     return scoped_write(profile, found, where, permissions, service, method, path, body, key, cat, scopes=scopes,
-                        text=text)[:4]
+                        text=text, write=write)[:4]
 
 
 def scoped_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: str, permissions, service: str,
                  method: str, path: str, body: Any, key: str, cat: Catalogue | None = None, *,
-                 scopes: dict[str, list[dict]] | None = None, text: Any = None) -> tuple[str, Rest, Write, dict | None, int | None]:
+                 scopes: dict[str, list[dict]] | None = None, text: Any = None,
+                 write: str = "choice") -> tuple[str, Rest, Write, dict | None, int | None]:
     """`allowed_write`, and the grant the change is made under: `(permission, entry, rule,
     body, grant)`, the grant None for a permission that is granted whole.
+
+    `write` is how write access is asked for on `where` (`Catalogue.write_of`). It decides
+    nothing here but a sentence: where a change is allowed by rules the agent does not
+    hold, the refusal names what its owner can ask for, the whole write permission and the
+    change on a connection where write is by choice, the change alone on one where it is
+    asked for through an assistant (`asked_for`).
 
     A permission that is a write shape (catalogue.py `Action.shape`) is granted for a
     scope, so a rule of it allows a change only when the change fits one of the agent's
@@ -2297,7 +2321,7 @@ def scoped_write(profile: Profile, found: dict[str, tuple[Rest, ...]], where: st
         others = writing(profile, found, [name for name in found if name not in permissions], service, method, path,
                          key, segments=False)
         if others:
-            raise _lacking(cat, f"{service} {what}", list(dict.fromkeys(name for name, _, _ in others)), where)
+            raise _lacking(cat, f"{service} {what}", list(dict.fromkeys(name for name, _, _ in others)), where, write)
         raise Refused(f"no permission in the room allows {what} on {service}; {lister} lists the changes yours allow")
     why = ""
     outside: list[tuple[Any, list[dict]]] = []  # the shapes whose rule takes the body and whose scopes do not hold the change
@@ -2461,8 +2485,9 @@ def change(profile: Profile, call: Call, found: dict[str, tuple[Rest, ...]], row
     shaped(path, profile, found)
     never_granted(profile, service, path)  # said first: it is the more telling of the two walls
     never(profile, service, path)
+    write = row.get("write", "choice")  # how write is asked for on this row: what a refusal names
     under, entry, _, _ = allowed_write(profile, found, where, row["expanded"], service, method, path, body, key,
-                                       call.catalogue, scopes=row.get("scopes"), text=text)
+                                       call.catalogue, scopes=row.get("scopes"), text=text, write=write)
     never(profile, service, path, entry.base)
     never_granted(profile, service, path, entry.base)
     lease = Lease(profile, call, row, key, permissions=[under] if profile.change_apart else None)
@@ -2472,7 +2497,8 @@ def change(profile: Profile, call: Call, found: dict[str, tuple[Rest, ...]], row
         # read sends nothing.
         # The scopes are the ledger's as they are now, not the lease's as it was made.
         name, rest, rule, sent, grant = scoped_write(profile, found, where, lease.granted, service, method, path, body,
-                                                     lease.key, call.catalogue, scopes=call.scopes(where), text=text)
+                                                     lease.key, call.catalogue, scopes=call.scopes(where), text=text,
+                                                     write=write)
         never(profile, service, path, rest.base)
         call.operation = f"{service}:{method} {rule.glob}"
         address = _address(profile, rest, lease, path, filled)

@@ -40,8 +40,11 @@ def world():
     return TestClient(app), store, clock, minter
 
 
-def connect(c, ceiling):
-    r = c.put("/integrations/aws-prod", json={"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::123456789012:role/KoboAccess-Role"}, "ceiling": ceiling}, headers=ADMIN)
+def connect(c, ceiling, write=None):
+    """`write="choice"` is a connection whose whole write permissions are asked for as any
+    permission is. AWS asks for write through an assistant unless the connection says so."""
+    spec = {"role_arn": "arn:aws:iam::123456789012:role/KoboAccess-Role", **({"write": write} if write else {})}
+    r = c.put("/integrations/aws-prod", json={"vendor": "aws", "spec": spec, "ceiling": ceiling}, headers=ADMIN)
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -62,12 +65,12 @@ def test_connect_writes_the_ceiling_for_every_team_and_the_room_link(world):
     vendors = {v["vendor"]: v for v in c.get("/catalogue", headers=OWNER).json()["vendors"]}
     assert vendors["aws"]["kind"] == "cloud" and vendors["gcp"]["account"] == "project"
     assert vendors["datadog"] == {"vendor": "datadog", "kind": "service", "label": "Datadog", "account": None,
-                                  "permissions": {"read": 13, "mutate": 1}}
+                                  "write": "choice", "permissions": {"read": 13, "mutate": 1}}
 
 
 def test_ask_decide_hold_lease_revoke_sweep(world):
     c, store, clock, minter = world
-    connect(c, ["aws_inventory_read", "aws_logs_read", "aws_ecs_update_service"])
+    connect(c, ["aws_inventory_read", "aws_logs_read", "aws_ecs_update_service"], write="choice")
 
     # The owner asks for four permissions; one is above the ceiling.
     r = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod",
@@ -173,7 +176,7 @@ def test_a_waiting_request_is_taken_back_by_whoever_may_file_and_reads_as_withdr
 
 def test_destroy_tier_needs_the_security_team_and_a_denial_needs_a_reason(world):
     c, _store, _, _ = world
-    connect(c, ["aws_ec2_stop_instances", "aws_inventory_read"])
+    connect(c, ["aws_ec2_stop_instances", "aws_inventory_read"], write="choice")
     rid = c.post("/requests", json={"agent": "sherlock", "integration": "aws-prod",
                                     "permissions": ["aws_ec2_stop_instances", "aws_inventory_read"]}, headers=OWNER).json()["id"]
     out = c.post("/requests/decide", json={"ids": [rid], "verdict": "approve"}, headers=ADMIN).json()["results"][0]
@@ -343,7 +346,8 @@ def test_approving_a_level_ends_the_grants_it_covers_and_says_so_once(world):
     that connection for permissions the level covers are ended in the same step, with one
     `grant.superseded` event that names the level and what ended. Its other grants stay."""
     c, store, _, minter = world
-    connect(c, ["aws_ec2_read", "aws_ecs_read", "aws_s3_read", "aws_ecs_update_service", "aws_area_compute_read", "aws_all_read"])
+    connect(c, ["aws_ec2_read", "aws_ecs_read", "aws_s3_read", "aws_ecs_update_service", "aws_area_compute_read", "aws_all_read"],
+            write="choice")
     c.put("/integrations/aws-dev", json={"vendor": "aws", "spec": {"role_arn": "arn:aws:iam::210987654321:role/R"},
                                         "ceiling": ["aws_ec2_read"]}, headers=ADMIN)
     grant(c, "sherlock", "aws-prod", ["aws_ec2_read", "aws_ecs_read", "aws_s3_read", "aws_ecs_update_service"])
@@ -716,7 +720,7 @@ def test_talking_to_another_agent_is_a_grant_the_switchboard_reads_never_a_lease
     assert out["kind"] == "connection" and out["ceiling"] == ["a2a_ask"]
     vendors = {v["vendor"]: v for v in c.get("/catalogue", headers=OWNER).json()["vendors"]}
     assert vendors["agents"] == {"vendor": "agents", "kind": "service", "label": "Other agents", "account": None,
-                                 "permissions": {"read": 1}}
+                                 "write": "choice", "permissions": {"read": 1}}
     assert c.get("/catalogue/agents", headers=OWNER).json()["groups"][0]["name"] == "Colleagues"
     assert c.get("/agents/sherlock/talks-to", headers=OWNER).json() == {"agent": "sherlock", "talks_to": []}
 
@@ -1147,10 +1151,11 @@ def test_the_github_catalogue_is_three_labelled_levels(world):
          "covers": [], "level": None, "hidden": False}]
     # Read is the one level the room may allow itself (on an agent's own repository set).
     assert [p["room_default"] for p in tree["groups"][1]["permissions"]] == [False, False, False, False]
-    # The two levels that change things are kept for the grants that name them and no longer
-    # offered: each is asked for as the shape after it, for the repositories a request names.
+    # The two levels that change things are offered whole again (which connection offers them
+    # is the connection's to say), and each can be asked for as the shape after it, for the
+    # repositories a request names.
     assert [(p["name"], p["label"], p["hidden"], p.get("shape")) for p in tree["groups"][1]["permissions"]] == [
-        ("github_pulls_review", "Review pull requests", True, None), ("github_pulls_write", "Open pull requests", True, None),
+        ("github_pulls_review", "Review pull requests", False, None), ("github_pulls_write", "Open pull requests", False, None),
         ("github_pulls_review_in", "Review pull requests in a repository", False, True),
         ("github_pulls_open_in", "Open pull requests in a repository", False, True)]
     # A vendor's row with no label of its own gets null, and nothing but GitHub's Read is a room default.
@@ -2553,7 +2558,7 @@ def test_the_room_replaces_a_connections_rules_by_themselves_and_the_listing_sho
     # The room replaces both as itself: no reviewer is asked.
     r = c.put("/integrations/pay/rules", json={"tool_rules": rules, "sign": sign}, headers=room)
     assert (r.status_code, r.json()) == (200, {"integration": "pay", "vendor": "mcp", "tool_rules": rules, "sign": sign,
-                                               "tools": None}), r.text
+                                               "tools": None, "write": "choice", "write_set": None}), r.text
     assert c.put("/integrations/pay/rules", json={"sign": sign}, headers={"X-Bab-Console-Token": "wrong", "X-Bab-Actor": "room@acme"}).status_code == 401
     now = row("pay")
     assert (now["tool_rules"], now["sign"]) == (rules, sign)
