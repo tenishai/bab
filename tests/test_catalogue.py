@@ -224,16 +224,40 @@ def test_what_a_level_covers_is_hidden_where_the_level_is_what_a_person_is_offer
     reads = lambda v: sorted(a.name for a in cat.for_vendor(v) if a.tier == "read" and not a.level)
     assert hidden["aws"] == reads("aws") and len(hidden["aws"]) == 43
     assert hidden["gcp"] == [n for n in reads("gcp") if n != "gcp_vertex_ai_user"] and len(hidden["gcp"]) == 25
-    # (Jira's one writing level is hidden too: work on issues is asked for one scope at a time.)
-    assert hidden["atlassian"] == sorted([*reads("atlassian"), "atlassian_jira_issues_write"]) and len(hidden["atlassian"]) == 10
+    assert hidden["atlassian"] == reads("atlassian") and len(hidden["atlassian"]) == 9
     assert hidden["azure"] == reads("azure") and len(hidden["azure"]) == 16
-    # Datadog's twelve reads stay offered one by one beside the level.
-    whole = {"gworkspace": ["gworkspace_files_write"], "okta": ["okta_access_write"], "fastly": ["fastly_purge_write"],
-             "github": ["github_pulls_review", "github_pulls_write"], "mcp": ["mcp_tools_write"]}
-    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian", *whole))
-    # A change that is asked for as a scope takes the place of the permission that changed things whole.
-    assert {v: hidden[v] for v in whole} == whole
+    # Datadog's twelve reads stay offered one by one beside the level, and nothing above the
+    # read tier is hidden for any vendor: whether a whole write permission is offered is the
+    # connection's to say (`Catalogue.write_of`), not the catalogue's.
+    assert not any(hidden[v] for v in cat.vendor_names() if v not in ("aws", "gcp", "azure", "atlassian"))
+    assert not any(a.hidden for a in cat.actions if a.tier != "read")
     assert len(cat.action("datadog_all_read").covers) == 12 and len(cat.action("azure_all_read").covers) == 16
+
+
+def test_a_vendor_says_how_write_is_asked_for_and_one_with_no_change_is_always_by_choice():
+    cat = load("catalogues/room.yaml")
+    # The room's catalogue: through an assistant on the three clouds, by choice everywhere else.
+    assert {v: cat.vendor(v).write for v in cat.vendor_names()} == {
+        v: "assistant" if v in ("aws", "gcp", "azure") else "choice" for v in cat.vendor_names()}
+    # A connection may say otherwise, its own word before its parent's; anything else is the vendor's default.
+    assert [cat.write_of("aws"), cat.write_of("aws", "choice"), cat.write_of("aws", None, "choice"),
+            cat.write_of("aws", "assistant", "choice"), cat.write_of("aws", "sometimes")] == [
+        "assistant", "choice", "choice", "assistant", "assistant"]
+    assert [cat.write_of("okta"), cat.write_of("okta", "assistant"), cat.write_of("okta", None, "assistant")] == [
+        "choice", "assistant", "assistant"]
+    # What an assistant connection does not offer is the vendor's whole write permissions, and never a shape.
+    assert cat.not_offered("okta", "assistant") == ("okta_access_write",) and cat.not_offered("okta", "choice") == ()
+    assert cat.not_offered("aws", "assistant") == ("aws_ecs_update_service", "aws_ec2_stop_instances")
+    assert [a.name for v in ("gcp", "azure") for a in cat.whole_writes(v)] == []
+    # A vendor with no change to ask for is by choice whatever its entry or a connection says.
+    raw = {"resources": ["room", "integration"], "vendors": {"acme": {"write": "assistant"}, "plain": {}},
+           "actions": [{"name": "acme_write", "tier": "mutate", "vendor": "acme"}]}
+    bare = Catalogue.from_dict(raw)
+    assert (bare.vendor("acme").write, bare.write_of("acme"), bare.write_of("acme", "assistant")) == ("assistant", "choice", "choice")
+    assert (bare.vendor("plain").write, bare.vendor("unsaid").write, cat.write_of("datadog", "assistant")) == ("choice",) * 3
+    assert bare.not_offered("acme", bare.write_of("acme", "assistant")) == ()
+    with pytest.raises(CatalogueError, match="vendor 'acme': write must be one of \\('choice', 'assistant'\\), got 'ask'"):
+        Catalogue.from_dict({**raw, "vendors": {"acme": {"write": "ask"}}})
 
 
 def test_a_levels_description_names_every_service_it_covers():

@@ -119,8 +119,11 @@ class Room:
         text = result["content"][0]["text"]
         return result["isError"], text if result["isError"] else json.loads(text)
 
-    def connect(self, name, account_id, ceiling):
-        spec = {"role_arn": f"arn:aws:iam::{account_id}:role/RoomAccess", "account_id": account_id, "name": name.title()}
+    def connect(self, name, account_id, ceiling, write=None):
+        """`write="choice"` is an account whose whole write permissions are asked for as any
+        permission is. AWS asks for write through an assistant unless the connection says so."""
+        spec = {"role_arn": f"arn:aws:iam::{account_id}:role/RoomAccess", "account_id": account_id, "name": name.title(),
+                **({"write": write} if write else {})}
         r = self.c.put(f"/integrations/{name}", json={"vendor": "aws", "spec": spec, "ceiling": ceiling}, headers=ADMIN)
         assert r.status_code == 200, r.text
 
@@ -159,7 +162,8 @@ def room(monkeypatch, *, toolsets=(TOOLSET,), workers=8, forwards=True, cat=None
 def one(monkeypatch):
     """A room where `ledger` holds two read permissions on one AWS account."""
     r = room(monkeypatch)
-    r.connect("aws-prod", PROD, ["aws_ec2_read", "aws_cloudtrail_read", "aws_ecs_read", "aws_ecs_update_service"])
+    r.connect("aws-prod", PROD, ["aws_ec2_read", "aws_cloudtrail_read", "aws_ecs_read", "aws_ecs_update_service"],
+              write="choice")
     r.grant("ledger", "aws-prod", ["aws_ec2_read", "aws_cloudtrail_read"])
     return r
 
@@ -308,7 +312,7 @@ def test_whoami_reads_what_the_agent_holds_and_calls_nothing(one):
         "account_id": PROD, "role": "RoomAccess", "session": "bab-ledger", "expires_at": "2026-10-27T13:00:00Z",
         "can_change_things": False}
     # Several: whoami lists them, and a call names one, by the room's name or the account's id.
-    one.connect("aws-dev", DEV, ["aws_ec2_read", "aws_ecs_update_service"])
+    one.connect("aws-dev", DEV, ["aws_ec2_read", "aws_ecs_update_service"], write="choice")
     one.grant("ledger", "aws-dev", ["aws_ec2_read", "aws_ecs_update_service"])
     failed, out = one.call("whoami")
     assert [(a["account"], a["account_id"], a["can_change_things"]) for a in out["accounts"]] == [
@@ -399,7 +403,7 @@ def areas(monkeypatch):
     monkeypatch.setattr(tools, "RECHECK_SECONDS", 0)
     r = room(monkeypatch)
     r.connect("aws-prod", PROD, ["aws_area_security_read", "aws_area_observability_read", "aws_all_read",
-                                 "aws_s3_read", "aws_ecs_update_service"])
+                                 "aws_s3_read", "aws_ecs_update_service"], write="choice")
     r.grant("ledger", "aws-prod", ["aws_area_security_read", "aws_area_observability_read"])
     return r
 

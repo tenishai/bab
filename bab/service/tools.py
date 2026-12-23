@@ -313,8 +313,10 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
         """The vendor's rows `agent` holds an active grant on, read from the ledger the way
         a lease reads them: each with its id, name, kind, the key that names it among its
         organization's accounts, the catalogue permissions held, those with what a level
-        among them covers (`expanded`), the ones that wait for a person's yes each time, and
-        under `scopes` the scoped grants in force there, when there are any."""
+        among them covers (`expanded`), the ones that wait for a person's yes each time,
+        under `scopes` the scoped grants in force there, when there are any, and under
+        `write` how write access is asked for there (`Catalogue.write_of`: `choice` or
+        `assistant`), so a refusal names what an owner can ask for on that row."""
         cutoff = rfc3339(now())
         names: dict[str, tuple[list[str], list[str]]] = {}
         with ledger.session() as s:
@@ -333,9 +335,11 @@ def mount(app: FastAPI, toolsets: tuple[Toolset, ...], *, proxied_agent: Callabl
                     continue
                 spec = integ.spec or {}
                 scoped = ledger.live_scopes(s, agent, iid, cutoff)
+                above = s.get(Integration, integ.parent) if integ.parent else None
                 rows.append({"id": iid, "name": str(spec.get("name") or iid), "kind": integ.kind,
                              "key": child_key(spec), "permissions": names[iid][0],
                              "expanded": list(cat.expanded(names[iid][0])), "waiting": names[iid][1],
+                             "write": cat.write_of(vendor, spec.get("write"), ((above.spec if above else None) or {}).get("write")),
                              **({"scopes": scoped} if scoped else {})})
         return rows
 

@@ -6,6 +6,86 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+Write access is asked for by choice or through an assistant, per vendor and per
+connection. No setting has to change to upgrade. What to know before it:
+
+- **For people.** On every vendor but AWS, Google Cloud and Azure, the whole write
+  permissions are offered again and asked for as any permission is:
+  `gworkspace_files_write`, `okta_access_write`, `fastly_purge_write`,
+  `github_pulls_review`, `github_pulls_write`, `atlassian_jira_issues_write` and
+  `mcp_tools_write`. A change can still be asked for by its scope on each of them. On
+  the three clouds write is asked for one change at a time, as in 0.4.55.
+- **Two AWS permissions are no longer offered unless a connection says so.**
+  `aws_ecs_update_service` and `aws_ec2_stop_instances` were still granted whole on AWS.
+  AWS now asks for write through an assistant, so a new request for either is refused
+  with a sentence that names the changes to ask for. A grant that names one works to its
+  own end. An admin who wants them offered on an account sets that connection's `write`
+  to `choice`.
+- **For a room.** A room that reads only the catalogue's `hidden` lists the seven
+  permissions again on every connection, which is what `choice` means, and is fine. A
+  room that offers per connection reads `write` and `not_offered` on each row of
+  `GET /integrations`.
+- **Ceilings are as they were.** A connection saved for reading and writing before 0.4.54
+  still carries its whole write permission, so it is asked for there with nobody saving
+  the connection again. A connection saved for reading gains none. A connection that was
+  saved again on 0.4.54 or 0.4.55 from a page that no longer offered the whole permission
+  does not carry it, and is saved once more to offer it.
+- **One ceiling to look at, where 0.4.54 ran.** That release let a shape bring its tier
+  into a ceiling, so a Google Workspace connection saved for reading may have gained
+  `gworkspace_files_write` there. 0.4.55 fixed the cause and left such a ceiling as it
+  was. The permission was hidden then and is offered now.
+  `GET /events?kind=integration.ceiling_caught_up` shows a row that gained it, and saving
+  the connection again for reading drops it.
+
+### Added
+
+- **How write is asked for is a setting.** `choice`: a vendor's whole write permissions
+  (above the read tier, with no shape) are offered and asked for as ordinary permissions,
+  ticked, reviewed and granted whole. `assistant`: write is asked for one change at a
+  time, by its scope, and the whole write permissions are not offered.
+  - **A vendor says its default.** `vendors.<name>.write` in a catalogue, `choice` when
+    it does not say. The room's catalogue says `assistant` for `aws`, `gcp` and `azure`
+    and `choice` for every other vendor. `GET /catalogue` and `GET /catalogue/{vendor}`
+    answer it as `write`.
+  - **A connection may say otherwise.** `spec.write` is `"choice"`, `"assistant"`, or
+    absent for the vendor's default. It is taken on `PUT /integrations/{id}` and, by
+    itself, on `PUT /integrations/{id}/rules` as `write`. On both: given, it replaces
+    what the connection said; `null`, the connection goes back to its vendor's default;
+    left out, it stays as it is. Any other value is 422 with a sentence. Both answer
+    `write` and `write_set`.
+  - **A row under another takes what the row above says** when it says nothing itself:
+    an account under its organization, an agent's repository set under its connection.
+  - **A vendor with no change to ask for is always `choice`**, whatever its entry or a
+    connection says, so there is always a way to ask for write access.
+  - **Listings.** Each row of `GET /integrations` carries `write` (what holds there),
+    `write_set` (the row's own value, or null) and `not_offered` (the whole write
+    permissions a page leaves out on that row: every one of the vendor's on an
+    `assistant` row, none on a `choice` one). `GET /integrations/{id}/shapes` carries
+    `write`.
+  - **A request.** On a `choice` connection a whole write permission is asked for,
+    reviewed, granted and ended as it was before 0.4.54. On an `assistant` connection a
+    request that names one is 422 and nothing is filed: "<permission> is not granted
+    whole on <connection>: write there is asked for as a change, one scope at a time.
+    Ask for <the vendor's changes> with scope; ...".
+  - **What is there stays.** A grant under a whole write permission works on either kind
+    of connection, to its own end, and can be revoked. A request that was already
+    waiting is decided as its reviewer says.
+  - **Changes stay offered on every connection that has them,** `choice` included: the
+    narrower way is always there.
+
+### Changed
+
+- **Seven permissions are no longer `hidden`.** `gworkspace_files_write`,
+  `okta_access_write`, `fastly_purge_write`, `github_pulls_review`, `github_pulls_write`,
+  `atlassian_jira_issues_write` and `mcp_tools_write` are not `hidden` in the room's
+  catalogue. Whether one is offered is the connection's to say. `hidden` itself works as
+  it did for any permission a catalogue still marks, such as the reads a level covers.
+- **A refusal names both ways on a `choice` connection.** Where an agent lacks what a
+  change needs, the sentence names what its owner can ask for there: the whole permission
+  and the change where write is by choice ("is opened by okta_access_write or
+  okta_group_member_add"), the change alone where it is through an assistant. A carried
+  server's sentence ends ", or for <permission> whole" where write is by choice.
+
 ## [0.4.55] - 2026-12-22
 
 Changes are asked for by their scope on every vendor that takes them. No setting has to

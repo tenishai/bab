@@ -102,10 +102,10 @@ def test_an_okta_connection_made_for_reading_takes_both_changes_and_lists_the_gr
         (APP_ASSIGN, "Assign people to an app", "Assign {person} to {app}", True)]
     assert [(d["name"], d["required"], d["values"], d["max"], d["when_absent"]) for d in found[0]["dimensions"]] == [
         ("group", True, "listed", 3, "any group"), ("person", False, "listed", 10, "anyone")]
-    # The permission that changed both whole is no longer offered, and still in the catalogue.
+    # The permission that changes both whole is in the catalogue beside them, and not hidden there.
     rows = {p["name"]: (p["hidden"], p.get("shape")) for g in r.c.get("/catalogue/okta", headers=OWNER).json()["groups"]
             for p in g["permissions"]}
-    assert rows[WRITE] == (True, None) and rows[GROUP_ADD] == rows[APP_ASSIGN] == (False, True)
+    assert rows[WRITE] == (False, None) and rows[GROUP_ADD] == rows[APP_ASSIGN] == (False, True)
     # The groups listed are the ones Okta keeps the members of: not the one every person is in, nor one an app fills.
     listed = values(r, GROUP_ADD, "group")
     assert listed.status_code == 200, listed.text
@@ -183,7 +183,7 @@ def test_a_person_is_added_to_the_group_that_was_approved_and_to_no_other(r):
     assert len(r.okta.sent) == sent and r.events("tool.refused")[-1]["reason"] == refused
     # The other change of the permission it took the place of is not opened by this one.
     assign = {"method": "POST", "path": f"apps/{APP}/users", "body": {"id": USER, "scope": "USER"}}
-    assert "is opened by okta_app_assign, which you do not hold on okta" in r.said("write", assign)
+    assert "is opened by okta_access_write or okta_app_assign, and you hold none of them on okta" in r.said("write", assign)
     # A second grant opens the second group, and ending the first leaves it working.
     second = approved(r, GROUP_ADD, {"group": [SALES], "person": [GRACE]})
     assert add(r, SALES, GRACE) == (False, {"done": True, "status": 204})
@@ -220,7 +220,7 @@ def opens(name, where):
 
 def test_the_fastly_shape_is_one_purge_held_to_named_services_and_keys():
     act = CAT.action("fastly_key_purge")
-    assert (act.tier, act.hidden, CAT.action("fastly_purge_write").hidden) == ("mutate", False, True)
+    assert (act.tier, act.hidden, CAT.action("fastly_purge_write").hidden) == ("mutate", False, False)
     assert act.extra["rest"][0]["write"] == CAT.action("fastly_purge_write").extra["rest"][0]["write"]
     assert act.shape.bind == {"path": ["service"], "text": "surrogate_key", "unbounded": [], "body": {}, "table": ""}
     service, key = act.shape.dimensions
@@ -267,7 +267,7 @@ def test_a_purge_is_held_to_the_service_and_the_keys_that_were_approved(monkeypa
 def test_the_workspace_shapes_hold_a_doc_by_its_id_and_a_new_file_by_its_folder():
     whole = CAT.action("gworkspace_files_write")
     doc, create = CAT.action("gworkspace_doc_write"), CAT.action("gworkspace_file_create")
-    assert whole.hidden and not doc.hidden and not create.hidden
+    assert not whole.hidden and not doc.hidden and not create.hidden
     # Each is one entry of the permission that changed files whole, and reads nothing.
     assert doc.extra["rest"] == [whole.extra["rest"][6]] and create.extra["rest"] == [whole.extra["rest"][7]]
     assert (doc.extra["scopes"], create.extra["scopes"]) == (["documents"], ["drive.readonly", "drive.file"])

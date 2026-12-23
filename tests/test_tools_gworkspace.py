@@ -237,9 +237,9 @@ def test_google_workspace_is_rows_in_the_catalogue_and_no_module():
         (READ, "read", "Files", "Read shared files"), (WRITE, "mutate", "Files", "Change shared files"),
         (SHEET, "mutate", "Files", "Change cells in a Sheet"), (DOC, "mutate", "Files", "Change the text of a Doc"),
         (CREATE, "mutate", "Files", "Make files in a folder"), ("gworkspace_custom_change", "mutate", "Custom", "Custom change")]
-    # The level that changes files is kept for the grants that name it and no longer offered:
-    # each change is asked for as a scope (tests/test_scoped.py, tests/test_scoped_vendors.py).
-    assert [a.hidden for a in acts] == [False, True, False, False, False, False]
+    # The level that changes files is offered where write is asked for by choice, and each
+    # change can be asked for as a scope (tests/test_scoped.py, tests/test_scoped_vendors.py).
+    assert [a.hidden for a in acts] == [False, False, False, False, False, False]
     assert [bool(a.shape) for a in acts] == [False, False, True, True, True, True]
     assert acts[0].extra["scopes"] == ["drive.readonly", "documents.readonly", "spreadsheets.readonly",
                                        "presentations.readonly"]
@@ -785,9 +785,9 @@ def test_a_change_no_rule_allows_is_not_sent(writer):
 
 def test_the_read_level_changes_nothing_and_a_change_is_decided_again_on_the_lease(monkeypatch):
     change = {"service": "docs", "method": "POST", "path": f"documents/{FILE}:batchUpdate", "body": APPEND}
-    # What its owner can ask for is the change that is still offered: the one asked for as a scope.
-    lacking = (f"docs POST documents/{FILE}:batchUpdate is opened by gworkspace_doc_write, which you do not hold on "
-               f"workspace; {ASK}")
+    # What its owner can ask for, where write is by choice: the whole permission, or the change asked for as a scope.
+    lacking = (f"docs POST documents/{FILE}:batchUpdate is opened by gworkspace_files_write or gworkspace_doc_write, and "
+               f"you hold none of them on workspace; {ASK}")
     # The read level alone: refused on the row, before a lease, and its lease reads and no more.
     r = holding(monkeypatch, (READ,))
     assert r.said("write", change) == lacking
