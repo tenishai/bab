@@ -6,6 +6,17 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The guidance for the AWS policy for changes names only patterns AWS accepts.** The
+  design note told whoever attaches the policy to deny "the same verbs" for `sso`,
+  `sso-admin`, `sso-directory` and `identitystore`. `sso-admin` is not an IAM prefix (those
+  actions are under `sso`), and several of the verbs match no action there, which AWS's
+  policy validator refuses. The note now lists each service's own patterns, names the
+  actions that hand access to another principal, says the role's read is AWS's
+  `ReadOnlyAccess`, and points at the cloud-access template the room vendors as the one
+  place the standard is kept. No code changed.
+
 ## [0.4.56] - 2026-12-23
 
 Write access is asked for by choice or through an assistant, per vendor and per

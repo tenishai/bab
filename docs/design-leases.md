@@ -563,32 +563,56 @@ policy, attached once to the role the room is connected with (the member
 account's role under an organization). No IAM change is made for an
 approval, a revoke or an end.
 
-- Name it what `BAB_AWS_CHANGE_POLICY` says: `bab-changes` unless the
-  service is told another name. bab reads the role's attached policies
+The standard is kept in one place: the cloud-access template the room
+vendors, as a Terraform module and a CloudFormation template. It makes the
+role, attaches AWS's `ReadOnlyAccess` for its read, and makes and attaches
+this policy with the statements below. Use it; write the policy by hand
+only where the template cannot be applied, and then copy the template's
+statements, not this page from memory. Which service families a change may
+touch, the policy's name, and whether the account takes changes at all are
+the template's parameters. Everything else is fixed.
+
+- The role's read is AWS's `ReadOnlyAccess`. It is broad on purpose: a read
+  session is given `ReadOnlyAccess` by name and what a session can do is
+  what the role and the session both allow, so on a role with a narrower
+  read (`ViewOnlyAccess`) a level opens less than it says. bab narrows
+  every read session to the levels held and keeps data reads and credential
+  reads closed.
+- Name the policy what `BAB_AWS_CHANGE_POLICY` says: `bab-changes` unless
+  the service is told another name. bab reads the role's attached policies
   (`iam:ListAttachedRolePolicies` on the role itself, which
-  `ReadOnlyAccess` already allows) and looks for that name. A request on
-  an account whose role does not carry it is flagged for its reviewer and
-  may still be filed. Where the role may not read its own attachments, bab
-  says nothing.
-- Allow by service family, for the services the room's agents are meant
-  to change, and no more than that: for example `route53:*`, `ecs:*`,
+  `ReadOnlyAccess` already allows and the policy allows again by the role's
+  own ARN) and looks for that name. A request on an account whose role does
+  not carry it is flagged for its reviewer and may still be filed. Where
+  the role may not read its own attachments, bab says nothing. An account
+  that should stay read-only leaves the policy off.
+- Allow by service family, for the services the room's agents are meant to
+  change, and no more than that. The standard list is `route53:*`, `ecs:*`,
   `ec2:*`, `elasticloadbalancing:*`, `autoscaling:*`, `lambda:*`,
   `cloudwatch:*`, `logs:*`, `events:*`, `sns:*`, `sqs:*`, `s3:*`. Do not
   attach `AdministratorAccess` or `PowerUserAccess`: the policy is the
   outer wall for every change that will ever be approved there.
-- Deny outright, in the same policy, whatever the Allow says. A Deny on
-  the role holds for every session made on it, the read session too, so
-  deny what changes these services and leave their reads to the read
-  access (`Action`, never `NotAction`: a Deny with `NotAction` denies
-  everything it does not list):
+- Deny outright, in the same policy, whatever the Allow says. A Deny on the
+  role holds for every session made on it, the read session too, so deny
+  what changes these services and leave their reads to the read access
+  (`Action`, never `NotAction`: a Deny with `NotAction` denies everything
+  it does not list). Write each pattern as it is here. AWS's policy
+  validator refuses a pattern that matches no action, and the verbs differ
+  from one service to the next: `sso-admin` is not an IAM prefix (the
+  actions of IAM Identity Center are under `sso`), and
+  `identitystore:Put*`, `sso-directory:Tag*` and `sso:Enable*` match
+  nothing.
   - identity: for `iam`, the verbs that change it (`iam:Create*`,
-    `iam:Delete*`, `iam:Update*`, `iam:Put*`, `iam:Attach*`,
-    `iam:Detach*`, `iam:Add*`, `iam:Remove*`, `iam:Set*`, `iam:Pass*`,
-    `iam:Tag*`, `iam:Untag*`, `iam:Upload*`, `iam:Enable*`,
-    `iam:Deactivate*`, `iam:Change*`, `iam:Reset*`); `sts:AssumeRole*`,
+    `iam:Delete*`, `iam:Update*`, `iam:Put*`, `iam:Attach*`, `iam:Detach*`,
+    `iam:Add*`, `iam:Remove*`, `iam:Set*`, `iam:Pass*`, `iam:Tag*`,
+    `iam:Untag*`, `iam:Upload*`, `iam:Enable*`, `iam:Deactivate*`,
+    `iam:Change*`, `iam:Reset*`); `sts:AssumeRole*`,
     `sts:GetFederationToken`, `sts:GetSessionToken` (the role is assumed,
-    and assumes nothing); the same verbs for `sso`, `sso-admin`,
-    `sso-directory` and `identitystore`;
+    and assumes nothing); for `sso`, `Create*`, `Delete*`, `Update*`,
+    `Put*`, `Attach*`, `Detach*`, `Add*`, `Remove*`, `Tag*`, `Untag*`; for
+    `sso-directory`, `Create*`, `Delete*`, `Update*`, `Add*`, `Remove*`,
+    `Enable*`, `Disable*`; for `identitystore`, `Create*`, `Delete*`,
+    `Update*`, `Add*`, `Remove*`;
   - credentials: `secretsmanager:GetSecretValue`,
     `secretsmanager:BatchGetSecretValue`, `ssm:GetParameter`,
     `ssm:GetParameters`, `ssm:GetParametersByPath`,
@@ -596,27 +620,37 @@ approval, a revoke or an end.
     `kms:CreateGrant`, `ec2:CreateKeyPair`, `ec2:ImportKeyPair`,
     `ec2:GetPasswordData`, `ecr:GetAuthorizationToken`,
     `lightsail:DownloadDefaultKeyPair`;
-  - the organization and the account: the verbs that change
-    `organizations` (`Create*`, `Delete*`, `Update*`, `Attach*`,
-    `Detach*`, `Move*`, `Invite*`, `Accept*`, `Leave*`, `Remove*`,
-    `Close*`, `Enable*`, `Disable*`, `Register*`, `Deregister*`, `Tag*`,
-    `Untag*`) and `account` (`Put*`, `Delete*`, `Enable*`, `Disable*`,
-    `Start*`, `Accept*`);
+  - the organization and the account: the verbs that change `organizations`
+    (`Create*`, `Delete*`, `Update*`, `Attach*`, `Detach*`, `Move*`,
+    `Invite*`, `Accept*`, `Leave*`, `Remove*`, `Close*`, `Enable*`,
+    `Disable*`, `Register*`, `Deregister*`, `Tag*`, `Untag*`) and `account`
+    (`Put*`, `Delete*`, `Enable*`, `Disable*`, `Start*`, `Accept*`);
   - billing: `billing:Update*`, `billing:Put*`, `payments:*`,
     `aws-portal:Modify*`, `budgets:Modify*`, `budgets:Create*`,
-    `budgets:Update*`, `budgets:Delete*`, `budgets:Execute*`,
-    `ce:Create*`, `ce:Update*`, `ce:Delete*`, `ce:Provide*`, `cur:Put*`,
-    `cur:Modify*`, `cur:Delete*`, `tax:*`, `invoicing:*`,
-    `purchase-orders:*`, `savingsplans:Create*`, `savingsplans:Delete*`,
-    `savingsplans:Return*`.
-- A managed policy holds 6,144 characters. If the Allow and the Deny do
-  not fit one, attach the Deny as a second policy under any name: bab
-  looks for the first by name and reads nothing in it.
-- Where a service lets a resource hand access to another principal (a
-  bucket policy, a key policy, a Lambda permission), deny those actions
-  too unless a change is meant to make them.
-- Keep the role's `MaxSessionDuration` at an hour or more. A session for a
-  change asks for fifteen minutes.
+    `budgets:Update*`, `budgets:Delete*`, `budgets:Execute*`, `ce:Create*`,
+    `ce:Update*`, `ce:Delete*`, `ce:Provide*`, `cur:Put*`, `cur:Modify*`,
+    `cur:Delete*`, `tax:*`, `invoicing:*`, `purchase-orders:*`,
+    `savingsplans:Create*`, `savingsplans:Delete*`, `savingsplans:Return*`;
+  - handing access to another principal, for the standard families:
+    `s3:PutBucketPolicy`, `s3:DeleteBucketPolicy`, `s3:PutBucketAcl`,
+    `s3:PutObjectAcl`, `s3:PutObjectVersionAcl`,
+    `s3:PutBucketPublicAccessBlock`, `s3:PutAccountPublicAccessBlock`,
+    `s3:PutAccessPointPolicy`, `lambda:AddPermission`,
+    `lambda:AddLayerVersionPermission`, `lambda:CreateFunctionUrlConfig`,
+    `lambda:UpdateFunctionUrlConfig`, `sns:AddPermission`,
+    `sns:SetTopicAttributes`, `sqs:AddPermission`,
+    `sqs:SetQueueAttributes`, `logs:PutResourcePolicy`,
+    `events:PutPermission`, `ec2:ModifySnapshotAttribute`,
+    `ec2:ModifyImageAttribute`, `ec2:AssociateIamInstanceProfile`,
+    `ec2:ReplaceIamInstanceProfileAssociation`. A family added to the Allow
+    may have its own way to do this (a key policy, a repository policy);
+    deny those actions too unless a change is meant to make them.
+- A managed policy holds 6,144 characters. The standard policy is about
+  3,300, so it is one policy. If a longer Allow does not fit, attach the
+  Deny as a second policy under any name: bab looks for the first by name
+  and reads nothing in it.
+- Keep the role's `MaxSessionDuration` at an hour or more, as the template
+  sets it. A session for a change asks for fifteen minutes.
 
 ### The REST engine and the carrier: two more families
 
