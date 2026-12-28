@@ -55,9 +55,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: The day, as the release job counts it
-        id: version
-        run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
@@ -70,7 +67,6 @@ jobs:
           context: .
           platforms: linux/arm64
           push: false
-          build-args: APT_REFRESH=${{ steps.version.outputs.day }}
           cache-from: |
             type=registry,ref=${{ env.IMAGE }}:buildcache-arm64
             type=registry,ref=${{ env.IMAGE }}:buildcache
@@ -99,7 +95,6 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$declared" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
-          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Wheel and sdist
@@ -134,8 +129,6 @@ jobs:
           context: .
           load: true
           tags: candidate:release
-          # The day goes in so the OS package upgrade runs again instead of coming out of the cache.
-          build-args: APT_REFRESH=${{ steps.version.outputs.day }}
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
 
       - name: The image starts
@@ -185,7 +178,6 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
-          build-args: APT_REFRESH=${{ steps.version.outputs.day }}
           # Layers that did not change (pip, npm) come from the last build instead of being
           # rebuilt for both architectures; mode=max also caches the intermediate stages.
           # buildcache-arm64 is what the arm64 job built for this release.

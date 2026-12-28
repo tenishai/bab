@@ -4,7 +4,7 @@ Issues and pull requests are welcome. For anything beyond a small fix, open an i
 
 ## Set up
 
-Python 3.11 or newer (CI uses 3.12).
+Python 3.11 or newer (CI uses 3.12 and 3.14).
 
 ```
 python3 -m venv venv && venv/bin/pip install -e ".[dev]"
