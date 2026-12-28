@@ -6,14 +6,14 @@
 # nothing; Dependabot bumps the digest in both FROM lines every month. If the release scan
 # finds a fixed OS vulnerability before then, bump it by hand.
 # Multi-arch: the builder sets TARGETARCH (amd64 | arm64) to the platform it builds for.
-FROM --platform=$BUILDPLATFORM ghcr.io/tenishai/tenish-base:py314@sha256:406a132346533f8942488caeafc8acc251e4024bd8303bb93e42ad2bf7cdfd8a AS deps
+FROM --platform=$BUILDPLATFORM ghcr.io/tenishai/tenish-base:py314@sha256:45ba85da880ef4a0ebe541878f39f47b8c62f7f9b9aaa41480eea2fdb6ad1738 AS deps
 ARG UV_VERSION=0.11.21
 WORKDIR /lock
 COPY pyproject.toml uv.lock ./
 RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
  && uv export --frozen --no-dev --no-emit-project --extra service --extra postgres --extra aws -o requirements.txt
 
-FROM ghcr.io/tenishai/tenish-base:py314@sha256:406a132346533f8942488caeafc8acc251e4024bd8303bb93e42ad2bf7cdfd8a
+FROM ghcr.io/tenishai/tenish-base:py314@sha256:45ba85da880ef4a0ebe541878f39f47b8c62f7f9b9aaa41480eea2fdb6ad1738
 ARG FGA_VERSION=0.7.20
 # No default here: a default overrides the value the builder sets, and the arm64 image
 # then carries amd64 binaries (it did, up to 0.4.29).
