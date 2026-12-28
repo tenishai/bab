@@ -3,17 +3,17 @@
 # the fga CLI by version. A bump is a line in a PR with the reason next to it.
 # The base is the one tenish services share (tenishai/tenish-base): Python 3.14, curl and
 # current Debian patches, rebuilt weekly. It carries the patches, so this file upgrades
-# nothing; when the release scan finds a fixed OS vulnerability, bump the base.
+# nothing; Dependabot bumps the digest in both FROM lines every month. If the release scan
+# finds a fixed OS vulnerability before then, bump it by hand.
 # Multi-arch: the builder sets TARGETARCH (amd64 | arm64) to the platform it builds for.
-ARG BASE=ghcr.io/tenishai/tenish-base:20261228-e94bb54@sha256:406a132346533f8942488caeafc8acc251e4024bd8303bb93e42ad2bf7cdfd8a
-FROM --platform=$BUILDPLATFORM ${BASE} AS deps
+FROM --platform=$BUILDPLATFORM ghcr.io/tenishai/tenish-base:py314@sha256:406a132346533f8942488caeafc8acc251e4024bd8303bb93e42ad2bf7cdfd8a AS deps
 ARG UV_VERSION=0.11.21
 WORKDIR /lock
 COPY pyproject.toml uv.lock ./
 RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
  && uv export --frozen --no-dev --no-emit-project --extra service --extra postgres --extra aws -o requirements.txt
 
-FROM ${BASE}
+FROM ghcr.io/tenishai/tenish-base:py314@sha256:406a132346533f8942488caeafc8acc251e4024bd8303bb93e42ad2bf7cdfd8a
 ARG FGA_VERSION=0.7.20
 # No default here: a default overrides the value the builder sets, and the arm64 image
 # then carries amd64 binaries (it did, up to 0.4.29).
