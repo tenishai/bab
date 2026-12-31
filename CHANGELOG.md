@@ -6,6 +6,8 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.57] - 2026-12-31
+
 ### Changed
 
 - **An approved write permission stands until someone takes it back.** In the room's catalogue a write permission ended 30 days after it was approved, and one that deletes after 7, so an agent lost working access on a date nobody was watching, and its owner had to ask again for what a reviewer had already approved. A change asked for through an assistant has had no end date by default since 0.4.54; the whole write permissions on an agent's Access tab now follow the same rule. A write stands like read, and a permission that deletes stands a year. What an agent holds at any moment is still a lease of an hour at most. A grant made before this keeps the end date it was given: nothing already approved is lengthened by the upgrade, so one that should stand is asked for once more.
