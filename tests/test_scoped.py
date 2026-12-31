@@ -710,7 +710,8 @@ def test_a_grant_made_before_shapes_changes_what_it_always_changed(monkeypatch):
     assert [set(e) for e in w.events("tool.wrote")] == [{"agent", "toolset", "integration", "permission", "method", "glob", "status"}] * 4
     assert {e["permission"] for e in w.events("tool.wrote")} == {WRITE}
     grant = w.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]
-    assert (grant["permission"], grant["expires_at"]) == (WRITE, "2026-11-26T12:00:00Z") and "kind" not in grant
+    # An approved write stands, like read: no end date of its own.
+    assert (grant["permission"], grant["expires_at"]) == (WRITE, None) and "kind" not in grant
     # It is offered again on a connection where write is asked for by choice, as Workspace's is.
     assert next(p for g in w.c.get("/catalogue/gworkspace", headers=OWNER).json()["groups"] for p in g["permissions"]
                 if p["name"] == WRITE)["hidden"] is False
