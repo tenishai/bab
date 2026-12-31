@@ -3,7 +3,7 @@
 # the fga CLI by version. A bump is a line in a PR with the reason next to it.
 # The base is the one tenish services share (tenishai/tenish-base): Python 3.14, curl and
 # current Debian patches, rebuilt weekly. It carries the patches, so this file upgrades
-# nothing; Dependabot bumps the digest in both FROM lines every week. If the release scan
+# nothing; Dependabot bumps the digest in both FROM lines every month. If the release scan
 # finds a fixed OS vulnerability before then, bump it by hand.
 # Multi-arch: the builder sets TARGETARCH (amd64 | arm64) to the platform it builds for.
 FROM --platform=$BUILDPLATFORM ghcr.io/tenishai/tenish-base:py314@sha256:45ba85da880ef4a0ebe541878f39f47b8c62f7f9b9aaa41480eea2fdb6ad1738 AS deps
