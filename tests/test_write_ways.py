@@ -115,7 +115,8 @@ def test_a_whole_write_permission_is_asked_for_by_choice_and_is_a_change_where_w
     out = r.c.post("/requests/decide", json={"ids": [filed.json()["id"]], "verdict": "approve"}, headers=ADMIN).json()
     assert out["results"][0]["outcome"] == {WRITE: "granted"}
     held = r.c.get("/agents/ledger/grants", headers=OWNER).json()["grants"][-1]
-    assert (held["permission"], held["expires_at"]) == (WRITE, "2026-11-26T12:00:00Z") and "kind" not in held
+    # Once a reviewer approved it, it stands until someone takes it back: no end date.
+    assert (held["permission"], held["expires_at"]) == (WRITE, None) and "kind" not in held
     assert r.call("write", change) == (False, {"done": True, "status": 204})
 
     # The connection now asks for write through an assistant. The grant that is there works to its own end.

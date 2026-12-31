@@ -161,8 +161,8 @@ changed by an admin in the console:
 | tier | grant validity | lease length |
 |---|---|---|
 | read | standing (no expiry) | 1 hour |
-| mutate | 30 days, then re-request | 1 hour |
-| destroy | 7 days, then re-request | 30 minutes |
+| mutate | stands until taken back (30 days until 2026-12-31) | 1 hour |
+| destroy | 1 year, then re-request (7 days until 2026-12-31) | 30 minutes |
 
 ### Ceiling = what the connection can do
 

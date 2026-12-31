@@ -22,6 +22,17 @@ OWNER = {"X-Bab-Console-Token": "console-secret", "X-Bab-Actor": "owner@example.
 AGENT = {"Authorization": "Bearer sherlock-token"}
 
 
+def _time_boxed(cat):
+    """The room's catalogue with its write tiers given an end, as an install may set them:
+    30 days for a write, 7 for a delete. The catalogue the room ships lets an approved
+    write stand (test_catalogue.py); the tests here hold what happens when a grant does
+    have an end: it stops on the dot, the sweep tidies it, a kept key ends with it."""
+    from dataclasses import replace
+
+    days = {"mutate": 30, "destroy": 7}
+    return replace(cat, tiers=tuple(replace(t, validity_days=days.get(t.name, t.validity_days)) for t in cat.tiers))
+
+
 @pytest.fixture
 def world():
     clock = {"now": T0}
@@ -30,7 +41,7 @@ def world():
         Tuple("user:sam@example.com", "member", "team:security"),
         Tuple("team:sre", "team", "agent:sherlock"),
     })
-    cat = catalogue.load("catalogues/room.yaml")
+    cat = _time_boxed(catalogue.load("catalogues/room.yaml"))
     minter = StaticMinter(now=lambda: clock["now"].timestamp())
     ledger = Ledger()
     app = create_app(store, cat, ledger, StaticVerifier({"sherlock-token": "sherlock"}),
@@ -774,7 +785,7 @@ def gateway_room(keys=None):
 
     clock = {"now": T0}
     store = FakeStore({Tuple("user:kyle@example.com", "member", "team:admins")})
-    cat = catalogue.load("catalogues/room.yaml")
+    cat = _time_boxed(catalogue.load("catalogues/room.yaml"))
     aws = StaticMinter(now=lambda: clock["now"].timestamp())
     dd = FakeDatadog()
     datadog = DatadogMinter.from_env({"DD_SERVICE_ACCOUNT_ID": "sa-123", "DD_API_KEY": "api-xyz", "DD_MGMT_APP_KEY": "mgmt-abc"},

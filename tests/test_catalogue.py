@@ -501,3 +501,12 @@ def test_a_shape_may_not_read_and_its_a1_form_takes_no_wildcard():
     assert cat.action("acme_card_write").shape.bind == {
         "path": ["board"], "text": "card", "unbounded": ["PUT boards/*/cards/{text}"], "body": {"list.name": "board"},
         "table": ""}
+
+
+def test_an_approved_write_stands_and_a_delete_stands_a_year():
+    """The room's own terms: read and write stand until someone takes them back, and a
+    permission that deletes is asked for again after a year. A lease is an hour at most
+    either way, so what an agent holds at any moment is short whatever the grant."""
+    cat = load("catalogues/room.yaml")
+    assert {t.name: t.validity_days for t in cat.tiers} == {"read": None, "mutate": None, "destroy": 365}
+    assert all(t.lease_seconds <= 3600 for t in cat.tiers)
