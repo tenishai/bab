@@ -10,10 +10,14 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
-  - package-ecosystem: "docker"  # the shared base image, by digest
+  # The shared base image, by digest. Weekly, not monthly like the others: the base is
+  # rebuilt every Monday with the current OS patches, and a release ships the base this
+  # file pins, so this is how often those patches reach a release.
+  - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
+      day: "tuesday"
     groups:
       docker:
         patterns: ["*"]
