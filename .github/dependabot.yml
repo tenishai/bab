@@ -10,6 +10,13 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+  - package-ecosystem: "docker"  # the shared base image, by digest
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      docker:
+        patterns: ["*"]
   - package-ecosystem: "uv"
     directory: "/"
     schedule:

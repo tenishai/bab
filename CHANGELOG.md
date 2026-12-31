@@ -6,6 +6,14 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The image builds on the shared tenish base, with Python 3.14.** `ghcr.io/tenishai/tenish-base`
+  carries Python, curl and the current Debian patches, so a host that runs several tenish
+  images downloads that part once. OS fixes now arrive by bumping the base's digest in the
+  `Dockerfile`, which Dependabot proposes every month. A release no longer upgrades OS packages itself; its scan still fails on a
+  high or critical one that has a fix. CI runs the tests on 3.14 as well as 3.12.
+
 ### Fixed
 
 - **The guidance for the AWS policy for changes names only patterns AWS accepts.** The
