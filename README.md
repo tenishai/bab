@@ -18,7 +18,8 @@ bab (باب, "door") decides whether an AI agent may take an action on a resourc
   call. Install [gojira](https://github.com/tenishai/gojira) on a GKE cluster and bring the
   suite up with [stack](https://github.com/tenishai/stack). Stack's example file does not list
   bab yet; it deploys through gojira like any other app, from the `gojira.yaml` and `k8s/`
-  in this repo.
+  in this repo. To try the whole suite on one machine, [bento](https://github.com/tenishai/bento) runs
+  it in one container, bab included.
 
 ## Overview
 
@@ -83,7 +84,7 @@ projects, each usable on its own.
 
 | Part | What it does |
 |---|---|
-| [liminal](https://github.com/tenishai/liminal) | the gateway agents reach tools through; it asks bab |
+| [agentgateway](https://agentgateway.dev) | the gateway agents reach tools through; it asks bab |
 | [kobo](https://github.com/tenishai/kobo) | where people build agents and grant them access |
 | [gojira](https://github.com/tenishai/gojira) | deploys |
 | [sero](https://github.com/tenishai/sero) | keeps secrets |
