@@ -94,7 +94,7 @@ class Request(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     # standing | lease | repositories | scoped
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="standing")
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)  # + withdrawn
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)  # + withdrawn, expired
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     decided_by: Mapped[str | None] = mapped_column(String(320), nullable=True)

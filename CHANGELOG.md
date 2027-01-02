@@ -6,6 +6,11 @@ All notable changes to bab are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **A reviewer may not approve their own access request, unless the room opts out** (#125). `bab serve` now starts with the rule from 0.4.33 (#121) on. A room with a single reviewer sets `BAB_REVIEWER_NOT_REQUESTER=0` (also `false`, `no` or `off`); any other value keeps it on. `Settings` built in code keeps its default of off.
+- **A request for a level that no reviewer decides lapses after a week** (#125). `BAB_REQUEST_TTL_HOURS` sets the hours (default 168; 0 keeps requests waiting for ever; anything that is not a whole number stops the start). A request that waited longer is marked `expired` by the room with a sentence in `reason` and one `request.expired` event the next time requests are listed or decided, and `POST /requests/decide` skips it, a denial of it too, with `EXPIRED_REQUEST`. Whoever still wants it files it again. A pick of repositories is not timed.
+
 ## [0.4.57] - 2026-12-31
 
 ### Changed
