@@ -27,6 +27,27 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _off(name: str) -> bool:
+    """A switch that is on unless the variable says 0, false, no or off. This is the test for
+    "says so": unset, empty or anything else is not off, so a typo keeps the safer setting."""
+    return os.environ.get(name, "").strip().lower() in ("0", "false", "no", "off")
+
+
+# `bab serve`: a level request that no reviewer decides lapses after this many hours (a week).
+REQUEST_TTL_HOURS = 168
+
+
+def _hours(name: str, default: int) -> int:
+    """A whole number of hours from the environment: `default` when unset or empty, 0 allowed.
+    Anything else stops the start with one line."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not (raw.isascii() and raw.isdigit()):
+        raise SystemExit(f"{name} {raw!r}: a whole number of hours, 0 to never lapse")
+    return int(raw)
+
+
 def agent_verifier():
     mode = os.environ.get("BAB_IDENTITY", "tokenreview").strip()
     audience = os.environ.get("BAB_TOKEN_AUDIENCE", "bab")
@@ -104,7 +125,8 @@ def build_app():
     settings = Settings(room=_required("BAB_ROOM"), admin_team=_required("BAB_ADMIN_TEAM"),
                         security_team=_required("BAB_SECURITY_TEAM"),
                         gateway_service_account=os.environ.get("BAB_GATEWAY_SERVICE_ACCOUNT", "").strip() or None,
-                        reviewer_not_requester=_on("BAB_REVIEWER_NOT_REQUESTER"),
+                        reviewer_not_requester=not _off("BAB_REVIEWER_NOT_REQUESTER"),
+                        request_ttl_hours=_hours("BAB_REQUEST_TTL_HOURS", REQUEST_TTL_HOURS),
                         reviewers_from_room=_on("BAB_REVIEWERS_FROM_ROOM"), tools_workers=_workers(),
                         tool_call_days=_days(),
                         aws_change_policy=os.environ.get("BAB_AWS_CHANGE_POLICY", "bab-changes").strip())

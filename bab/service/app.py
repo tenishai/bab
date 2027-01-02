@@ -71,6 +71,8 @@ log = logging.getLogger(__name__)
 LEASE_REQUEST_HOURS = 1  # an approved gated lease request becomes a grant this long
 # What a reviewer is told about their own request in a room that sets `reviewer_not_requester`.
 OWN_REQUEST = "you asked for this yourself: another reviewer decides it"
+# What a reviewer is told about a request that waited past `request_ttl_hours` for a decision.
+EXPIRED_REQUEST = "this request waited too long and lapsed: ask again if it is still wanted"
 # The vendor whose integrations are other agents (one per agent, id = its name) and the one
 # permission on them. Talking is a grant the switchboard reads; nothing is ever minted for it.
 AGENTS_VENDOR = "agents"
@@ -139,9 +141,14 @@ class Settings:
     # The tool gateway's pod identity, `<namespace>/<service account>` (e.g. `liminal/liminal`): the one caller that
     # may lease for a named agent (POST /leases/for-agent). None: that lane is closed.
     gateway_service_account: str | None = None
-    # A reviewer may not approve a request they raised themselves (tenishai/bab#121). Off unless a
-    # room asks for it: a room with one reviewer has nobody else to ask.
+    # A reviewer may not approve a request they raised themselves (tenishai/bab#121). `bab serve`
+    # turns it on unless `BAB_REVIEWER_NOT_REQUESTER` says 0 (a room with one reviewer has nobody
+    # else to ask); Settings built by hand keep it off.
     reviewer_not_requester: bool = False
+    # How many hours a level request waits for a reviewer before it lapses (tenishai/bab#125;
+    # `BAB_REQUEST_TTL_HOURS`, 168 in `bab serve`). 0: it waits for ever. A pick of repositories
+    # is never timed. Settings built by hand keep 0.
+    request_ttl_hours: int = 0
     # Who is on the admin and security teams comes from the room (PUT /reviewers), for a room
     # with no directory to sync them from. Off, those two teams are only what a directory sync
     # wrote, and the room's push is refused.
@@ -1234,6 +1241,30 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
                     "reason": req.note if req is not None else None,
                     "requested_by": req.requested_by if req is not None else None}
         return out
+
+    def expire_stale(s, now: datetime) -> int:
+        """Lapse the level requests that waited longer than `request_ttl_hours` (tenishai/bab#125):
+        each becomes `expired`, decided by the room itself (`room_actor`), with a sentence in
+        `reason` and one `request.expired` event. Only the two calls that can show or approve a
+        request run it (`GET /requests`, `POST /requests/decide`), first, so a reviewer never sees
+        a lapsed request as waiting and cannot approve it; there is no timer. A pick of repositories
+        is not timed: it is reused each time its set is saved and keeps its first `created_at`.
+        Returns how many lapsed; the caller commits."""
+        hours = settings.request_ttl_hours
+        if hours <= 0:
+            return 0
+        cutoff = (now - timedelta(hours=hours)).replace(tzinfo=None)
+        stale = s.scalars(select(Request).where(Request.status == "pending", Request.kind != "repositories",
+                                                Request.created_at <= cutoff)
+                          .order_by(Request.id).with_for_update()).all()
+        for req in stale:
+            req.status, req.decided_at, req.decided_by = "expired", now, settings.room_actor
+            req.reason = f"no reviewer decided it within {hours} hours: ask again if it is still wanted"
+            ledger.event(s, now, "request.expired", settings.room_actor, request=req.id, agent=req.agent,
+                         integration=req.integration, request_kind=req.kind, permissions=len(req.permissions or []),
+                         requested_by=req.requested_by, ttl_hours=hours,
+                         **({"shape": (req.permissions or [None])[0]} if req.kind == "scoped" else {}))
+        return len(stale)
 
     def request_summary(r: Request) -> dict:
         permissions = r.permissions
@@ -2648,6 +2679,8 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
     @app.get("/requests")
     def list_requests(_: Console, status: str = Query(default="pending"), agent: str | None = None):
         with ledger.session() as s:
+            if expire_stale(s, settings.now()):
+                s.commit()
             q = select(Request).where(Request.status == status) if status != "all" else select(Request)
             if agent:
                 q = q.where(Request.agent == agent)
@@ -2705,6 +2738,10 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         Where a room sets `reviewer_not_requester`, a reviewer's approval of a request they
         raised themselves is skipped with a sentence and the request stays pending.
 
+        A level request that waited longer than `request_ttl_hours` has lapsed (`expire_stale`,
+        run first, so even one never listed lapses here): it is skipped with `EXPIRED_REQUEST`,
+        and so is a denial of it, whatever else is in the batch. Whoever still wants it files it again.
+
         A scoped request is approved as one grant with its scope (`decide_scoped`). Decided
         by itself, its approval may carry `scope`, the request's own with values taken away
         or with a dimension it left open held to values, never with a value added to one it
@@ -2724,12 +2761,17 @@ def create_app(store: Store, cat: Catalogue, ledger: Ledger, agent_verifier, con
         if narrows and (body.verdict != "approve" or len(body.ids) != 1):
             raise HTTPException(422, "scope and days are set on the approval of one scoped request: decide it by itself")
         with ledger.session() as s:
+            expire_stale(s, now)
             if by_room:
                 room_default_or_403(s, body, caller)
             if narrows and getattr(s.get(Request, body.ids[0]), "kind", None) != "scoped":
                 raise HTTPException(422, "scope and days are set on the approval of one scoped request: decide it by itself")
             for rid in body.ids:
                 req = s.get(Request, rid)
+                if req is not None and req.status == "expired":
+                    # Lapsed, here or earlier: no verdict on it is taken, a denial included.
+                    results.append({"id": rid, "status": "skipped", "reason": EXPIRED_REQUEST})
+                    continue
                 if req is None or req.status != "pending":
                     results.append({"id": rid, "status": "skipped", "reason": "not a pending request"})
                     continue
